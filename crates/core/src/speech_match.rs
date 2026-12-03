@@ -1819,12 +1819,17 @@ pub struct ReadingTracker {
     next_words: Vec<WordTok>,
     /// Furthest matched word index (exclusive) in `current_words`.
     cursor: usize,
-    /// Armed once the speaker passes ~70% of the active verse (or nears the end of short verses).
+    /// Armed once the speaker passes ~60% of the active verse (or hits an end-of-verse anchor).
     armed: bool,
     /// Timestamp (seconds) of the last emitted advance, for cooldown hysteresis.
     last_advance_at: f64,
     /// Cooldown duration in seconds to prevent double-skipping on repeated ASR partials.
     cooldown_secs: f64,
+    /// Sliding buffer of recent spoken tokens across short pauses so split openings
+    /// (e.g. "and" + "ye therefore") match reliably without needing "next".
+    recent_spoken: Vec<(WordTok, f64)>,
+    /// Previous chunk's normalized words so extending ASR partials don't duplicate tokens.
+    last_chunk_words: Vec<String>,
 }
 
 impl Default for ReadingTracker {
@@ -1837,7 +1842,9 @@ impl Default for ReadingTracker {
             cursor: 0,
             armed: false,
             last_advance_at: -100.0,
-            cooldown_secs: 1.2,
+            cooldown_secs: 1.4,
+            recent_spoken: Vec::new(),
+            last_chunk_words: Vec::new(),
         }
     }
 }
@@ -1868,6 +1875,8 @@ impl ReadingTracker {
         self.next_words = next_text.map(to_word_toks).unwrap_or_default();
         self.cursor = 0;
         self.armed = false;
+        self.recent_spoken.clear();
+        self.last_chunk_words.clear();
     }
 
     pub fn progress(&self) -> f32 {
@@ -1893,6 +1902,8 @@ impl ReadingTracker {
         if now_secs - self.last_advance_at >= self.cooldown_secs {
             if let Some(cmd) = detect_nav_command(&raw) {
                 self.last_advance_at = now_secs;
+                self.recent_spoken.clear();
+                self.last_chunk_words.clear();
                 return match cmd {
                     SpokenIntent::NextVerse => TrackerEvent::AdvanceNext,
                     SpokenIntent::PrevVerse => TrackerEvent::StepPrev,
@@ -1916,6 +1927,29 @@ impl ReadingTracker {
             return TrackerEvent::Reading { progress: self.progress(), armed: self.armed };
         }
 
+        // Update cross-chunk sliding spoken buffer (pruning tokens older than 4.5s and deduplicating
+        // overlapping streaming interim extensions).
+        self.recent_spoken.retain(|(_, ts)| now_secs - *ts <= 4.5);
+        let cur_words: Vec<String> = spoken.iter().map(|t| t.word.clone()).collect();
+        let append_from = if !self.last_chunk_words.is_empty()
+            && cur_words.len() >= self.last_chunk_words.len()
+            && cur_words[..self.last_chunk_words.len()] == self.last_chunk_words[..]
+        {
+            self.last_chunk_words.len()
+        } else if cur_words == self.last_chunk_words {
+            cur_words.len()
+        } else {
+            0
+        };
+        for st in &spoken[append_from..] {
+            self.recent_spoken.push((st.clone(), now_secs));
+        }
+        if self.recent_spoken.len() > 10 {
+            let drop = self.recent_spoken.len() - 10;
+            self.recent_spoken.drain(..drop);
+        }
+        self.last_chunk_words = cur_words;
+
         // 1. Advance cursor monotonically through `current_words` using a generous lookahead window
         //    so a misheard or skipped word never stalls the tracker.
         let mut last_matched_spoken_idx: Option<usize> = None;
@@ -1926,7 +1960,7 @@ impl ReadingTracker {
             let look_end = (self.cursor + 8).min(self.current_words.len());
             if let Some(rel) = self.current_words[self.cursor..look_end]
                 .iter()
-                .position(|cw| words_fuzzy_equal(&st.word, &st.phon, &cw.word, &cw.phon))
+                .position(|cw| reading_words_equal(&st.word, &st.phon, &cw.word, &cw.phon))
             {
                 self.cursor = self.cursor + rel + 1;
                 last_matched_spoken_idx = Some(si);
@@ -1934,9 +1968,24 @@ impl ReadingTracker {
         }
 
         let len = self.current_words.len();
+        // 1b. End-of-verse anchor detection: on longer verses (e.g. Luke 12:39), if the speaker
+        //     paraphrased or skipped the middle and reads the closing clause (final 6 words),
+        //     snap the cursor forward and arm so next-verse handoff never stalls.
+        if len >= 8 && self.cursor + 4 < len {
+            let anchor_start = len.saturating_sub(6);
+            if let Some((end_pos, spoken_end)) =
+                match_end_anchor(&spoken, &self.current_words[anchor_start..])
+            {
+                self.cursor = (anchor_start + end_pos).min(len);
+                last_matched_spoken_idx = Some(spoken_end);
+                self.armed = true;
+            }
+        }
+
         let prog = self.progress();
-        // Arm once speaker passes 70% of current verse (or 50% for very short verses <= 4 words).
-        if (len <= 4 && prog >= 0.5) || prog >= 0.70 || len.saturating_sub(self.cursor) <= 3 {
+        // Arm once speaker passes 60% of current verse (or 50% for very short verses <= 4 words),
+        // or reaches within 3 words of the end.
+        if (len <= 4 && prog >= 0.5) || prog >= 0.60 || len.saturating_sub(self.cursor) <= 3 {
             self.armed = true;
         }
 
@@ -1946,24 +1995,59 @@ impl ReadingTracker {
         }
 
         // 2. Check Trigger A: Speaker has started reading the faded next-verse preview!
-        if self.armed && !self.next_words.is_empty() {
-            // Inspect either the spoken words AFTER the last current-verse match, or the tail 8 words.
+        if !self.next_words.is_empty() {
             let tail_start =
                 last_matched_spoken_idx.map(|i| i + 1).unwrap_or_else(|| spoken.len().saturating_sub(8));
-            let tail = if tail_start < spoken.len() {
+            let chunk_tail = if tail_start < spoken.len() {
                 &spoken[tail_start..]
             } else {
                 &spoken[spoken.len().saturating_sub(6)..]
             };
-            if matches_opening_of_next(tail, &self.next_words) {
-                self.last_advance_at = now_secs;
-                return TrackerEvent::AdvanceNext;
+            let recent_tail: Vec<WordTok> = self
+                .recent_spoken
+                .iter()
+                .rev()
+                .take(8)
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+
+            if self.armed {
+                // Armed early prefix handoff: even 2 opening words (e.g. "and ye", "be ye",
+                // "and you") immediately advance to the next verse!
+                if matches_opening_of_next(chunk_tail, &self.next_words)
+                    || matches_opening_of_next(&recent_tail, &self.next_words)
+                {
+                    self.last_advance_at = now_secs;
+                    self.recent_spoken.clear();
+                    self.last_chunk_words.clear();
+                    return TrackerEvent::AdvanceNext;
+                }
+            } else {
+                // Unarmed distinctive prefix handoff: even if the speaker summarized or skipped
+                // the current verse, starting to read the next verse's opening phrase (e.g.
+                // "and ye therefore", "be ye therefore ready", "for god sent not") advances
+                // seamlessly without saying "next" — provided that phrase isn't still unread in
+                // the current verse.
+                let unread_cur = &self.current_words[self.cursor.min(len)..];
+                if matches_distinctive_opening_of_next(chunk_tail, &self.next_words, unread_cur)
+                    || matches_distinctive_opening_of_next(&recent_tail, &self.next_words, unread_cur)
+                {
+                    self.last_advance_at = now_secs;
+                    self.recent_spoken.clear();
+                    self.last_chunk_words.clear();
+                    return TrackerEvent::AdvanceNext;
+                }
             }
         }
 
         // 3. Check Trigger B: Speaker cleanly finished the final word(s) of the active verse.
         if self.armed && self.cursor >= len && len >= 2 {
             self.last_advance_at = now_secs;
+            self.recent_spoken.clear();
+            self.last_chunk_words.clear();
             return TrackerEvent::AdvanceNext;
         }
 
@@ -1981,8 +2065,94 @@ fn to_word_toks(text: &str) -> Vec<WordTok> {
         .collect()
 }
 
+/// Canonicalizes common archaic Bible words and frequent ASR pronoun substitutions so live reading
+/// tracking stays resilient across KJV/DBY/ASV and modern speech ("ye" <-> "you", "saith" <-> "says").
+fn canonical_reading_word(w: &str) -> &str {
+    match w {
+        "ye" | "thee" | "thou" | "you" | "yeah" => "you",
+        "thy" | "thine" | "your" | "yours" => "your",
+        "hath" | "hast" | "has" | "have" => "have",
+        "doth" | "dost" | "does" | "do" => "do",
+        "saith" | "says" => "says",
+        "shalt" | "shall" | "will" => "shall",
+        "art" | "are" => "are",
+        "unto" | "to" => "to",
+        _ => w,
+    }
+}
+
+fn strip_archaic_verb_stem(w: &str) -> Option<&str> {
+    if w.len() >= 5 {
+        if let Some(stem) = w.strip_suffix("eth").or_else(|| w.strip_suffix("est")) {
+            if stem.len() >= 3 {
+                return Some(stem);
+            }
+        }
+    }
+    None
+}
+
+fn reading_words_equal(a: &str, a_phon: &str, b: &str, b_phon: &str) -> bool {
+    if words_fuzzy_equal(a, a_phon, b, b_phon) {
+        return true;
+    }
+    let ca = canonical_reading_word(a);
+    let cb = canonical_reading_word(b);
+    if ca == cb {
+        return true;
+    }
+    // Match archaic -eth/-est forms against modern stems ("cometh" <-> "comes"/"coming",
+    // "believeth" <-> "believes", "maketh" <-> "makes", "leadeth" <-> "leads").
+    if let Some(stem) = strip_archaic_verb_stem(a) {
+        if b.starts_with(stem) && b.len() <= stem.len() + 3 {
+            return true;
+        }
+    }
+    if let Some(stem) = strip_archaic_verb_stem(b) {
+        if a.starts_with(stem) && a.len() <= stem.len() + 3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects >= 2 ordered word matches (including >= 1 content word) inside the final words of a long
+/// verse so skipping/paraphrasing the middle never prevents arming for the next-verse handoff.
+fn match_end_anchor(spoken: &[WordTok], anchor: &[WordTok]) -> Option<(usize, usize)> {
+    if spoken.len() < 2 || anchor.len() < 2 {
+        return None;
+    }
+    let mut a_idx = 0usize;
+    let mut matched = 0usize;
+    let mut content_matched = 0usize;
+    let mut last_si = 0usize;
+    for (si, st) in spoken.iter().enumerate() {
+        let look = (a_idx + 3).min(anchor.len());
+        if let Some(rel) =
+            anchor[a_idx..look].iter().position(|aw| reading_words_equal(&st.word, &st.phon, &aw.word, &aw.phon))
+        {
+            let aw = &anchor[a_idx + rel];
+            matched += 1;
+            if !is_quote_stopword(&aw.word) {
+                content_matched += 1;
+            }
+            a_idx = a_idx + rel + 1;
+            last_si = si;
+            if a_idx >= anchor.len() {
+                break;
+            }
+        }
+    }
+    if matched >= 2 && content_matched >= 1 {
+        Some((a_idx, last_si))
+    } else {
+        None
+    }
+}
+
 /// Checks whether `spoken_tail` contains the opening words of `next_words` (e.g. >= 2 ordered
-/// matches within the first 6 words of `next_words`, or 1 exact match if `next_words.len() <= 2`).
+/// matches anchored at the opening of `next_words`, such as "and ye" or "be ye", or 1 exact match
+/// if `next_words.len() <= 2`).
 fn matches_opening_of_next(spoken_tail: &[WordTok], next_words: &[WordTok]) -> bool {
     if spoken_tail.is_empty() || next_words.is_empty() {
         return false;
@@ -1991,15 +2161,19 @@ fn matches_opening_of_next(spoken_tail: &[WordTok], next_words: &[WordTok]) -> b
     let need = if next_words.len() <= 2 { 1 } else { 2 };
     let mut matched = 0usize;
     let mut n_idx = 0usize;
+    let mut first_n_idx: Option<usize> = None;
 
     for st in spoken_tail {
         let look = (n_idx + 3).min(head.len());
         if let Some(rel) =
-            head[n_idx..look].iter().position(|nw| words_fuzzy_equal(&st.word, &st.phon, &nw.word, &nw.phon))
+            head[n_idx..look].iter().position(|nw| reading_words_equal(&st.word, &st.phon, &nw.word, &nw.phon))
         {
+            if first_n_idx.is_none() {
+                first_n_idx = Some(n_idx + rel);
+            }
             matched += 1;
             n_idx = n_idx + rel + 1;
-            if matched >= need {
+            if matched >= need && first_n_idx.is_some_and(|i| i <= 2) {
                 return true;
             }
             if n_idx >= head.len() {
@@ -2008,6 +2182,91 @@ fn matches_opening_of_next(spoken_tail: &[WordTok], next_words: &[WordTok]) -> b
         }
     }
     false
+}
+
+/// Stricter opening-prefix matcher used when the tracker is NOT yet armed (e.g. the preacher
+/// skipped/paraphrased the active verse and jumped straight to reading the faded next verse).
+///
+/// Requires either:
+/// - >= 3 ordered opening words of `next_words` (starting at index 0 or 1) including >= 1 content
+///   word (e.g. "and ye therefore", "be ye therefore", "for god sent"), OR
+/// - >= 2 ordered opening content words starting at index 0 (e.g. "jesus wept", "jesus answered"),
+/// AND verifies that those matched words do NOT also appear in order in `unread_current` so
+/// repeated refrains never prematurely skip the active verse.
+fn matches_distinctive_opening_of_next(
+    spoken_tail: &[WordTok],
+    next_words: &[WordTok],
+    unread_current: &[WordTok],
+) -> bool {
+    if spoken_tail.len() < 2 || next_words.len() < 2 {
+        return false;
+    }
+    let head = &next_words[..next_words.len().min(6)];
+    let mut matched_toks: Vec<&WordTok> = Vec::new();
+    let mut n_idx = 0usize;
+    let mut first_n_idx: Option<usize> = None;
+    let mut content_hits = 0usize;
+
+    for st in spoken_tail {
+        let look = if first_n_idx.is_none() {
+            2.min(head.len())
+        } else {
+            (n_idx + 2).min(head.len())
+        };
+        if n_idx >= look {
+            break;
+        }
+        if let Some(rel) =
+            head[n_idx..look].iter().position(|nw| reading_words_equal(&st.word, &st.phon, &nw.word, &nw.phon))
+        {
+            let nw = &head[n_idx + rel];
+            if first_n_idx.is_none() {
+                first_n_idx = Some(n_idx + rel);
+            }
+            if !is_quote_stopword(&nw.word) {
+                content_hits += 1;
+            }
+            matched_toks.push(nw);
+            n_idx = n_idx + rel + 1;
+            if n_idx >= head.len() {
+                break;
+            }
+        }
+    }
+
+    let strong = (matched_toks.len() >= 3 && content_hits >= 1 && first_n_idx.is_some_and(|i| i <= 1))
+        || (matched_toks.len() >= 2 && content_hits >= 2 && first_n_idx == Some(0));
+    if !strong {
+        return false;
+    }
+
+    // Don't jump early if the exact same opening sequence still appears unread in the current verse.
+    if !unread_current.is_empty() && sequence_in_slice(&matched_toks, unread_current) {
+        return false;
+    }
+    true
+}
+
+fn sequence_in_slice(needle: &[&WordTok], haystack: &[WordTok]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let mut hi = 0usize;
+    for nt in needle {
+        let mut found = false;
+        while hi < haystack.len() {
+            let ht = &haystack[hi];
+            hi += 1;
+            if reading_words_equal(&nt.word, &nt.phon, &ht.word, &ht.phon) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -2280,5 +2539,70 @@ mod tests {
             "expected Hebrews 11:1 in top 3, got {:?}",
             sugs3.iter().map(|s| (s.verse, s.score)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn hands_free_luke_12_39_to_40_early_next_verse_handoff() {
+        // Public-domain Darby (DBY) Luke 12:39 -> Luke 12:40
+        let v39_ref = VerseRef::new(BookId(41), 12, 39);
+        let v40_ref = VerseRef::new(BookId(41), 12, 40);
+        let v39 = "But know this, that if the master of the house had known in what hour the thief was coming, he would have watched, and not have suffered his house to be dug through.";
+        let v40 = "And ye therefore, be ye ready, for in the hour in which ye do not think it, the Son of man comes.";
+
+        // Scenario 1: Speaker finishes verse 39 and starts verse 40 with just "and ye" (no "next"!)
+        let mut t1 = ReadingTracker::new();
+        t1.sync_verses(v39_ref, v39, Some(v40_ref), Some(v40));
+        let _ = t1.feed(
+            "but know this that if the master of the house had known in what hour the thief was coming",
+            1.0,
+        );
+        let e_mid = t1.feed("he would have watched and not have suffered his house to be dug", 3.0);
+        assert!(matches!(e_mid, TrackerEvent::Reading { armed: true, .. }), "expected armed, got {e_mid:?}");
+        // Even just the first 2 opening words "and ye" advance immediately!
+        let e_adv = t1.feed("and ye", 4.0);
+        assert_eq!(e_adv, TrackerEvent::AdvanceNext, "expected 'and ye' to advance Luke 12:39 -> 12:40");
+
+        // Scenario 2: ASR hears "ye" as "you" ("and you") after cross-chunk pause ("and" + "you")
+        let mut t2 = ReadingTracker::new();
+        t2.sync_verses(v39_ref, v39, Some(v40_ref), Some(v40));
+        // Speaker skipped the middle of the long verse and only read the closing anchor clause
+        let e_end = t2.feed("not have suffered his house to be dug", 1.0);
+        assert!(matches!(e_end, TrackerEvent::Reading { armed: true, .. }), "end anchor should arm: {e_end:?}");
+        let _ = t2.feed("and", 2.0);
+        let e_adv2 = t2.feed("you", 2.4);
+        assert_eq!(e_adv2, TrackerEvent::AdvanceNext, "cross-chunk 'and' + 'you' should advance");
+
+        // Scenario 3: Speaker paraphrased/commented on verse 39 (NEVER armed!) and starts reading
+        // Luke 12:40 directly from the presentation screen ("and ye therefore")
+        let mut t3 = ReadingTracker::new();
+        t3.sync_verses(v39_ref, v39, Some(v40_ref), Some(v40));
+        let e_unarmed = t3.feed("and ye therefore", 2.0);
+        assert_eq!(
+            e_unarmed,
+            TrackerEvent::AdvanceNext,
+            "unarmed distinctive opening 'and ye therefore' should advance hands-free"
+        );
+
+        // Scenario 4: Casual commentary ("and you know what happened") when NOT armed must NOT jump!
+        let mut t4 = ReadingTracker::new();
+        t4.sync_verses(v39_ref, v39, Some(v40_ref), Some(v40));
+        let e_chat = t4.feed("and you know what happened yesterday at the church", 2.0);
+        assert!(
+            matches!(e_chat, TrackerEvent::Reading { armed: false, .. }),
+            "casual commentary must not advance when unarmed, got {e_chat:?}"
+        );
+
+        // Scenario 5: Anti-double-skip when advancing on interim then receiving final transcript
+        let mut t5 = ReadingTracker::new();
+        t5.sync_verses(v39_ref, v39, Some(v40_ref), Some(v40));
+        assert_eq!(t5.feed("and ye therefore", 3.0), TrackerEvent::AdvanceNext);
+        // Presenter advances to verse 40 & syncs tracker for 40 -> 41
+        let v41_ref = VerseRef::new(BookId(41), 12, 41);
+        let v41 = "And Peter said to him, Lord, sayest thou this parable to us, or also to all?";
+        t5.sync_verses(v40_ref, v40, Some(v41_ref), Some(v41));
+        // Final transcript arrives 0.4s later -> must track verse 40 without double-skipping!
+        let e_final = t5.feed("and ye therefore be ye ready", 3.4);
+        assert!(matches!(e_final, TrackerEvent::Reading { .. }), "must not double-skip: {e_final:?}");
+        assert!(t5.progress() > 0.2, "cursor should already track into verse 40");
     }
 }

@@ -4480,4 +4480,46 @@ mod tests {
         assert_eq!(p3.verse, VerseRef::new(BookId(42), 3, 16));
         assert!(p3.quick_picks.is_empty());
     }
+
+    #[test]
+    fn hands_free_next_verse_reading_handoff_in_presenter() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "dby".into();
+        settings.stt_auto_advance = true;
+        settings.stt_auto_jump = true;
+
+        // Luke 12:39 -> Luke 12:40 (DBY: "And ye therefore, be ye ready...")
+        let luke_12_39 = VerseRef::new(BookId(41), 12, 39);
+        let luke_12_40 = VerseRef::new(BookId(41), 12, 40);
+
+        let mut p = Presenter::default();
+        let mut actions = Vec::new();
+        p.set_verse(luke_12_39, 1.0);
+
+        // 1. Speaker reads the closing clause of Luke 12:39 and starts Luke 12:40 with "and ye"
+        //    without saying "next".
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "he would have watched and not have suffered his house to be dug",
+            false,
+            2.0,
+            &mut actions,
+        );
+        assert_eq!(p.verse, luke_12_39);
+        p.process_transcript(&lib, &mut settings, "and ye", false, 2.5, &mut actions);
+        assert_eq!(p.verse, luke_12_40, "saying 'and ye' after Luke 12:39 must auto-advance to 12:40");
+
+        // Final transcript of the same utterance arrives 0.4s later -> must NOT double-skip to 12:41!
+        p.process_transcript(&lib, &mut settings, "and ye therefore", true, 2.9, &mut actions);
+        assert_eq!(p.verse, luke_12_40, "final transcript must not double-skip past Luke 12:40");
+
+        // 2. Even if speaker never read Luke 12:39 aloud (unarmed), starting Luke 12:40 with
+        //    "and ye therefore" auto-advances smoothly to Luke 12:40!
+        let mut p2 = Presenter::default();
+        p2.set_verse(luke_12_39, 1.0);
+        p2.process_transcript(&lib, &mut settings, "and ye therefore", false, 3.0, &mut actions);
+        assert_eq!(p2.verse, luke_12_40, "unarmed 'and ye therefore' must auto-advance to Luke 12:40");
+    }
 }
