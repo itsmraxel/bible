@@ -107,6 +107,8 @@ pub struct SidebarEnv<'a> {
     /// Books pinned above the testaments, in pin order.
     pub pinned: Vec<BookId>,
     pub grouping: BookGrouping,
+    pub sermon_count: usize,
+    pub is_recording: bool,
 }
 
 pub struct Sidebar {
@@ -485,6 +487,25 @@ impl Sidebar {
                         );
                         if r.clicked() {
                             actions.push(Action::OpenPage(crate::pages::Page::Plans));
+                        }
+                        let r = row(
+                            ui,
+                            p,
+                            &Row {
+                                icon: Some(crate::icons::mic),
+                                icon_color: env.is_recording.then(|| Color32::from_rgb(0xD9, 0x4E, 0x43)),
+                                label: "Sermons",
+                                count: if env.is_recording {
+                                    Some("REC".into())
+                                } else {
+                                    (env.sermon_count > 0).then(|| env.sermon_count.to_string())
+                                },
+                                selected: env.page == crate::pages::Page::Sermons,
+                                ..Row::default()
+                            },
+                        );
+                        if r.clicked() {
+                            actions.push(Action::OpenPage(crate::pages::Page::Sermons));
                         }
                         section(ui, p, "Library", false);
                         let selected = env.page == crate::pages::Page::Translations;

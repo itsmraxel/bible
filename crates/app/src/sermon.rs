@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, anyhow};
+use bible_core::VerseRef;
 use serde::{Deserialize, Serialize};
 use transcribe_rs::vad::{EnergyVad, SileroVad, SmoothedVad, Vad};
 
@@ -59,19 +60,45 @@ impl SermonEvent {
     }
 }
 
+/// Optional user-editable metadata persisted in `<sermon_dir>/meta.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SermonMeta {
+    pub title: String,
+}
+
 /// Summary of a saved sermon directory on disk.
 #[derive(Debug, Clone)]
 pub struct SermonSummary {
     pub dir: PathBuf,
     pub name: String,
+    pub title: String,
     pub part_count: usize,
     pub duration_secs: f64,
     pub has_clean_transcript: bool,
+    pub has_draft_transcript: bool,
+}
+
+/// Parsed item from `transcript-clean.md` or `transcript.md` for rich in-app display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptItem {
+    Verse {
+        timestamp: String,
+        reference_label: String,
+        translation: String,
+        verse_ref: Option<VerseRef>,
+        text: String,
+    },
+    Spoken {
+        timestamp: String,
+        text: String,
+        mentioned_verses: Vec<VerseRef>,
+    },
 }
 
 /// Live progress snapshot for an in-flight staged batch transcription job.
 #[derive(Debug, Clone)]
 pub struct BatchProgress {
+    pub sermon_dir: PathBuf,
     pub sermon_name: String,
     pub stage: String,
     pub chunks_done: usize,
@@ -405,7 +432,7 @@ impl SermonRecorder {
     /// and attaches it immediately to `recorder_sink`.
     pub fn start(data_dir: &Path, recorder_sink: &RecorderSink) -> Result<Self> {
         let stamp = session_timestamp_string();
-        let title = format!("Sermon {stamp}");
+        let title = default_title_for_name(&stamp);
         let session_dir = sermons_root(data_dir).join(&stamp);
         fs::create_dir_all(&session_dir)?;
 
@@ -548,12 +575,17 @@ impl SermonRecorder {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.title.clone());
+        let title = load_title(&self.session_dir);
+        let has_draft_transcript =
+            !self.events.is_empty() || self.session_dir.join("transcript.md").is_file();
         Ok(SermonSummary {
             dir: self.session_dir,
             name,
+            title,
             part_count,
             duration_secs,
             has_clean_transcript: false,
+            has_draft_transcript,
         })
     }
 }
@@ -561,6 +593,56 @@ impl SermonRecorder {
 /// Root folder for all saved sermons: `<data_dir>/sermons/`.
 pub fn sermons_root(data_dir: &Path) -> PathBuf {
     data_dir.join("sermons")
+}
+
+/// Turns a session folder name like `2026-04-12_10-30-00` into a friendly default title.
+pub fn default_title_for_name(name: &str) -> String {
+    if let Some((date, time)) = name.split_once('_') {
+        let hm = time.replace('-', ":");
+        let hm = hm.get(..5).unwrap_or(&hm);
+        format!("Sermon {date} {hm}")
+    } else if name.is_empty() {
+        "Sermon".into()
+    } else {
+        format!("Sermon {name}")
+    }
+}
+
+/// Loads the user-assigned title from `<dir>/meta.json`, falling back to a friendly default.
+pub fn load_title(dir: &Path) -> String {
+    let meta_path = dir.join("meta.json");
+    if let Ok(raw) = fs::read_to_string(meta_path)
+        && let Ok(meta) = serde_json::from_str::<SermonMeta>(&raw)
+    {
+        let trimmed = meta.title.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    default_title_for_name(&name)
+}
+
+/// Persists a user-assigned title to `<dir>/meta.json`.
+pub fn save_title(dir: &Path, title: &str) -> Result<()> {
+    let trimmed = title.trim();
+    let meta_path = dir.join("meta.json");
+    if trimmed.is_empty() {
+        if meta_path.is_file() {
+            fs::remove_file(&meta_path)?;
+        }
+        return Ok(());
+    }
+    let json = serde_json::to_string_pretty(&SermonMeta { title: trimmed.to_string() })?;
+    fs::write(&meta_path, json).with_context(|| format!("Could not write {}", meta_path.display()))
+}
+
+/// Permanently removes a saved sermon folder from disk.
+pub fn delete_sermon(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Err(anyhow!("Sermon folder does not exist: {}", dir.display()));
+    }
+    fs::remove_dir_all(dir).with_context(|| format!("Could not delete {}", dir.display()))
 }
 
 /// Lists the most recent saved sermon folders (newest first).
@@ -576,17 +658,132 @@ pub fn list_recent_sermons(data_dir: &Path, limit: usize) -> Vec<SermonSummary> 
     let mut out = Vec::new();
     for dir in dirs.into_iter().take(limit) {
         let parts = discover_wav_parts(&dir);
-        if parts.is_empty() {
+        let has_clean_transcript = dir.join("transcript-clean.md").is_file();
+        let has_draft_transcript = dir.join("transcript.md").is_file();
+        if parts.is_empty() && !has_clean_transcript && !has_draft_transcript {
             continue;
         }
         let duration_secs: f64 =
             parts.iter().filter_map(|p| WavSampleReader::open(p).ok()).map(|r| r.duration_secs()).sum();
         let name =
             dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Sermon".into());
-        let has_clean_transcript = dir.join("transcript-clean.md").is_file();
-        out.push(SermonSummary { dir, name, part_count: parts.len(), duration_secs, has_clean_transcript });
+        let title = load_title(&dir);
+        out.push(SermonSummary {
+            dir,
+            name,
+            title,
+            part_count: parts.len(),
+            duration_secs,
+            has_clean_transcript,
+            has_draft_transcript,
+        });
     }
     out
+}
+
+/// Loads the best available transcript in `dir` (`transcript-clean.md` first, else `transcript.md`).
+/// Returns `Some((is_clean, markdown, plain_text))`.
+pub fn load_best_transcript(dir: &Path) -> Option<(bool, String, String)> {
+    let clean_md = dir.join("transcript-clean.md");
+    if clean_md.is_file()
+        && let Ok(md) = fs::read_to_string(&clean_md)
+    {
+        let txt =
+            fs::read_to_string(dir.join("transcript-clean.txt")).unwrap_or_else(|_| strip_markdown(&md));
+        return Some((true, md, txt));
+    }
+    let draft_md = dir.join("transcript.md");
+    if draft_md.is_file()
+        && let Ok(md) = fs::read_to_string(&draft_md)
+    {
+        let txt = fs::read_to_string(dir.join("transcript.txt")).unwrap_or_else(|_| strip_markdown(&md));
+        return Some((false, md, txt));
+    }
+    None
+}
+
+fn strip_markdown(md: &str) -> String {
+    md.lines()
+        .map(|l| l.replace('📖', "").replace("**", "").trim_start_matches(['>', '-', '#', ' ']).to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Sanitizes non-Inter emoji characters (like `📖`) out of text before rendering in egui.
+fn sanitize_ui_text(s: &str) -> String {
+    s.replace('📖', "").trim().to_string()
+}
+
+/// Parses a sermon Markdown transcript (`transcript-clean.md` or `transcript.md`) into structured
+/// spoken paragraphs and projected Scripture callouts with clickable [`VerseRef`] links.
+pub fn parse_transcript_markdown(md: &str) -> Vec<TranscriptItem> {
+    let mut items = Vec::new();
+    for raw_line in md.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Projected verse callout: `> 📖 **[00:14:22] John 3:16 (KJV)** — For God so loved...`
+        if let Some(after_quote) = line.strip_prefix('>') {
+            let cleaned = sanitize_ui_text(after_quote);
+            if let Some(rest) = cleaned.strip_prefix("**")
+                && let Some((header, tail)) = rest.split_once("**")
+            {
+                let header = header.trim();
+                let (timestamp, ref_part) = if let Some(after_open) = header.strip_prefix('[')
+                    && let Some((ts, r)) = after_open.split_once(']')
+                {
+                    (ts.trim().to_string(), r.trim())
+                } else {
+                    (String::new(), header)
+                };
+                let (reference_label, translation) = if let Some(open) = ref_part.rfind('(')
+                    && ref_part.ends_with(')')
+                {
+                    (
+                        ref_part[..open].trim().to_string(),
+                        ref_part[open + 1..ref_part.len() - 1].trim().to_string(),
+                    )
+                } else {
+                    (ref_part.to_string(), String::new())
+                };
+                let verse_ref = bible_core::reference::parse(&reference_label).map(|r| r.verse_ref());
+                let text = tail.trim().trim_start_matches(['—', '–', '-', ' ']).trim().to_string();
+                items.push(TranscriptItem::Verse {
+                    timestamp,
+                    reference_label,
+                    translation,
+                    verse_ref,
+                    text,
+                });
+                continue;
+            }
+        }
+
+        // Spoken segment: `- **[00:01:14]** Good morning church...`
+        let body = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).unwrap_or(line).trim();
+        let body = sanitize_ui_text(body);
+        if body.is_empty() {
+            continue;
+        }
+        let (timestamp, text) = if let Some(after) = body.strip_prefix("**[")
+            && let Some((ts, rest)) = after.split_once("]**")
+        {
+            (ts.trim().to_string(), rest.trim().to_string())
+        } else if let Some(after) = body.strip_prefix('[')
+            && let Some((ts, rest)) = after.split_once(']')
+        {
+            (ts.trim().to_string(), rest.trim().to_string())
+        } else {
+            (String::new(), body)
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let mentioned_verses = crate::pages::notes::mentioned(&text);
+        items.push(TranscriptItem::Spoken { timestamp, text, mentioned_verses });
+    }
+    items
 }
 
 /// Finds all `audio-part-*.wav` (or any `.wav`) files in `dir`, sorted chronologically.
@@ -850,10 +1047,7 @@ impl BatchTranscriber {
             return Err(anyhow!("No WAV audio files found in {}", sermon_dir.display()));
         }
 
-        let sermon_name = sermon_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Sermon".into());
+        let sermon_name = load_title(&sermon_dir);
         let total_secs: f64 =
             parts.iter().filter_map(|p| WavSampleReader::open(p).ok()).map(|r| r.duration_secs()).sum();
 
@@ -861,6 +1055,7 @@ impl BatchTranscriber {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         let name_bg = sermon_name.clone();
+        let progress_dir = sermon_dir.clone();
 
         thread::Builder::new()
             .name("sermon-staged-stt".into())
@@ -886,6 +1081,7 @@ impl BatchTranscriber {
             cancel,
             rx,
             progress: BatchProgress {
+                sermon_dir: progress_dir,
                 sermon_name,
                 stage: format!("Loading {}…", model.short_label()),
                 chunks_done: 0,
@@ -959,6 +1155,7 @@ fn run_staged_transcription(
         }
         let done = chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = tx.send(BatchEvent::Progress(BatchProgress {
+            sermon_dir: sermon_dir.to_path_buf(),
             sermon_name: sermon_name.to_string(),
             stage: format!("Transcribing chunk {done}"),
             chunks_done: done,
@@ -979,6 +1176,7 @@ fn run_staged_transcription(
 
         let done_now = chunks_done.load(Ordering::Relaxed);
         let _ = tx.send(BatchEvent::Progress(BatchProgress {
+            sermon_dir: sermon_dir.to_path_buf(),
             sermon_name: sermon_name.to_string(),
             stage: format!("Part {}/{} · chunk {done_now}", part_idx + 1, parts.len()),
             chunks_done: done_now,
@@ -1019,7 +1217,7 @@ fn run_staged_transcription(
         a.timestamp_secs().partial_cmp(&b.timestamp_secs()).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let title = format!("Sermon {sermon_name} (Clean Staged Transcript)");
+    let title = format!("{} (Clean Staged Transcript)", load_title(sermon_dir));
     write_exports(sermon_dir, "transcript-clean", &title, &clean_events)?;
     Ok(chunks_done)
 }
@@ -1159,5 +1357,68 @@ mod tests {
             prev_start = c.start_secs;
         }
         assert!(chunks.last().unwrap().end_secs >= 64.0, "must cover full 65s duration");
+    }
+
+    #[test]
+    fn sermon_meta_title_roundtrip_and_delete() {
+        let root = temp_dir("meta");
+        let dir = root.join("2026-04-12_10-30-00");
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(load_title(&dir), "Sermon 2026-04-12 10:30");
+        save_title(&dir, "Sunday Morning: Grace & Peace").unwrap();
+        assert_eq!(load_title(&dir), "Sunday Morning: Grace & Peace");
+
+        // Clearing title removes meta.json and restores default.
+        save_title(&dir, "   ").unwrap();
+        assert_eq!(load_title(&dir), "Sermon 2026-04-12 10:30");
+
+        delete_sermon(&dir).unwrap();
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_transcript_markdown_strips_emoji_and_extracts_verses() {
+        let md = "\
+# Sunday Morning
+
+- **[00:00:12]** Good morning church, let us consider Romans 8:28 together today.
+
+> 📖 **[00:01:05] John 3:16 (KJV)** — For God so loved the world, that he gave his only begotten Son.
+
+- **[00:02:10]** Compare that with Psalm 23:1 and 1 John 4:8.
+";
+        let items = parse_transcript_markdown(md);
+        assert_eq!(items.len(), 3);
+
+        match &items[0] {
+            TranscriptItem::Spoken { timestamp, text, mentioned_verses } => {
+                assert_eq!(timestamp, "00:00:12");
+                assert!(!text.contains('📖'));
+                assert_eq!(mentioned_verses.len(), 1);
+                assert_eq!(mentioned_verses[0], VerseRef::new(bible_core::BookId(44), 8, 28));
+            }
+            other => panic!("expected Spoken, got {other:?}"),
+        }
+
+        match &items[1] {
+            TranscriptItem::Verse { timestamp, reference_label, translation, verse_ref, text } => {
+                assert_eq!(timestamp, "00:01:05");
+                assert_eq!(reference_label, "John 3:16");
+                assert_eq!(translation, "KJV");
+                assert_eq!(*verse_ref, Some(VerseRef::new(bible_core::BookId(42), 3, 16)));
+                assert!(text.starts_with("For God so loved"));
+                assert!(!text.contains('📖'));
+            }
+            other => panic!("expected Verse, got {other:?}"),
+        }
+
+        match &items[2] {
+            TranscriptItem::Spoken { mentioned_verses, .. } => {
+                assert_eq!(mentioned_verses.len(), 2);
+            }
+            other => panic!("expected Spoken, got {other:?}"),
+        }
     }
 }

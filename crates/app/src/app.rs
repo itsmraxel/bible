@@ -90,6 +90,9 @@ pub struct Settings {
     /// Persisted Service Playlist / Sermon Passages queue in Presentation Mode.
     #[serde(default)]
     pub presenter_service_queue: Vec<SavedVerse>,
+    /// Automatically launch staged clean offline transcription after stopping a sermon recording.
+    #[serde(default)]
+    pub sermon_auto_clean_transcribe: bool,
 }
 
 /// Serde-friendly persisted verse reference `(book, chapter, verse)` for Presentation Mode.
@@ -157,6 +160,7 @@ impl Default for Settings {
             presenter_projector_mode: false,
             presenter_main_text: None,
             presenter_service_queue: Vec::new(),
+            sermon_auto_clean_transcribe: false,
         }
     }
 }
@@ -1459,6 +1463,34 @@ impl BibleApp {
             }
             "stt-error" => {
                 self.stt.status = crate::stt::engine::SttStatus::Error(arg.to_string());
+            }
+            "demo-sermon" => {
+                let root = crate::sermon::sermons_root(&self.data_dir);
+                let s1 = root.join("2026-04-12_10-30-00");
+                let _ = std::fs::create_dir_all(&s1);
+                let _ = crate::sermon::save_title(&s1, "Sunday Morning: The Good Shepherd");
+                let md1 = concat!(
+                    "# Sunday Morning: The Good Shepherd (Clean Staged Transcript)\n\n",
+                    "- **[00:00:14]** Good morning church, welcome to our Sunday service. Before we open our main passage, remember the promise in Romans 8:28 that all things work together for good.\n\n",
+                    "> 📖 **[00:01:08] John 3:16 (KJV)** — For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life.\n\n",
+                    "- **[00:02:45]** Notice how the Shepherd leads His flock beside still waters in Psalm 23:1 and calls His sheep by name in John 10:11.\n\n",
+                    "> 📖 **[00:04:12] Psalm 23:1 (KJV)** — The LORD is my shepherd; I shall not want.\n\n",
+                    "- **[00:05:30]** Let us carry this assurance into the week ahead, trusting His faithful provision every step of the way.\n"
+                );
+                let _ = std::fs::write(s1.join("transcript-clean.md"), md1);
+                let _ = std::fs::write(s1.join("transcript-clean.txt"), md1.replace('📖', ""));
+
+                let s2 = root.join("2026-04-10_19-00-00");
+                let _ = std::fs::create_dir_all(&s2);
+                let _ = crate::sermon::save_title(&s2, "Midweek Bible Study (Zoom Call)");
+                let md2 = concat!(
+                    "# Midweek Bible Study (Zoom Call)\n\n",
+                    "- **[00:00:22]** Welcome everyone joining on Zoom tonight. Let us turn to Philippians 4:6 as we pray together.\n"
+                );
+                let _ = std::fs::write(s2.join("transcript.md"), md2);
+                let _ = std::fs::write(s2.join("transcript.txt"), md2);
+                self.stt.refresh_sermons();
+                self.pages.sermons.selected = Some(s1);
             }
             _ => eprintln!("BIBLE_RS_DEMO: unknown step {step:?}"),
         }
@@ -2809,6 +2841,12 @@ impl eframe::App for BibleApp {
             self.end_frame(&ctx, frame, frame_start, actions);
             return;
         }
+        // Keep standalone sermon recording, staged batch transcription, model downloads, and
+        // Settings audio checks polling smoothly outside Presentation Mode.
+        if self.stt.needs_background_poll() {
+            let _ = self.stt.poll();
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         #[cfg(target_os = "macos")]
         self.toolbar_items.clear();
         // The sidebar slides in from the window's edge at its full width, so nothing in it is laid
@@ -2856,6 +2894,8 @@ impl eframe::App for BibleApp {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     child.set_clip_rect(content);
+                    let sermon_count = self.stt.sermon_count(&self.data_dir);
+                    let is_recording = self.stt.is_recording();
                     let env = crate::sidebar::SidebarEnv {
                         library: &self.library,
                         study: &self.study,
@@ -2875,6 +2915,8 @@ impl eframe::App for BibleApp {
                         page: self.pages.page,
                         pinned: self.settings.pinned(),
                         grouping: self.settings.book_grouping,
+                        sermon_count,
+                        is_recording,
                     };
                     self.sidebar.show(&mut child, &env, &mut self.settings.whole_words, &mut actions);
                 });
@@ -2886,15 +2928,29 @@ impl eframe::App for BibleApp {
             // A page in the reader's place, under the same toolbar.
             if !self.pages.reader() {
                 let query = self.pages.query.clone();
-                let env = crate::pages::PageEnv {
-                    library: &self.library,
-                    study: &self.study,
-                    settings: &self.settings,
-                    query: &query,
-                    toolbar: self.chrome.height,
-                    note_saves: &self.note_saves,
-                };
-                self.pages.show(ui, full, &env, &mut actions);
+                if self.pages.page == crate::pages::Page::Sermons {
+                    self.pages.sermons.show(
+                        ui,
+                        full,
+                        self.chrome.height,
+                        &query,
+                        &self.library,
+                        &mut self.settings,
+                        &mut self.stt,
+                        &mut actions,
+                    );
+                    self.pages.scrolled = false;
+                } else {
+                    let env = crate::pages::PageEnv {
+                        library: &self.library,
+                        study: &self.study,
+                        settings: &self.settings,
+                        query: &query,
+                        toolbar: self.chrome.height,
+                        note_saves: &self.note_saves,
+                    };
+                    self.pages.show(ui, full, &env, &mut actions);
+                }
                 if self.pages.page == crate::pages::Page::Ark {
                     self.object_rect = Some(egui::Rect::from_min_max(
                         egui::pos2(full.left(), full.top() + self.chrome.height),

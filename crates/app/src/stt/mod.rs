@@ -6,18 +6,18 @@
 //! model loading/inference, live multi-part WAV sermon recording, staged offline transcription,
 //! and on-demand multi-model downloads while keeping the UI thread 100% non-blocking.
 
-pub mod audio;
-pub mod engine;
-#[cfg(target_os = "macos")]
-pub mod macos_tap;
-pub mod models;
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+pub mod audio;
+pub mod engine;
+#[cfg(target_os = "macos")]
+pub mod macos_tap;
+pub mod models;
 
 use crate::semantic::SemanticController;
 use crate::sermon::{self, BatchProgress, BatchTranscriber, SermonRecorder, SermonSummary};
@@ -55,7 +55,7 @@ impl DownloadProgress {
 }
 
 /// Top-level controller owned by the application and shared between Onboarding, Presentation Mode,
-/// and Settings.
+/// Sermons Library, and Settings.
 pub struct SttController {
     capture: Option<AudioCapture>,
     /// True if `capture` was started solely for sermon recording (no live STT worker running).
@@ -67,6 +67,9 @@ pub struct SttController {
     batch: Option<BatchTranscriber>,
     pub last_sermon_notice: Option<String>,
     pub last_recorded_dir: Option<PathBuf>,
+    /// Set after stopping a recording when auto-clean transcription isn't enabled, prompting the
+    /// user with a 1-click "Run Clean Transcript" banner.
+    pub pending_clean_prompt: Option<PathBuf>,
     recent_sermons_cache: Option<Vec<SermonSummary>>,
     stop_flag: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
@@ -96,6 +99,7 @@ impl Default for SttController {
             batch: None,
             last_sermon_notice: None,
             last_recorded_dir: None,
+            pending_clean_prompt: None,
             recent_sermons_cache: None,
             stop_flag: None,
             worker: None,
@@ -135,6 +139,17 @@ impl SttController {
         self.recorder.is_some()
     }
 
+    /// True if any background STT, recording, staged batch, model download, semantic indexing,
+    /// or audio level test work requires periodic UI polling outside Presentation Mode.
+    pub fn needs_background_poll(&self) -> bool {
+        self.is_recording()
+            || self.is_active()
+            || self.batch.is_some()
+            || self.has_pending_downloads()
+            || self.semantic.is_busy()
+            || self.is_testing_audio()
+    }
+
     /// Elapsed recorded duration in seconds (0.0 when not recording).
     pub fn recording_elapsed_secs(&self) -> f64 {
         self.recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0)
@@ -164,11 +179,7 @@ impl SttController {
 
     /// Starts a lightweight pre-flight audio level check (no ONNX model needed) so users can
     /// verify microphone or system-audio permissions & input levels in Settings before a service.
-    pub fn start_audio_test(
-        &mut self,
-        source_mode: AudioSourceMode,
-        preferred_device: Option<&str>,
-    ) {
+    pub fn start_audio_test(&mut self, source_mode: AudioSourceMode, preferred_device: Option<&str>) {
         if self.is_active() || self.is_recording() {
             return;
         }
@@ -221,9 +232,14 @@ impl SttController {
         self.devices_cache = Some(audio::list_input_devices());
     }
 
-    /// Returns cached recent saved sermon sessions (newest first).
+    /// Returns cached saved sermon sessions (newest first, up to 50).
     pub fn recent_sermons(&mut self, data_dir: &Path) -> &[SermonSummary] {
-        self.recent_sermons_cache.get_or_insert_with(|| sermon::list_recent_sermons(data_dir, 6))
+        self.recent_sermons_cache.get_or_insert_with(|| sermon::list_recent_sermons(data_dir, 50))
+    }
+
+    /// Number of saved sermons in `<data_dir>/sermons/` (cached).
+    pub fn sermon_count(&mut self, data_dir: &Path) -> usize {
+        self.recent_sermons(data_dir).len()
     }
 
     /// Invalidates the recent sermons cache so it reloads on next draw.
@@ -325,6 +341,7 @@ impl SttController {
             return;
         }
         self.stop_audio_test();
+        self.pending_clean_prompt = None;
         match SermonRecorder::start(data_dir, &self.recorder_sink) {
             Ok(rec) => {
                 let dir_name = rec
@@ -383,7 +400,7 @@ impl SttController {
                 self.last_recorded_dir = Some(summary.dir.clone());
                 self.last_sermon_notice = Some(format!(
                     "Saved {} ({} · {} WAV part{}) + .md / .txt / .srt",
-                    summary.name,
+                    summary.title,
                     sermon::format_hms(summary.duration_secs),
                     summary.part_count.max(1),
                     if summary.part_count == 1 { "" } else { "s" }
@@ -395,6 +412,36 @@ impl SttController {
                 None
             }
         }
+    }
+
+    /// Stops the active recording and hands off smoothly to staged clean transcription:
+    /// - When `auto_clean` is enabled and a local model is installed, launches staged transcription immediately.
+    /// - Otherwise sets `pending_clean_prompt` so the UI offers a 1-click "Run Clean Transcript" action.
+    pub fn stop_recording_with_handoff(
+        &mut self,
+        data_dir: &Path,
+        preferred_model: SttModelId,
+        auto_clean: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<SermonSummary> {
+        let summary = self.stop_recording()?;
+        if summary.part_count > 0 {
+            if auto_clean
+                && self.batch.is_none()
+                && models::first_installed(data_dir, preferred_model).is_some()
+            {
+                self.pending_clean_prompt = None;
+                self.start_staged_transcription(
+                    data_dir.to_path_buf(),
+                    summary.dir.clone(),
+                    preferred_model,
+                    wake,
+                );
+            } else {
+                self.pending_clean_prompt = Some(summary.dir.clone());
+            }
+        }
+        Some(summary)
     }
 
     /// Logs a projected Bible verse into the currently active sermon recording (if recording).
@@ -416,6 +463,9 @@ impl SttController {
         if self.batch.is_some() {
             self.last_sermon_notice = Some("A staged transcription is already running.".into());
             return;
+        }
+        if self.pending_clean_prompt.as_ref() == Some(&sermon_dir) {
+            self.pending_clean_prompt = None;
         }
         match BatchTranscriber::spawn(data_dir, sermon_dir, preferred_model, wake) {
             Ok(job) => {
@@ -573,10 +623,7 @@ impl SttController {
                 self.recent_sermons_cache = None;
                 match result {
                     Ok(chunks) => {
-                        let name = dir
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "sermon".into());
+                        let name = sermon::load_title(&dir);
                         self.last_sermon_notice = Some(format!(
                             "Clean transcript ready for {name} ({chunks} chunks → transcript-clean.md/.txt/.srt)"
                         ));

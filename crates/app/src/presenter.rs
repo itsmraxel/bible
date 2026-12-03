@@ -877,7 +877,13 @@ impl Presenter {
         stt: &mut SttController,
     ) {
         if stt.is_recording() {
-            let _ = stt.stop_recording();
+            let wake_ctx = ctx.clone();
+            let _ = stt.stop_recording_with_handoff(
+                library.data_dir(),
+                settings.stt_model,
+                settings.sermon_auto_clean_transcribe,
+                move || wake_ctx.request_repaint(),
+            );
             self.last_logged_verse = None;
         } else {
             let wake_ctx = ctx.clone();
@@ -2413,10 +2419,10 @@ impl Presenter {
             egui::UiBuilder::new().max_rect(right_area).layout(egui::Layout::top_down(Align::Min)),
         );
         desk_ui.set_clip_rect(right_area);
-        self.show_operator_desk(&mut desk_ui, library, settings, stt, now);
+        self.show_operator_desk(&mut desk_ui, library, settings, stt, now, actions);
     }
 
-    fn show_operator_desk(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, stt: &mut SttController, now: f64) {
+    fn show_operator_desk(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, stt: &mut SttController, now: f64, actions: &mut Vec<Action>) {
         let p = settings.theme.palette();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.paper);
@@ -2519,7 +2525,7 @@ impl Presenter {
         match self.operator_tab {
             OperatorTab::Chapter => self.show_chapter_tab(&mut body_ui, library, settings, now),
             OperatorTab::Search => self.show_search_tab(&mut body_ui, library, settings, stt, now),
-            OperatorTab::Service => self.show_service_tab(&mut body_ui, library, settings, stt, now),
+            OperatorTab::Service => self.show_service_tab(&mut body_ui, library, settings, stt, now, actions),
         }
     }
 
@@ -3123,6 +3129,7 @@ impl Presenter {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_service_tab(
         &mut self,
         ui: &mut Ui,
@@ -3130,6 +3137,7 @@ impl Presenter {
         settings: &Settings,
         stt: &mut SttController,
         now: f64,
+        actions: &mut Vec<Action>,
     ) {
         let p = settings.theme.palette();
 
@@ -3422,13 +3430,24 @@ impl Presenter {
                 theme::ui_bold(10.5),
                 p.ink_3,
             );
-            let (_, open_resp) = Button::new(Kind::Ghost, "Folder")
+            let (folder_r, open_resp) = Button::new(Kind::Ghost, "Folder")
                 .small()
                 .show_right(ui, p, sh.right() - 10.0, sh.center().y, Id::unique("op-sermon-folder"));
             if open_resp.clicked() {
                 let dir = sermon::sermons_root(library.data_dir());
                 let _ = std::fs::create_dir_all(&dir);
                 crate::app::reveal(&dir);
+            }
+            let (_, lib_resp) = Button::new(Kind::Ghost, "Library")
+                .small()
+                .show_right(ui, p, folder_r.left() - 4.0, sh.center().y, Id::unique("op-sermon-library"));
+            if lib_resp.clicked() {
+                let ctx_exit = ui.ctx().clone();
+                if !stt.is_recording() {
+                    stt.stop();
+                }
+                self.exit(&ctx_exit);
+                actions.push(Action::OpenPage(crate::pages::Page::Sermons));
             }
 
             let ctx = ui.ctx().clone();
@@ -3522,9 +3541,48 @@ impl Presenter {
                 );
             }
 
+            if let Some(pending_dir) = stt.pending_clean_prompt.clone()
+                && stt.batch_progress().is_none()
+            {
+                let (hr_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                let card = hr_row.shrink2(vec2(10.0, 2.0));
+                ui.painter().rect_filled(card, 8.0, p.accent_soft);
+                ui.painter().rect_stroke(card, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×")
+                    .small()
+                    .show_right(ui, p, card.right() - 4.0, card.center().y, Id::unique("op-handoff-dismiss"));
+                let (run_r, run_resp) = Button::new(Kind::Primary, "Clean Transcribe")
+                    .small()
+                    .show_right(ui, p, dis_r.left() - 4.0, card.center().y, Id::unique("op-handoff-run"));
+                let msg = crate::pages::elide(
+                    ui.painter(),
+                    "Recording saved — run clean transcript?",
+                    &text::SMALL.font(),
+                    (run_r.left() - card.left() - 16.0).max(50.0),
+                );
+                ui.painter().text(
+                    pos2(card.left() + 10.0, card.center().y),
+                    Align2::LEFT_CENTER,
+                    msg,
+                    text::SMALL.font(),
+                    p.ink,
+                );
+                if run_resp.clicked() {
+                    let wake_ctx = ctx.clone();
+                    stt.start_staged_transcription(
+                        library.data_dir().to_path_buf(),
+                        pending_dir,
+                        settings.stt_model,
+                        move || wake_ctx.request_repaint(),
+                    );
+                } else if dis_resp.clicked() {
+                    stt.pending_clean_prompt = None;
+                }
+            }
+
             let recent = stt.recent_sermons(library.data_dir()).to_vec();
             let mut transcribe_dir: Option<std::path::PathBuf> = None;
-            for (i, item) in recent.iter().enumerate() {
+            for (i, item) in recent.iter().take(6).enumerate() {
                 let (row_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
                 let card = row_r.shrink2(vec2(10.0, 2.0));
                 ui.painter().rect_filled(card, 7.0, p.sidebar);
@@ -3535,10 +3593,16 @@ impl Presenter {
                     if item.part_count == 1 { "" } else { "s" },
                     if item.has_clean_transcript { " · Clean" } else { "" }
                 );
+                let title_elided = crate::pages::elide(
+                    ui.painter(),
+                    &item.title,
+                    &theme::ui_medium(12.0),
+                    (card.width() - 168.0).max(60.0),
+                );
                 ui.painter().text(
                     pos2(card.left() + 10.0, card.top() + 13.0),
                     Align2::LEFT_CENTER,
-                    &item.name,
+                    title_elided,
                     theme::ui_medium(12.0),
                     p.ink,
                 );

@@ -2046,7 +2046,7 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
     let is_live = stt.is_active() || stt.is_recording();
     let level = (stt.level() * 3.5).clamp(0.0, 1.0);
 
-    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
+    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
         let right = r.right() - 16.0;
         let cy = r.center().y;
         match i {
@@ -2219,6 +2219,22 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
                         }
                     }
                 });
+            }
+            6 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-run clean transcript",
+                    Some("Automatically run offline Parakeet transcription when a recording stops"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("sermon-auto-clean"),
+                    &mut settings.sermon_auto_clean_transcribe,
+                );
             }
             _ => {
                 row_label(

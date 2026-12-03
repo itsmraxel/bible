@@ -717,6 +717,17 @@ pub fn dot(p: &Painter, center: Pos2, radius: f32, c: Color32) {
     p.circle_filled(center, radius, c);
 }
 
+
+/// A studio microphone (Sermons & live speech recording).
+pub fn mic(p: &Painter, r: Rect, c: Color32) {
+    let g = Grid::new(p, r, c);
+    g.rect(7.25, 2.75, 5.5, 9.0, 2.75);
+    let pts: Vec<Pos2> = Grid::arc(10.0, 9.75, 5.0, 0.0, PI).map(|(x, y)| g.p(x, y)).collect();
+    g.polyline(pts, false);
+    g.line(&[(10.0, 14.75), (10.0, 17.25)]);
+    g.line(&[(7.25, 17.25), (12.75, 17.25)]);
+}
+
 /// A rectangle of `size` points centred on `center`, for placing an icon.
 pub fn icon_rect(center: Pos2, size: f32) -> Rect {
     Rect::from_center_size(center, vec2(size, size))
