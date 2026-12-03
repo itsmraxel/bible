@@ -494,7 +494,6 @@ fn is_non_book_stopword(w: &str) -> bool {
             | "says"
             | "told"
             | "gave"
-            | "come"
             | "going"
             | "into"
             | "back"

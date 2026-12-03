@@ -93,6 +93,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSRequiresAquaSystemAppearance</key><false/>
+  <key>NSMicrophoneUsageDescription</key><string>Bible uses the microphone locally on your computer to detect spoken Bible verses and advance Presentation Mode. Audio never leaves your device.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

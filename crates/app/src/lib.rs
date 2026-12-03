@@ -42,6 +42,7 @@ pub mod settings_ui;
 pub mod share_sheet;
 pub mod shortcuts_overlay;
 pub mod sidebar;
+pub mod stt;
 pub mod study_sync;
 pub mod theme;
 pub mod time;

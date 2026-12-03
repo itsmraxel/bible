@@ -69,6 +69,13 @@ pub struct Settings {
     pub book_grouping: BookGrouping,
     /// Data → Study Library (beta): the folder the study syncs with, if any.
     pub study_library: Option<String>,
+    /// Presentation Mode: local ONNX speech recognition model & preferences.
+    pub stt_model: crate::stt::models::SttModelId,
+    pub stt_device: Option<String>,
+    #[serde(default = "yes")]
+    pub stt_auto_jump: bool,
+    #[serde(default = "yes")]
+    pub stt_auto_advance: bool,
 }
 
 fn yes() -> bool {
@@ -106,6 +113,10 @@ impl Default for Settings {
             pinned_books: Vec::new(),
             book_grouping: BookGrouping::Testament,
             study_library: None,
+            stt_model: crate::stt::models::SttModelId::ParakeetV3Int8,
+            stt_device: None,
+            stt_auto_jump: true,
+            stt_auto_advance: true,
         }
     }
 }
@@ -344,6 +355,7 @@ pub struct BibleApp {
     focus: bool,
     /// Presentation / Projection mode with faded next-verse preview.
     presenter: crate::presenter::Presenter,
+    stt: crate::stt::SttController,
     /// Screenshots: show focus mode's reveal bar as if the pointer were at the top.
     focus_reveal: bool,
     /// When an automatic backup was last considered (egui time).
@@ -484,6 +496,7 @@ impl BibleApp {
             reminded: None,
             focus: false,
             presenter: crate::presenter::Presenter::default(),
+            stt: crate::stt::SttController::default(),
             focus_reveal: false,
             backup_checked: None,
             study_sync: Default::default(),
@@ -566,6 +579,9 @@ impl BibleApp {
     }
 
     fn poll_tasks(&mut self, _ctx: &egui::Context) {
+        if !self.presenter.active {
+            let _ = self.stt.poll();
+        }
         while let Ok(r) = self.task_rx.try_recv() {
             match r {
                 TaskResult::Bibles(r) => {
@@ -1128,6 +1144,7 @@ impl BibleApp {
             }
             Action::TogglePresenter => {
                 if self.presenter.active {
+                    self.stt.stop();
                     self.presenter.exit(ctx);
                 } else {
                     let target = self
@@ -2698,7 +2715,7 @@ impl eframe::App for BibleApp {
         }
         if self.presenter.active {
             egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-                self.presenter.show(ui, &self.library, &mut self.settings, &mut actions);
+                self.presenter.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions);
             });
             self.end_frame(&ctx, frame, frame_start, actions);
             return;
@@ -2964,6 +2981,7 @@ impl eframe::App for BibleApp {
                 &mut self.library,
                 &mut self.settings,
                 &self.study,
+                &mut self.stt,
                 &mut actions,
                 &tx,
                 &mut import,

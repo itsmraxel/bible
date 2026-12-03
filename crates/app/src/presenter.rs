@@ -11,8 +11,9 @@
 
 use std::sync::Arc;
 
-use bible_core::library::{Chapter, Library};
+use bible_core::library::{Chapter, EntryKind, Library};
 use bible_core::model::{MarkKind, Style, Translation, VerseView};
+use bible_core::speech_match::{self, ReadingTracker, SpokenIntent, TrackerEvent};
 use bible_core::{ChapterIdx, VerseRef};
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -26,6 +27,9 @@ use crate::actions::Action;
 use crate::app::Settings;
 use crate::icons;
 use crate::motion::Spring;
+use crate::stt::SttController;
+use crate::stt::engine::SttStatus;
+use crate::stt::models::{self, SttModelId};
 use crate::theme::{self, Palette, SERIF, SERIF_ITALIC, SERIF_SEMIBOLD, Theme, text};
 use crate::widgets::{self, Button, CapsuleButton, Kind};
 
@@ -132,6 +136,15 @@ pub enum StageContent {
     Error { reference_label: String, message: String },
 }
 
+/// Spoken verse suggestion awaiting 1-click confirmation when Auto-Jump is off (or on lower-confidence quote matches).
+#[derive(Debug, Clone)]
+pub struct PendingJump {
+    pub vref: VerseRef,
+    pub label: String,
+    pub reason: &'static str,
+    pub heard: String,
+}
+
 pub struct Presenter {
     pub active: bool,
     pub projector_window: bool,
@@ -148,8 +161,20 @@ pub struct Presenter {
     anim_since: f64,
     /// Whether single-screen mode switched the main viewport into fullscreen.
     entered_fullscreen: bool,
-    /// Optional status line from live speech tracking (populated by STT module).
+    /// Optional status line from live speech tracking.
     pub live_status: Option<String>,
+    /// Live 2-verse reading tracker (active verse + faded next-verse preview handoff).
+    tracker: ReadingTracker,
+    /// Rolling window of recent finalized words for cross-chunk reference/quote detection.
+    rolling_words: Vec<String>,
+    /// Most recent transcript line heard from the local STT engine.
+    last_transcript: String,
+    /// Optional confirmation banner before jumping to a detected verse.
+    pub pending_jump: Option<PendingJump>,
+    /// Operator lock that pauses automatic next-verse stepping while keeping mic listening active.
+    pub advance_locked: bool,
+    /// Avoid repeating an identical spoken jump back-to-back within a short window.
+    last_spoken_jump: Option<(VerseRef, f64)>,
 }
 
 impl Default for Presenter {
@@ -168,6 +193,12 @@ impl Default for Presenter {
             anim_since: 0.0,
             entered_fullscreen: false,
             live_status: None,
+            tracker: ReadingTracker::new(),
+            rolling_words: Vec::new(),
+            last_transcript: String::new(),
+            pending_jump: None,
+            advance_locked: false,
+            last_spoken_jump: None,
         }
     }
 }
@@ -255,11 +286,196 @@ impl Presenter {
     ///   auto-hiding minimal controls.
     /// - When `projector_window == true`, renders the Operator Console in the main window AND
     ///   spawns a separate native OS window (`ViewportId("projector")`) showing pure stage output.
+    /// Toggles local Speech-to-Text listening on or off.
+    pub fn toggle_listening(
+        &mut self,
+        ctx: &egui::Context,
+        library: &Library,
+        settings: &Settings,
+        stt: &mut SttController,
+    ) {
+        if stt.is_active() {
+            stt.stop();
+            self.live_status = None;
+        } else {
+            let wake_ctx = ctx.clone();
+            stt.start(
+                library.data_dir(),
+                settings.stt_model,
+                settings.stt_device.as_deref(),
+                move || wake_ctx.request_repaint(),
+            );
+        }
+    }
+
+    /// Processes an incoming local STT transcript chunk (partial or final):
+    /// 1. Explicit spoken references (`"John 3:16"`, `"Psalm twenty three"`, `"verse 18"`, `"next verse"`).
+    /// 2. Live 2-verse reading tracker (advances seamlessly when finishing active verse or starting faded preview).
+    /// 3. Spoken quote matching on finalized utterances using the active local (or bundled) search index.
+    pub fn process_transcript(
+        &mut self,
+        library: &Library,
+        settings: &Settings,
+        text: &str,
+        is_final: bool,
+        now: f64,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.last_transcript = trimmed.to_string();
+
+        // Maintain a rolling 28-word buffer across recent utterances so references spanning a
+        // pause (e.g. "turn to" + "first corinthians 13 verse 4") are still caught.
+        let new_words: Vec<String> = trimmed.split_whitespace().map(|w| w.to_string()).collect();
+        if is_final {
+            self.rolling_words.extend(new_words.iter().cloned());
+            if self.rolling_words.len() > 28 {
+                let drop = self.rolling_words.len() - 28;
+                self.rolling_words.drain(..drop);
+            }
+        }
+        let rolling_tail = if is_final {
+            let start = self.rolling_words.len().saturating_sub(14);
+            self.rolling_words[start..].join(" ")
+        } else {
+            let mut combined: Vec<&str> = self
+                .rolling_words
+                .iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|s| s.as_str())
+                .collect();
+            combined.extend(new_words.iter().map(|s| s.as_str()));
+            combined.join(" ")
+        };
+
+        // 1. Explicit spoken references & voice commands.
+        let intent = speech_match::parse_spoken_reference(trimmed, Some(self.verse))
+            .or_else(|| speech_match::parse_spoken_reference(&rolling_tail, Some(self.verse)));
+
+        if let Some(intent) = intent {
+            match intent {
+                SpokenIntent::NextVerse => {
+                    if self.step_next(library, &settings.translation, now) {
+                        self.rolling_words.clear();
+                        self.pending_jump = None;
+                        self.live_status = Some(format!("Voice command → {}", format_vref(self.verse)));
+                    }
+                    return;
+                }
+                SpokenIntent::PrevVerse => {
+                    if self.step_prev(library, &settings.translation, now) {
+                        self.rolling_words.clear();
+                        self.pending_jump = None;
+                        self.live_status = Some(format!("Voice command → {}", format_vref(self.verse)));
+                    }
+                    return;
+                }
+                SpokenIntent::Reference { reference, confidence, .. } => {
+                    let target = VerseRef::new(reference.book, reference.chapter, reference.verse.unwrap_or(1));
+                    let duplicate = self
+                        .last_spoken_jump
+                        .is_some_and(|(v, t)| v == target && (now - t).abs() < 4.0);
+                    if target != self.verse && !duplicate {
+                        let label = format_vref(target);
+                        if settings.stt_auto_jump && confidence >= 0.72 {
+                            self.set_verse(target, now);
+                            self.last_spoken_jump = Some((target, now));
+                            self.pending_jump = None;
+                            self.rolling_words.clear();
+                            self.live_status = Some(format!("Spoken reference → {label}"));
+                        } else {
+                            self.pending_jump = Some(PendingJump {
+                                vref: target,
+                                label,
+                                reason: "Spoken reference",
+                                heard: trimmed.to_string(),
+                            });
+                        }
+                    }
+                    return;
+                }
+                SpokenIntent::Quote { .. } => {}
+            }
+        }
+
+        // 2. Live 2-verse reading tracker (advances when speaker finishes active verse or begins reading
+        //    the faded next-verse preview).
+        if settings.stt_auto_advance && !self.advance_locked {
+            let stage = self.resolve(library, &settings.translation);
+            sync_tracker(&mut self.tracker, &stage);
+            match self.tracker.feed(trimmed, now) {
+                TrackerEvent::AdvanceNext => {
+                    if self.step_next(library, &settings.translation, now) {
+                        self.rolling_words.clear();
+                        self.pending_jump = None;
+                        self.live_status = Some(format!("Auto-advanced → {}", format_vref(self.verse)));
+                    }
+                    return;
+                }
+                TrackerEvent::StepPrev => {
+                    if self.step_prev(library, &settings.translation, now) {
+                        self.rolling_words.clear();
+                        self.pending_jump = None;
+                        self.live_status = Some(format!("Stepped back → {}", format_vref(self.verse)));
+                    }
+                    return;
+                }
+                TrackerEvent::Reading { .. } => {}
+            }
+        }
+
+        // 3. Spoken quote matching on finalized utterances when speaker isn't actively reading the
+        //    current verse (uses active local translation or bundled fallback so it works even with
+        //    online YouVersion translations!).
+        if is_final && self.tracker.progress() < 0.35 {
+            if let Some(t) = local_index_translation(library, &settings.translation) {
+                let window = self.rolling_words.join(" ");
+                if let Some(SpokenIntent::Quote { verse, confidence, .. }) =
+                    speech_match::match_spoken_quote(&t, &window, Some(self.verse))
+                {
+                    let duplicate = self
+                        .last_spoken_jump
+                        .is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
+                    if verse != self.verse && !duplicate {
+                        let label = format_vref(verse);
+                        if settings.stt_auto_jump && confidence >= 0.72 {
+                            self.set_verse(verse, now);
+                            self.last_spoken_jump = Some((verse, now));
+                            self.pending_jump = None;
+                            self.rolling_words.clear();
+                            self.live_status = Some(format!("Matched quote → {label}"));
+                        } else {
+                            self.pending_jump = Some(PendingJump {
+                                vref: verse,
+                                label,
+                                reason: "Matched Scripture quote",
+                                heard: trimmed.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders Presentation Mode for the current frame.
+    ///
+    /// - When `projector_window == false`, renders the full stage in the main window with
+    ///   auto-hiding minimal controls.
+    /// - When `projector_window == true`, renders the Operator Console in the main window AND
+    ///   spawns a separate native OS window (`ViewportId("projector")`) showing pure stage output.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         library: &Library,
         settings: &mut Settings,
+        stt: &mut SttController,
         actions: &mut Vec<Action>,
     ) {
         let ctx = ui.ctx().clone();
@@ -275,14 +491,37 @@ impl Presenter {
         // Handle presenter keyboard navigation (when not typing in a text input).
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
-            self.handle_keys(&ctx, library, &translation_id, now);
+            self.handle_keys(&ctx, library, settings, stt, now);
         }
 
         if !self.active {
+            stt.stop();
             return;
         }
 
-        let content = self.resolve(library, &translation_id);
+        // Resolve stage first so ReadingTracker has the exact current + faded next verse text.
+        let mut content = self.resolve(library, &translation_id);
+        sync_tracker(&mut self.tracker, &content);
+
+        // Drain live local STT transcripts & download updates.
+        let transcripts = stt.poll();
+        let mut verse_changed = false;
+        let before = self.verse;
+        for (text, is_final) in transcripts {
+            self.process_transcript(library, settings, &text, is_final, now);
+            if self.verse != before {
+                verse_changed = true;
+                let updated = self.resolve(library, &translation_id);
+                sync_tracker(&mut self.tracker, &updated);
+                content = updated;
+            }
+        }
+        if verse_changed {
+            ctx.request_repaint();
+        }
+        if stt.is_active() || stt.download.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
         let blackout_t = ctx.animate_bool_with_time(
             Id::unique("presenter-blackout"),
             self.blackout,
@@ -311,6 +550,7 @@ impl Presenter {
                 ui,
                 library,
                 settings,
+                stt,
                 &content,
                 stage_colors,
                 transition,
@@ -347,16 +587,24 @@ impl Presenter {
             }
 
             // Auto-hiding minimal controls near the top edge.
-            self.single_screen_controls(ui, full, library, settings, now, actions);
+            self.single_screen_controls(ui, full, library, settings, stt, now, actions);
         }
     }
 
-    fn handle_keys(&mut self, ctx: &egui::Context, library: &Library, translation_id: &str, now: f64) {
+    fn handle_keys(
+        &mut self,
+        ctx: &egui::Context,
+        library: &Library,
+        settings: &Settings,
+        stt: &mut SttController,
+        now: f64,
+    ) {
         let mut exit = false;
         let mut next = false;
         let mut prev = false;
         let mut toggle_blackout = false;
         let mut toggle_preview = false;
+        let mut toggle_listen = false;
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::Escape) {
                 exit = true;
@@ -382,21 +630,28 @@ impl Presenter {
             if i.consume_key(Modifiers::NONE, Key::P) {
                 toggle_preview = true;
             }
+            if i.consume_key(Modifiers::NONE, Key::L) {
+                toggle_listen = true;
+            }
         });
         if exit {
+            stt.stop();
             self.exit(ctx);
         } else {
             if next {
-                self.step_next(library, translation_id, now);
+                self.step_next(library, &settings.translation, now);
             }
             if prev {
-                self.step_prev(library, translation_id, now);
+                self.step_prev(library, &settings.translation, now);
             }
             if toggle_blackout {
                 self.blackout = !self.blackout;
             }
             if toggle_preview {
                 self.show_next_preview = !self.show_next_preview;
+            }
+            if toggle_listen {
+                self.toggle_listening(ctx, library, settings, stt);
             }
         }
     }
@@ -486,17 +741,80 @@ impl Presenter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn single_screen_controls(
         &mut self,
         ui: &mut Ui,
         full: Rect,
         library: &Library,
         settings: &mut Settings,
+        stt: &mut SttController,
         now: f64,
         actions: &mut Vec<Action>,
     ) {
         let ctx = ui.ctx().clone();
-        let near = ctx.input(|i| i.pointer.hover_pos().is_some_and(|q| q.y < full.top() + 84.0));
+        let p = settings.theme.palette();
+
+        // Always show a compact pending-jump confirmation pill if one is queued.
+        if let Some(pending) = self.pending_jump.clone() {
+            let pill_w = (full.width() - 48.0).min(520.0);
+            let pill_rect = Rect::from_center_size(pos2(full.center().x, full.top() + 92.0), vec2(pill_w, 42.0));
+            ui.painter().rect_filled(pill_rect, 21.0, p.surface);
+            ui.painter().rect_stroke(pill_rect, 21.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            ui.painter().text(
+                pos2(pill_rect.left() + 16.0, pill_rect.center().y),
+                Align2::LEFT_CENTER,
+                format!("{}: {}", pending.reason, pending.label),
+                theme::ui_semibold(13.0),
+                p.ink,
+            );
+            let (dr, dresp) = Button::new(Kind::Ghost, "Dismiss").small().show_right(
+                ui,
+                p,
+                pill_rect.right() - 10.0,
+                pill_rect.center().y,
+                Id::unique("single-pending-dismiss"),
+            );
+            let (_, jresp) = Button::new(Kind::Primary, &format!("Jump to {}", pending.label))
+                .small()
+                .show_right(
+                    ui,
+                    p,
+                    dr.left() - 6.0,
+                    pill_rect.center().y,
+                    Id::unique("single-pending-jump"),
+                );
+            if jresp.clicked() {
+                self.set_verse(pending.vref, now);
+                self.pending_jump = None;
+                self.rolling_words.clear();
+            } else if dresp.clicked() {
+                self.pending_jump = None;
+            }
+        }
+
+        // Subtle bottom-left live mic indicator when actively listening and top bar is hidden.
+        let near = ctx.input(|i| i.pointer.hover_pos().is_some_and(|q| q.y < full.top() + 84.0))
+            || matches!(stt.status, SttStatus::Error(_))
+            || stt.download.is_some();
+        if !near && stt.is_active() {
+            let dot_pos = pos2(full.left() + 26.0, full.bottom() - 22.0);
+            let level = (stt.level() * 3.0).clamp(0.0, 1.0);
+            ui.painter().circle_filled(
+                dot_pos,
+                4.5 + level * 4.5,
+                Color32::from_rgb(0xE0, 0x52, 0x4C).gamma_multiply(0.35),
+            );
+            ui.painter().circle_filled(dot_pos, 4.0, Color32::from_rgb(0xE0, 0x52, 0x4C));
+            ui.painter().text(
+                pos2(dot_pos.x + 12.0, dot_pos.y),
+                Align2::LEFT_CENTER,
+                "Listening (L)",
+                theme::ui_medium(11.0),
+                Color32::from_rgba_unmultiplied(0xF5, 0xF3, 0xEE, 140),
+            );
+        }
+
         let alpha = ctx.animate_bool_with_time(
             Id::unique("presenter-controls"),
             near,
@@ -505,9 +823,8 @@ impl Presenter {
         if alpha <= 0.01 {
             return;
         }
-        let p = settings.theme.palette();
         let bar_h = 48.0;
-        let bar_w = (full.width() - 48.0).min(780.0);
+        let bar_w = (full.width() - 48.0).min(880.0);
         let bar_rect = Rect::from_center_size(pos2(full.center().x, full.top() + 34.0), vec2(bar_w, bar_h));
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
         bar.set_opacity(alpha);
@@ -574,7 +891,25 @@ impl Presenter {
         if tresp.clicked() {
             self.stage_theme = self.stage_theme.next();
         }
-        let _ = tr;
+        x = tr.right() + 8.0;
+
+        // Live Listen (L) toggle
+        let listen_label = match &stt.status {
+            SttStatus::LoadingModel(_) => "Loading…",
+            SttStatus::Listening { .. } => "● Listening (L)",
+            _ => "Listen (L)",
+        };
+        let listen_kind = if stt.is_active() { Kind::Primary } else { Kind::Secondary };
+        let (_, lresp) = Button::new(listen_kind, listen_label).small().show_left(
+            &mut bar,
+            p,
+            x,
+            cy,
+            Id::unique("pres-listen"),
+        );
+        if lresp.clicked() {
+            self.toggle_listening(&ctx, library, settings, stt);
+        }
 
         // Right-aligned: Exit + Dual Window
         let right = bar_rect.right() - 12.0;
@@ -586,6 +921,7 @@ impl Presenter {
             Id::unique("pres-exit"),
         );
         if eresp.clicked() {
+            stt.stop();
             self.exit(&ctx);
         }
 
@@ -607,6 +943,7 @@ impl Presenter {
         ui: &mut Ui,
         library: &Library,
         settings: &mut Settings,
+        stt: &mut SttController,
         content: &StageContent,
         stage_colors: StageColors,
         transition: f32,
@@ -674,14 +1011,30 @@ impl Presenter {
         }
         x = br.right() + 6.0;
 
-        let (_, prev_resp) = Button::new(
+        let (npr, prev_resp) = Button::new(
             if self.show_next_preview { Kind::Secondary } else { Kind::Ghost },
-            if self.show_next_preview { "Next Preview: On" } else { "Next Preview: Off" },
+            if self.show_next_preview { "Next: On" } else { "Next: Off" },
         )
         .small()
         .show_left(ui, p, x, cy, Id::unique("op-next-preview"));
         if prev_resp.clicked() {
             self.show_next_preview = !self.show_next_preview;
+        }
+        x = npr.right() + 6.0;
+
+        let listen_label = match &stt.status {
+            SttStatus::LoadingModel(_) => "Loading…",
+            SttStatus::Listening { .. } => "● Listening (L)",
+            _ => "Listen (L)",
+        };
+        let (_, lresp) = Button::new(
+            if stt.is_active() { Kind::Primary } else { Kind::Secondary },
+            listen_label,
+        )
+        .small()
+        .show_left(ui, p, x, cy, Id::unique("op-listen"));
+        if lresp.clicked() {
+            self.toggle_listening(&ctx, library, settings, stt);
         }
 
         // Right-aligned operator controls.
@@ -689,6 +1042,7 @@ impl Presenter {
         let (er, eresp) =
             Button::new(Kind::Secondary, "Exit").small().show_right(ui, p, rx, cy, Id::unique("op-exit"));
         if eresp.clicked() {
+            stt.stop();
             self.exit(&ctx);
         }
         rx = er.left() - 8.0;
@@ -726,9 +1080,9 @@ impl Presenter {
         // Separator between monitor and cue list.
         ui.painter().vline(right_area.left(), body.y_range(), Stroke::new(1.0, p.separator));
 
-        // Left: 16:9 Stage Preview Monitor + Quick Reference Jump + Live STT Status Strip.
+        // Left: 16:9 Stage Preview Monitor + Quick Reference Jump + Live Speech & Tracking Card.
         let pad = 20.0;
-        let status_h = if self.live_status.is_some() { 52.0 } else { 36.0 };
+        let status_h = 128.0;
         let jump_h = 40.0;
         let avail_w = (left_area.width() - pad * 2.0).max(200.0);
         let avail_h = (left_area.height() - pad * 3.0 - jump_h - status_h - 24.0).max(160.0);
@@ -789,18 +1143,12 @@ impl Presenter {
             }
         }
 
-        // Bottom live status / shortcut hint strip.
-        let strip_y = jump_rect.bottom() + 14.0;
-        let hint = self.live_status.as_deref().unwrap_or(
-            "Shortcuts: Space / → Next verse · ← Prev verse · B Blank screen · P Toggle next preview · Esc Exit",
+        // Live Speech-to-Text & Auto-Advance Console Card.
+        let stt_rect = Rect::from_min_size(
+            pos2(mon_rect.left(), jump_rect.bottom() + 12.0),
+            vec2(mon_rect.width(), (left_area.bottom() - (jump_rect.bottom() + 12.0) - 12.0).max(108.0)),
         );
-        ui.painter().text(
-            pos2(mon_rect.left(), strip_y),
-            Align2::LEFT_TOP,
-            hint,
-            text::SMALL.font(),
-            p.ink_2,
-        );
+        self.show_stt_console_card(ui, p, stt_rect, library, settings, stt, now);
 
         // Right: Chapter Verse Cue List.
         let mut cue_ui = ui.new_child(
@@ -963,6 +1311,269 @@ impl Presenter {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_stt_console_card(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        rect: Rect,
+        library: &Library,
+        settings: &mut Settings,
+        stt: &mut SttController,
+        now: f64,
+    ) {
+        let ctx = ui.ctx().clone();
+        ui.painter().rect_filled(rect, 10.0, p.paper);
+        ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+
+        let left = rect.left() + 14.0;
+        let right = rect.right() - 14.0;
+        let row1_y = rect.top() + 20.0;
+
+        let (badge_kind, badge_text, status_detail) = match &stt.status {
+            SttStatus::Listening { model, device, using_silero } => (
+                widgets::BadgeKind::Success,
+                "LISTENING",
+                format!(
+                    "{} · {} · {}",
+                    model.short_label(),
+                    device,
+                    if *using_silero { "Silero VAD" } else { "Energy VAD" }
+                ),
+            ),
+            SttStatus::LoadingModel(m) => (
+                widgets::BadgeKind::Accent,
+                "LOADING",
+                format!("Loading {} ONNX model locally…", m.short_label()),
+            ),
+            SttStatus::Error(msg) => (widgets::BadgeKind::Neutral, "MIC / MODEL", msg.clone()),
+            SttStatus::Idle => {
+                if let Some(installed) = models::first_installed(library.data_dir(), settings.stt_model) {
+                    (
+                        widgets::BadgeKind::Neutral,
+                        "SPEECH IDLE",
+                        format!("{} ready (100% local) · press L to listen", installed.short_label()),
+                    )
+                } else {
+                    (
+                        widgets::BadgeKind::Neutral,
+                        "NO MODEL",
+                        "Download a local speech model below (runs offline on CPU)".into(),
+                    )
+                }
+            }
+        };
+
+        let b_rect = widgets::badge(ui.painter(), p, left, row1_y, badge_kind, badge_text);
+        let mut rx = right;
+        let (lock_r, lock_resp) = Button::new(
+            if self.advance_locked || !settings.stt_auto_advance { Kind::Ghost } else { Kind::Secondary },
+            if !settings.stt_auto_advance {
+                "Auto-Advance: Off"
+            } else if self.advance_locked {
+                "Advance: Locked"
+            } else {
+                "Auto-Advance: On"
+            },
+        )
+        .small()
+        .show_right(ui, p, rx, row1_y, Id::unique("op-stt-lock"));
+        if lock_resp.clicked() {
+            if !settings.stt_auto_advance {
+                settings.stt_auto_advance = true;
+                self.advance_locked = false;
+            } else {
+                self.advance_locked = !self.advance_locked;
+            }
+        }
+        rx = lock_r.left() - 6.0;
+
+        let (jump_r, jump_resp) = Button::new(
+            if settings.stt_auto_jump { Kind::Secondary } else { Kind::Ghost },
+            if settings.stt_auto_jump { "Auto-Jump: On" } else { "Auto-Jump: Confirm" },
+        )
+        .small()
+        .show_right(ui, p, rx, row1_y, Id::unique("op-stt-jump-mode"));
+        if jump_resp.clicked() {
+            settings.stt_auto_jump = !settings.stt_auto_jump;
+        }
+        let max_detail_w = (jump_r.left() - (b_rect.right() + 10.0) - 8.0).max(40.0);
+        let detail_elided = crate::pages::elide(ui.painter(), &status_detail, &text::SMALL.font(), max_detail_w);
+        ui.painter().text(
+            pos2(b_rect.right() + 10.0, row1_y),
+            Align2::LEFT_CENTER,
+            detail_elided,
+            text::SMALL.font(),
+            p.ink_2,
+        );
+
+        let row2_y = rect.top() + 46.0;
+
+        // Live download progress bar.
+        if let Some(dl) = &stt.download {
+            let summary = dl.summary();
+            ui.painter().text(pos2(left, row2_y), Align2::LEFT_TOP, summary, text::SMALL.font(), p.ink);
+            let bar = Rect::from_min_size(pos2(left, row2_y + 20.0), vec2((right - left).max(80.0), 6.0));
+            ui.painter().rect_filled(bar, 3.0, p.fill);
+            let frac = dl.fraction().unwrap_or(((now * 0.6) as f32).sin().abs());
+            let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
+            ui.painter().rect_filled(fill, 3.0, p.accent);
+            return;
+        }
+
+        // Inline 1-click model download when no speech model is installed yet.
+        if models::first_installed(library.data_dir(), settings.stt_model).is_none() {
+            let (p_rect, p_resp) =
+                Button::new(Kind::Primary, "Download Parakeet v3 (~464 MB · Best Accents)")
+                    .small()
+                    .show_left(ui, p, left, row2_y + 14.0, Id::unique("op-dl-parakeet"));
+            if p_resp.clicked() {
+                settings.stt_model = SttModelId::ParakeetV3Int8;
+                let wake_ctx = ctx.clone();
+                stt.start_download(library.data_dir().to_path_buf(), SttModelId::ParakeetV3Int8, move || {
+                    wake_ctx.request_repaint()
+                });
+            }
+            let (_, m_resp) = Button::new(Kind::Secondary, "Download Moonshine Tiny (~60 MB)")
+                .small()
+                .show_left(ui, p, p_rect.right() + 8.0, row2_y + 14.0, Id::unique("op-dl-moonshine"));
+            if m_resp.clicked() {
+                settings.stt_model = SttModelId::MoonshineTiny;
+                let wake_ctx = ctx.clone();
+                stt.start_download(library.data_dir().to_path_buf(), SttModelId::MoonshineTiny, move || {
+                    wake_ctx.request_repaint()
+                });
+            }
+            if let Some(notice) = &stt.last_download_notice {
+                ui.painter().text(
+                    pos2(left, row2_y + 38.0),
+                    Align2::LEFT_TOP,
+                    notice,
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
+            }
+            return;
+        }
+
+        // Pending confirmation banner when Auto-Jump is in Confirm mode (or lower-confidence quote).
+        if let Some(pending) = self.pending_jump.clone() {
+            let banner = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 36.0));
+            ui.painter().rect_filled(banner, 8.0, p.accent_soft);
+            ui.painter().rect_stroke(banner, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            ui.painter().text(
+                pos2(banner.left() + 10.0, banner.center().y),
+                Align2::LEFT_CENTER,
+                format!("{}: {}", pending.reason, pending.label),
+                theme::ui_semibold(12.5),
+                p.ink,
+            );
+            let (dr, dresp) = Button::new(Kind::Ghost, "Dismiss").small().show_right(
+                ui,
+                p,
+                banner.right() - 8.0,
+                banner.center().y,
+                Id::unique("op-pending-dismiss"),
+            );
+            let (_, jresp) = Button::new(Kind::Primary, &format!("Jump to {}", pending.label))
+                .small()
+                .show_right(
+                    ui,
+                    p,
+                    dr.left() - 6.0,
+                    banner.center().y,
+                    Id::unique("op-pending-jump"),
+                );
+            if jresp.clicked() {
+                self.set_verse(pending.vref, now);
+                self.pending_jump = None;
+                self.rolling_words.clear();
+            } else if dresp.clicked() {
+                self.pending_jump = None;
+            }
+            return;
+        }
+
+        // Live audio level meter + active verse reading progress + heard transcript line.
+        let meter_w = 88.0;
+        let meter_rect = Rect::from_min_size(pos2(left, row2_y + 5.0), vec2(meter_w, 6.0));
+        ui.painter().rect_filled(meter_rect, 3.0, p.fill);
+        let level = (stt.level() * 3.5).clamp(0.0, 1.0);
+        if level > 0.01 {
+            let fill = Rect::from_min_size(meter_rect.min, vec2(meter_rect.width() * level, 6.0));
+            ui.painter().rect_filled(fill, 3.0, p.accent);
+        }
+
+        let prog = self.tracker.progress();
+        let prog_label = format!(
+            "Verse tracking: {:.0}%{}",
+            prog * 100.0,
+            if self.tracker.is_armed() { " · armed for next verse" } else { "" }
+        );
+        ui.painter().text(
+            pos2(meter_rect.right() + 12.0, row2_y + 8.0),
+            Align2::LEFT_CENTER,
+            prog_label,
+            text::SMALL.font(),
+            p.ink_2,
+        );
+
+        let transcript_line = if !self.last_transcript.is_empty() {
+            format!("Heard: \"{}\"", self.last_transcript)
+        } else if let Some(s) = &self.live_status {
+            s.clone()
+        } else {
+            "Shortcuts: L Listen · Space/→ Next · ← Prev · B Blank · P Preview · Esc Exit".into()
+        };
+        let line_elided = crate::pages::elide(
+            ui.painter(),
+            &transcript_line,
+            &text::SMALL.font(),
+            (right - left).max(80.0),
+        );
+        ui.painter().text(
+            pos2(left, row2_y + 26.0),
+            Align2::LEFT_TOP,
+            line_elided,
+            text::SMALL.font(),
+            p.ink_3,
+        );
+    }
+}
+
+fn sync_tracker(tracker: &mut ReadingTracker, content: &StageContent) {
+    if let StageContent::Ready { current, next, .. } = content {
+        let cur_text = current
+            .translation
+            .find(current.vref)
+            .map(|v| v.plain_text())
+            .unwrap_or_default();
+        let (next_ref, next_text) = match next {
+            Some(n) => (Some(n.vref), n.translation.find(n.vref).map(|v| v.plain_text())),
+            None => (None, None),
+        };
+        tracker.sync_verses(current.vref, &cur_text, next_ref, next_text.as_deref());
+    }
+}
+
+fn local_index_translation(library: &Library, active_id: &str) -> Option<Arc<Translation>> {
+    if let Some(entry) = library.get(active_id)
+        && !matches!(entry.kind, EntryKind::Online(_))
+        && let Ok(t) = library.load(active_id)
+    {
+        return Some(t);
+    }
+    for fallback in ["web", "kjv", "bsb"] {
+        if let Ok(t) = library.load(fallback) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn format_vref(vref: VerseRef) -> String {
+    format!("{} {}:{}", vref.book.ref_name(), vref.chapter, vref.verse)
 }
 
 /// Paints the projection stage into `rect`:
@@ -1597,5 +2208,35 @@ mod tests {
         assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17));
         assert!(p.step_prev(&lib, "kjv", 2.0));
         assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 16));
+    }
+
+    #[test]
+    fn presenter_speech_jump_confirm_and_live_auto_advance() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        settings.stt_auto_advance = true;
+
+        let mut p = Presenter::default();
+        // 1. Spoken accented reference jumps immediately when auto-jump is on.
+        p.process_transcript(&lib, &settings, "let us open to salm twenty three verse one", true, 1.0);
+        assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
+
+        // 2. Speaker reads the first half of Psalm 23:1 -> stays on 23:1 while tracking progress.
+        p.process_transcript(&lib, &settings, "the lord is my shepherd", false, 2.0);
+        assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
+        assert!(p.tracker.progress() > 0.4);
+
+        // Speaker finishes 23:1 and starts reading the faded preview of 23:2 -> seamlessly advances to 23:2!
+        p.process_transcript(&lib, &settings, "i shall not want he maketh me to lie down", false, 3.5);
+        assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
+
+        // 3. When auto-jump is off (Confirm mode), a spoken reference queues a PendingJump banner instead of jumping.
+        settings.stt_auto_jump = false;
+        p.process_transcript(&lib, &settings, "turn to romans chapter eight verse twenty eight", true, 6.0);
+        assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
+        let pending = p.pending_jump.as_ref().expect("expected confirmation banner");
+        assert_eq!(pending.vref, VerseRef::new(BookId(44), 8, 28));
     }
 }

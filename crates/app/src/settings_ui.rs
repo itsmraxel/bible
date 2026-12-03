@@ -21,6 +21,8 @@ use crate::app::{Settings, TaskResult};
 use crate::icons;
 use crate::reader::layout::{Mode, Typography};
 use crate::sidebar::BookGrouping;
+use crate::stt::SttController;
+use crate::stt::models::{self as stt_models, SttModelId};
 use crate::theme::{self, Palette, Theme, text};
 use crate::widgets::{self, Button, Kind};
 
@@ -665,6 +667,7 @@ impl SettingsUi {
         library: &mut Library,
         settings: &mut Settings,
         study: &StudyStore,
+        stt: &mut SttController,
         actions: &mut Vec<Action>,
         tx: &Sender<TaskResult>,
         import: &mut Option<(PathBuf, Option<String>)>,
@@ -678,7 +681,7 @@ impl SettingsUi {
                 .show(ctx, |ui| {
                     ui.set_min_size(screen.size());
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-                    self.window(&mut child, library, settings, study, actions, tx, import);
+                    self.window(&mut child, library, settings, study, stt, actions, tx, import);
                 });
             return true;
         }
@@ -705,7 +708,7 @@ impl SettingsUi {
             }
             let rect = ui.max_rect();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            self.window(&mut child, library, settings, study, actions, tx, import);
+            self.window(&mut child, library, settings, study, stt, actions, tx, import);
         });
         open
     }
@@ -718,6 +721,7 @@ impl SettingsUi {
         library: &mut Library,
         settings: &mut Settings,
         study: &StudyStore,
+        stt: &mut SttController,
         actions: &mut Vec<Action>,
         tx: &Sender<TaskResult>,
         import: &mut Option<(PathBuf, Option<String>)>,
@@ -792,7 +796,7 @@ impl SettingsUi {
                         ui.set_width(body.width() - 2.0 * MARGIN);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         match self.tab {
-                            SettingsTab::Reading => reading(ui, library, settings, actions),
+                            SettingsTab::Reading => reading(ui, library, settings, stt, actions),
                             SettingsTab::Appearance => appearance(ui, settings, actions),
                             SettingsTab::Translations => {
                                 self.translations(ui, library, settings, actions, tx, import)
@@ -1725,7 +1729,7 @@ fn row_label(ui: &Ui, p: &Palette, r: Rect, label: &str, detail: Option<&str>) {
 /// Line length shown in characters; stored as the measure in ems (66 characters ≈ 32 em).
 const CHARS_PER_EM: f32 = 66.0 / 32.0;
 
-fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mut Vec<Action>) {
+fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut SttController, actions: &mut Vec<Action>) {
     let p = settings.theme.palette();
 
     // Preview: John 1:1–2 as the reader would set it.
@@ -1955,6 +1959,10 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mu
     typo.red_letters = red;
     ui.add_space(24.0);
 
+    // Local Speech-to-Text & Presentation Tracking.
+    speech_settings(ui, library, settings, stt);
+    ui.add_space(24.0);
+
     // Footer: the fonts' licence, and a reset.
     let (r, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
     ui.painter().text(
@@ -1968,8 +1976,199 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mu
     let w = widgets::secondary_button_width(ui, label);
     let b = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, 32.0));
     if widgets::secondary_button(ui, p, b, label, ui.scope_id().with("reset")).clicked() {
-        *typo = Typography::default();
+        settings.typo = Typography::default();
     }
+}
+
+
+/// Local Speech-to-Text & Presentation Tracking controls inside Settings › Reading.
+fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut SttController) {
+    let p = settings.theme.palette();
+    let ctx = ui.ctx().clone();
+    let data_dir = library.data_dir().to_path_buf();
+
+    if stt.download.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+
+    group_title(ui, p, "Presentation & Live Speech");
+    let devices: Vec<String> = stt.input_devices().to_vec();
+    let mut refresh_devices = false;
+
+    rows_card(ui, p, &[48.0, 56.0, 56.0], |ui, i, r| {
+        let right = r.right() - 16.0;
+        let cy = r.center().y;
+        match i {
+            0 => {
+                row_label(ui, p, r, "Microphone", Some("Local input for Presentation Mode (press L)"));
+                let (ref_r, ref_resp) = Button::new(Kind::Ghost, "Refresh").small().show_right(
+                    ui,
+                    p,
+                    right,
+                    cy,
+                    ui.scope_id().with("stt-refresh-mic"),
+                );
+                if ref_resp.clicked() {
+                    refresh_devices = true;
+                }
+                let field_w = 220.0;
+                let field = Rect::from_min_size(pos2(ref_r.left() - 8.0 - field_w, cy - 16.0), vec2(field_w, 32.0));
+                let current_label = settings.stt_device.as_deref().unwrap_or("System Default");
+                let resp = widgets::select_field(
+                    ui,
+                    p,
+                    field,
+                    current_label,
+                    None,
+                    ui.scope_id().with("stt-mic-select"),
+                );
+                crate::menu::popup(&resp, p).show(|ui| {
+                    ui.set_min_width(240.0);
+                    if ui.selectable_label(settings.stt_device.is_none(), "System Default").clicked() {
+                        settings.stt_device = None;
+                    }
+                    for dev in &devices {
+                        let on = settings.stt_device.as_deref() == Some(dev.as_str());
+                        if ui.selectable_label(on, dev).clicked() {
+                            settings.stt_device = Some(dev.clone());
+                        }
+                    }
+                });
+            }
+            1 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-jump on spoken reference",
+                    Some("Jump immediately when a verse is announced; off shows 1-click confirmation"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("stt-auto-jump"),
+                    &mut settings.stt_auto_jump,
+                );
+            }
+            _ => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-advance while reading",
+                    Some("Advance seamlessly when the speaker finishes a verse or starts the faded preview"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("stt-auto-advance"),
+                    &mut settings.stt_auto_advance,
+                );
+            }
+        }
+    });
+    if refresh_devices {
+        stt.refresh_devices();
+    }
+    ui.add_space(16.0);
+
+    group_title(ui, p, "Local Speech Models (Offline ONNX)");
+    let models = SttModelId::ALL;
+    let heights = vec![64.0; models.len()];
+    let mut start_dl: Option<SttModelId> = None;
+    let mut remove_id: Option<SttModelId> = None;
+
+    rows_card(ui, p, &heights, |ui, i, r| {
+        let model = models[i];
+        let installed = stt_models::is_installed(&data_dir, model);
+        let selected = settings.stt_model == model;
+        let downloading_this = stt.download.as_ref().is_some_and(|d| d.model == model);
+        let downloading_any = stt.download.is_some();
+        let right = r.right() - 16.0;
+        let cy = r.center().y;
+
+        row_label(ui, p, r, model.label(), Some(model.description()));
+
+        if downloading_this {
+            if let Some(dl) = &stt.download {
+                let bar_w = 180.0;
+                let bar = Rect::from_min_size(pos2(right - bar_w, cy + 4.0), vec2(bar_w, 6.0));
+                ui.painter().rect_filled(bar, 3.0, p.fill);
+                let frac = dl.fraction().unwrap_or(0.35);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * frac, 6.0)),
+                    3.0,
+                    p.accent,
+                );
+                ui.painter().text(
+                    pos2(right, cy - 8.0),
+                    Align2::RIGHT_CENTER,
+                    dl.summary(),
+                    text::SMALL.font(),
+                    p.ink_2,
+                );
+            }
+        } else if installed {
+            let (rm_r, rm_resp) = Button::new(Kind::Plain, "Remove").small().show_right(
+                ui,
+                p,
+                right,
+                cy,
+                ui.scope_id().with(("stt-remove", i)),
+            );
+            if rm_resp.clicked() {
+                remove_id = Some(model);
+            }
+            let x = rm_r.left() - 10.0;
+            if selected {
+                let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Active");
+                widgets::badge(ui.painter(), p, x - w, cy, widgets::BadgeKind::Success, "Active");
+            } else {
+                let (_, use_resp) = Button::new(Kind::Secondary, "Use").small().show_right(
+                    ui,
+                    p,
+                    x,
+                    cy,
+                    ui.scope_id().with(("stt-use", i)),
+                );
+                if use_resp.clicked() {
+                    settings.stt_model = model;
+                }
+            }
+        } else {
+            let dl_label = format!("Download (~{} MB)", model.approx_size_mb());
+            let kind = if model == SttModelId::ParakeetV3Int8 { Kind::Primary } else { Kind::Secondary };
+            let (_, dl_resp) = Button::new(kind, &dl_label)
+                .small()
+                .enabled(!downloading_any)
+                .show_right(ui, p, right, cy, ui.scope_id().with(("stt-dl", i)));
+            if dl_resp.clicked() {
+                settings.stt_model = model;
+                start_dl = Some(model);
+            }
+        }
+    });
+
+    if let Some(m) = start_dl {
+        let wake_ctx = ctx.clone();
+        stt.start_download(data_dir.clone(), m, move || wake_ctx.request_repaint());
+    }
+    if let Some(m) = remove_id {
+        if stt.is_active() {
+            stt.stop();
+        }
+        let _ = stt_models::remove_model(&data_dir, m);
+        stt.last_download_notice = Some(format!("Removed {} from local cache.", m.label()));
+    }
+
+    ui.add_space(8.0);
+    let note = stt.last_download_notice.as_deref().unwrap_or(
+        "Audio is transcribed 100% locally on your CPU using ONNX models (never uploaded to the cloud).",
+    );
+    let (nr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    ui.painter().text(pos2(nr.left() + 8.0, nr.center().y), Align2::LEFT_CENTER, note, text::SMALL.font(), p.ink_3);
 }
 
 /// The four theme cards: Light, Sepia, Dark, Match System (`ds-14` theme picker).

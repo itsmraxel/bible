@@ -38,6 +38,12 @@ dirs = "6"
 
 # PNG encoding for shared verse images.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Lightweight local speech-to-text (cpal audio capture + ONNX Parakeet TDT / Moonshine + Silero VAD).
+cpal = "0.18"
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero"] }
+flate2 = "1"
+tar = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -99,7 +105,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 # Updates: GitHub over HTTPS (the same ureq and rustls as bible-core), and the installer's SHA-256.
 sha2 = "0.10"
-ureq = { version = "3", default-features = false }
 
 [build-dependencies]
 serde_json.workspace = true
