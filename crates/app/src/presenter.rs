@@ -1,9 +1,10 @@
 //! Presentation / Projection Mode for live Scripture reading and church projection.
 //!
-//! Renders the active verse large and auto-fitted in the top ~65% of the stage, with a faded
-//! next-verse preview (~38% opacity with a soft bottom fade mask) in the lower ~25% so the
-//! speaker can read continuously into the next verse and advance seamlessly across verse, chapter,
-//! and book boundaries.
+//! Renders verses as a centered vertical focus wheel (inspired by the iOS Clock wheel picker):
+//! the active verse sits crisp and dead-center in focus, flanked above by the softly faded
+//! previous verse and below by the softly faded next verse — with no divider lines or extra
+//! cue labels — rolling smoothly via voice auto-advance, scroll wheel/trackpad, click, or keys
+//! seamlessly across verse, chapter, and book boundaries.
 //!
 //! Supports both single-screen stage presentation (with auto-hiding controls) and dual-screen
 //! projection via a dedicated secondary OS window (`ctx.show_viewport_immediate`), turning the
@@ -83,7 +84,6 @@ impl StageTheme {
                 ink_muted: Color32::from_rgb(0xA6, 0xA2, 0x99),
                 accent: Color32::from_rgb(0xE2, 0xB8, 0x72),
                 red_letter: Color32::from_rgb(0xE5, 0x6B, 0x63),
-                divider: Color32::from_rgba_unmultiplied(0xF5, 0xF3, 0xEE, 36),
             },
             StageTheme::FollowApp => StageColors::from_palette(app_theme.palette()),
             StageTheme::Light => StageColors::from_palette(Theme::Light.palette()),
@@ -100,7 +100,6 @@ struct StageColors {
     ink_muted: Color32,
     accent: Color32,
     red_letter: Color32,
-    divider: Color32,
 }
 
 impl StageColors {
@@ -111,7 +110,6 @@ impl StageColors {
             ink_muted: p.ink_3,
             accent: p.accent,
             red_letter: p.rubric,
-            divider: p.separator,
         }
     }
 }
@@ -131,7 +129,11 @@ pub struct ResolvedVerse {
 
 /// What the stage currently holds (ready, loading from online API, or error).
 pub enum StageContent {
-    Ready { current: ResolvedVerse, next: Option<ResolvedVerse>, prev_ref: Option<VerseRef> },
+    Ready {
+        prev: Option<ResolvedVerse>,
+        current: ResolvedVerse,
+        next: Option<ResolvedVerse>,
+    },
     Pending { reference_label: String, translation_abbrev: String },
     Error { reference_label: String, message: String },
 }
@@ -159,6 +161,12 @@ pub struct Presenter {
     verse_anim: Spring,
     anim_verse: Option<VerseRef>,
     anim_since: f64,
+    /// Directional roll sign for the wheel animation (+1.0 rolling forward/up, -1.0 rolling back/down).
+    roll_dir: f32,
+    /// Accumulated vertical scroll delta for mouse-wheel / trackpad detent stepping.
+    scroll_accum: f32,
+    /// Timestamp of the last scroll-wheel step to pace fast trackpad flings cleanly.
+    last_scroll_step: f64,
     /// Whether single-screen mode switched the main viewport into fullscreen.
     entered_fullscreen: bool,
     /// Optional status line from live speech tracking.
@@ -191,6 +199,9 @@ impl Default for Presenter {
             verse_anim: Spring::new(1.0),
             anim_verse: None,
             anim_since: 0.0,
+            roll_dir: 1.0,
+            scroll_accum: 0.0,
+            last_scroll_step: -10.0,
             entered_fullscreen: false,
             live_status: None,
             tracker: ReadingTracker::new(),
@@ -246,10 +257,15 @@ impl Presenter {
     }
 
     pub fn set_verse(&mut self, verse: VerseRef, now: f64) {
+        self.set_verse_dir(verse, 0.45, now);
+    }
+
+    fn set_verse_dir(&mut self, verse: VerseRef, dir: f32, now: f64) {
         if self.anim_verse != Some(verse) {
             self.verse = verse;
             self.anim_verse = Some(verse);
             self.anim_since = now;
+            self.roll_dir = dir;
             self.verse_anim = Spring::new(0.0);
         }
     }
@@ -257,7 +273,7 @@ impl Presenter {
     /// Steps to the next verse (seamlessly crossing chapter and book boundaries).
     pub fn step_next(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
         if let Some(next) = next_verse_ref(library, translation_id, self.verse) {
-            self.set_verse(next, now);
+            self.set_verse_dir(next, 1.0, now);
             true
         } else {
             false
@@ -267,15 +283,56 @@ impl Presenter {
     /// Steps to the previous verse (seamlessly crossing chapter and book boundaries).
     pub fn step_prev(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
         if let Some(prev) = prev_verse_ref(library, translation_id, self.verse) {
-            self.set_verse(prev, now);
+            self.set_verse_dir(prev, -1.0, now);
             true
         } else {
             false
         }
     }
 
-    /// Resolves the active verse, the next verse (for the faded preview), and the previous ref.
-    /// Proactively prefetches `chapter + 1` for online translations when within 3 verses of the end.
+    /// Handles mouse-wheel / trackpad vertical scroll with an iOS-wheel detent:
+    /// negative `delta_y` (scroll down/forward) rolls to the next verse;
+    /// positive `delta_y` (scroll up/backward) rolls to the previous verse.
+    pub fn handle_scroll(
+        &mut self,
+        delta_y: f32,
+        library: &Library,
+        translation_id: &str,
+        now: f64,
+    ) -> bool {
+        if delta_y.abs() < 0.01 {
+            self.scroll_accum *= 0.82;
+            if self.scroll_accum.abs() < 0.5 {
+                self.scroll_accum = 0.0;
+            }
+            return false;
+        }
+        if self.scroll_accum * delta_y < 0.0 {
+            self.scroll_accum = 0.0;
+        }
+        self.scroll_accum += delta_y;
+
+        const DETENT: f32 = 34.0;
+        const COOLDOWN_S: f64 = 0.11;
+        if now - self.last_scroll_step < COOLDOWN_S {
+            self.scroll_accum = self.scroll_accum.clamp(-DETENT * 1.1, DETENT * 1.1);
+            return false;
+        }
+        if self.scroll_accum <= -DETENT {
+            self.scroll_accum = 0.0;
+            self.last_scroll_step = now;
+            return self.step_next(library, translation_id, now);
+        }
+        if self.scroll_accum >= DETENT {
+            self.scroll_accum = 0.0;
+            self.last_scroll_step = now;
+            return self.step_prev(library, translation_id, now);
+        }
+        false
+    }
+
+    /// Resolves the previous, active, and next verses for the centered focus wheel.
+    /// Proactively prefetches adjacent chapters for online translations near chapter boundaries.
     pub fn resolve(&self, library: &Library, translation_id: &str) -> StageContent {
         resolve_stage(library, translation_id, self.verse)
     }
@@ -569,21 +626,28 @@ impl Presenter {
                 settings.typo.red_letters,
                 self.show_next_preview,
                 transition,
+                self.roll_dir,
                 blackout_t,
                 false,
             );
 
-            // Click left third to go back, right two-thirds (outside top bar) to advance.
+            // Click upper 30% (previous verse) to roll back; lower 70% (active / next verse) to advance.
             let click_rect = Rect::from_min_max(pos2(full.left(), full.top() + 72.0), full.max);
             let stage_resp = ui.interact(click_rect, Id::unique("presenter-stage-click"), Sense::click());
             if stage_resp.clicked()
                 && let Some(pt) = stage_resp.interact_pointer_pos()
             {
-                if pt.x < full.left() + full.width() * 0.25 {
+                if pt.y < full.top() + full.height() * 0.30 {
                     self.step_prev(library, &translation_id, now);
                 } else {
                     self.step_next(library, &translation_id, now);
                 }
+            }
+
+            // Mouse-wheel / trackpad vertical scroll rolls the verse wheel smoothly.
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if self.handle_scroll(scroll_y, library, &translation_id, now) {
+                ctx.request_repaint();
             }
 
             // Auto-hiding minimal controls near the top edge.
@@ -681,11 +745,14 @@ impl Presenter {
 
         let show_preview = self.show_next_preview;
         let want_fs = self.projector_fullscreen;
+        let roll_dir = self.roll_dir;
+        let mut proj_scroll_y = 0.0_f32;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("projector"), builder, |ui, _class| {
             let vctx = ui.ctx().clone();
             if vctx.input(|i| i.viewport().close_requested()) {
                 close_projector = true;
             }
+            proj_scroll_y = vctx.input(|i| i.smooth_scroll_delta.y);
             vctx.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::Space)
                     || i.consume_key(Modifiers::NONE, Key::ArrowRight)
@@ -712,7 +779,18 @@ impl Presenter {
             });
 
             let rect = ui.max_rect();
-            paint_stage(ui, rect, content, colors, red_letters, show_preview, transition, blackout_t, false);
+            paint_stage(
+                ui,
+                rect,
+                content,
+                colors,
+                red_letters,
+                show_preview,
+                transition,
+                roll_dir,
+                blackout_t,
+                false,
+            );
 
             let resp = ui.interact(rect, Id::unique("projector-dblclick"), Sense::click());
             if resp.double_clicked() {
@@ -738,6 +816,9 @@ impl Presenter {
         }
         if key_blackout {
             self.blackout = !self.blackout;
+        }
+        if proj_scroll_y.abs() > 0.01 && self.handle_scroll(proj_scroll_y, library, translation_id, now) {
+            ctx.request_repaint();
         }
     }
 
@@ -869,10 +950,10 @@ impl Presenter {
         }
         x = br.right() + 8.0;
 
-        // Next preview toggle
+        // Wheel context toggle (prev / next verses around focus)
         let prev_kind = if self.show_next_preview { Kind::Secondary } else { Kind::Ghost };
         let (pr, presp) =
-            Button::new(prev_kind, if self.show_next_preview { "Next: On" } else { "Next: Off" })
+            Button::new(prev_kind, if self.show_next_preview { "Wheel: On" } else { "Wheel: Off" })
                 .small()
                 .show_left(&mut bar, p, x, cy, Id::unique("pres-next-toggle"));
         if presp.clicked() {
@@ -1013,7 +1094,7 @@ impl Presenter {
 
         let (npr, prev_resp) = Button::new(
             if self.show_next_preview { Kind::Secondary } else { Kind::Ghost },
-            if self.show_next_preview { "Next: On" } else { "Next: Off" },
+            if self.show_next_preview { "Wheel: On" } else { "Wheel: Off" },
         )
         .small()
         .show_left(ui, p, x, cy, Id::unique("op-next-preview"));
@@ -1114,9 +1195,26 @@ impl Presenter {
             settings.typo.red_letters,
             self.show_next_preview,
             transition,
+            self.roll_dir,
             blackout_t,
             true,
         );
+        let mon_resp = ui.interact(mon_rect, Id::unique("op-monitor-wheel"), Sense::click());
+        if mon_resp.clicked()
+            && let Some(pt) = mon_resp.interact_pointer_pos()
+        {
+            if pt.y < mon_rect.top() + mon_rect.height() * 0.30 {
+                self.step_prev(library, &settings.translation, now);
+            } else {
+                self.step_next(library, &settings.translation, now);
+            }
+        }
+        if mon_resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if self.handle_scroll(scroll_y, library, &settings.translation, now) {
+                ctx.request_repaint();
+            }
+        }
         ui.painter().rect_stroke(mon_rect, 8.0, Stroke::new(1.5, p.border), egui::StrokeKind::Outside);
 
         // Quick Jump bar below stage monitor.
@@ -1287,7 +1385,9 @@ impl Presenter {
                             ui.painter().galley(pos2(card.left() + 44.0, card.top() + 8.0), galley, p.ink);
 
                             if resp.clicked() {
-                                self.set_verse(VerseRef::new(cur_ch.book(), cur_ch.chapter(), *num), now);
+                                let target = VerseRef::new(cur_ch.book(), cur_ch.chapter(), *num);
+                                let dir = if *num >= self.verse.verse { 1.0 } else { -1.0 };
+                                self.set_verse_dir(target, dir, now);
                             }
                         }
                         ui.add_space(12.0);
@@ -1524,7 +1624,7 @@ impl Presenter {
         } else if let Some(s) = &self.live_status {
             s.clone()
         } else {
-            "Shortcuts: L Listen · Space/→ Next · ← Prev · B Blank · P Preview · Esc Exit".into()
+            "Shortcuts: L Listen · Scroll / Space / → Next · ← Prev · B Blank · P Wheel · Esc Exit".into()
         };
         let line_elided = crate::pages::elide(
             ui.painter(),
@@ -1576,11 +1676,13 @@ fn format_vref(vref: VerseRef) -> String {
     format!("{} {}:{}", vref.book.ref_name(), vref.chapter, vref.verse)
 }
 
-/// Paints the projection stage into `rect`:
-/// - Header reference & translation badge at top
-/// - Active verse auto-fitted in the upper ~62%
-/// - Subtle divider + faded next-verse preview with bottom linear fade mask in the lower ~25%
-/// - Copyright attribution footer
+/// Paints the projection stage into `rect` as a centered vertical focus wheel
+/// (inspired by the iOS Clock picker):
+/// - Minimal centered reference & translation header at top
+/// - Dead-center active verse in crisp focus, flanked by softly faded previous (above) and
+///   next (below) verses — no divider lines or "NEXT" labels
+/// - Soft top & bottom cylindrical edge fade masks
+/// - Subtle copyright attribution footer
 #[allow(clippy::too_many_arguments)]
 fn paint_stage(
     ui: &mut Ui,
@@ -1588,8 +1690,9 @@ fn paint_stage(
     content: &StageContent,
     colors: StageColors,
     red_letters: bool,
-    show_next_preview: bool,
+    show_wheel_context: bool,
     transition: f32,
+    roll_dir: f32,
     blackout_t: f32,
     is_monitor_preview: bool,
 ) {
@@ -1598,10 +1701,10 @@ fn paint_stage(
 
     let w = rect.width();
     let h = rect.height();
+    let cx = rect.center().x;
     let scale = (h / 720.0).clamp(0.35, 2.2);
     let pad_x = (w * 0.08).clamp(20.0, 140.0);
-    let content_w = (w - pad_x * 2.0).min(1260.0 * scale.max(1.0)).max(120.0);
-    let content_left = rect.center().x - content_w / 2.0;
+    let content_w = (w - pad_x * 2.0).min(1160.0 * scale.max(1.0)).max(120.0);
 
     match content {
         StageContent::Pending { reference_label, translation_abbrev } => {
@@ -1615,29 +1718,28 @@ fn paint_stage(
         }
         StageContent::Error { reference_label, message } => {
             painter.text(
-                pos2(rect.center().x, rect.center().y - 16.0 * scale),
+                pos2(cx, rect.center().y - 16.0 * scale),
                 Align2::CENTER_CENTER,
                 reference_label,
                 theme::ui_semibold((18.0 * scale).clamp(11.0, 26.0)),
                 colors.accent,
             );
             painter.text(
-                pos2(rect.center().x, rect.center().y + 16.0 * scale),
+                pos2(cx, rect.center().y + 16.0 * scale),
                 Align2::CENTER_CENTER,
                 message,
                 theme::ui_medium((14.0 * scale).clamp(10.0, 20.0)),
                 colors.ink_muted,
             );
         }
-        StageContent::Ready { current, next, .. } => {
-            let alpha = (0.45 + 0.55 * transition).clamp(0.0, 1.0);
-            let slide_y = (1.0 - transition) * 12.0 * scale;
+        StageContent::Ready { prev, current, next } => {
+            let alpha = (0.50 + 0.50 * transition).clamp(0.0, 1.0);
 
-            // 1. Header reference + translation badge (top ~8%).
-            let header_y = rect.top() + h * 0.075;
+            // 1. Minimal centered reference + translation badge at top.
+            let header_y = rect.top() + h * 0.058;
             let ref_upper =
                 format!("{}  ·  {}", current.reference_label.to_uppercase(), current.translation_abbrev);
-            let header_font = theme::ui_semibold((15.0 * scale).clamp(9.0, 26.0));
+            let header_font = theme::ui_semibold((14.5 * scale).clamp(8.5, 24.0));
             let mut header_job = LayoutJob::single_section(
                 ref_upper,
                 TextFormat {
@@ -1647,28 +1749,38 @@ fn paint_stage(
                     ..Default::default()
                 },
             );
+            header_job.halign = Align::Center;
             header_job.wrap.max_width = content_w;
             let header_g = painter.layout_job(header_job);
-            painter.galley(
-                pos2(rect.center().x - header_g.size().x / 2.0, header_y - header_g.size().y / 2.0),
-                header_g,
-                colors.accent,
-            );
+            // Note: egui lays out `Align::Center` galleys centered around x = 0.0,
+            // so painting at `cx` places every line mathematically dead-center!
+            painter.galley(pos2(cx, header_y - header_g.size().y * 0.5), header_g, colors.accent);
 
-            // 2. Active Verse Zone (upper ~62% when next preview is shown, or ~78% when hidden).
-            let has_next = show_next_preview && next.is_some();
-            let active_top = rect.top() + h * 0.13;
-            let active_bottom = rect.top() + h * if has_next { 0.67 } else { 0.88 };
-            let active_h = (active_bottom - active_top).max(40.0);
+            // 2. Centered iOS-Clock-Wheel Focus Viewport.
+            let wheel_top = rect.top() + h * 0.105;
+            let wheel_bottom = rect.bottom() - h * 0.060;
+            let wheel_h = (wheel_bottom - wheel_top).max(80.0);
+            let center_y = (wheel_top + wheel_bottom) * 0.50;
+            let wheel_rect = Rect::from_min_max(pos2(rect.left(), wheel_top), pos2(rect.right(), wheel_bottom));
+            let wheel_painter = painter.with_clip_rect(wheel_rect);
 
+            let gap_y = (32.0 * scale).clamp(14.0, 52.0);
+            let roll_px = (1.0 - transition) * (gap_y + 44.0 * scale) * roll_dir;
+
+            // Active (focused) verse — dead-center horizontally & vertically.
             if let Some(view) = current.translation.verse_view(current.global_index) {
-                let min_pt = (16.0 * scale).clamp(9.0, 28.0);
-                let max_pt = (64.0 * scale).clamp(20.0, 92.0);
-                let (font_pt, galley) = fit_verse_galley(
-                    painter,
+                let active_max_h = wheel_h * if show_wheel_context { 0.44 } else { 0.76 };
+                let min_pt = (16.0 * scale).clamp(9.0, 26.0);
+                let max_pt = if show_wheel_context {
+                    (56.0 * scale).clamp(18.0, 82.0)
+                } else {
+                    (64.0 * scale).clamp(20.0, 92.0)
+                };
+                let (active_pt, active_galley) = fit_verse_galley(
+                    &wheel_painter,
                     &view,
                     content_w,
-                    active_h,
+                    active_max_h,
                     min_pt,
                     max_pt,
                     colors,
@@ -1676,83 +1788,80 @@ fn paint_stage(
                     alpha,
                     None,
                 );
-                let _ = font_pt;
-                let gx = rect.center().x - galley.size().x / 2.0;
-                // Slightly optically raised (47% down the active zone).
-                let gy = active_top + (active_h - galley.size().y) * 0.46 + slide_y;
-                painter.galley(pos2(gx.max(content_left), gy), galley, colors.ink);
-            }
+                let active_h = active_galley.size().y;
+                let active_top = center_y - active_h * 0.5 + roll_px;
+                let active_bottom = active_top + active_h;
 
-            // 3. Faded Next-Verse Preview Zone (lower ~24%).
-            if has_next && let Some(nxt) = next {
-                let divider_y = rect.top() + h * 0.695;
-                let div_half = (content_w * 0.14).clamp(36.0, 180.0);
-                painter.hline(
-                    (rect.center().x - div_half)..=(rect.center().x + div_half),
-                    divider_y,
-                    Stroke::new(1.0, colors.divider),
-                );
+                wheel_painter.galley(pos2(cx, active_top), active_galley, colors.ink);
 
-                let preview_top = divider_y + h * 0.028;
-                let preview_bottom = rect.bottom() - h * 0.06;
-                
-                // Subtle "NEXT · v. 17" (or "NEXT · John 4:1" on chapter rollover) cue label.
-                let next_cue = if nxt.vref.chapter_idx() == current.vref.chapter_idx() {
-                    if nxt.end_verse > nxt.vref.verse {
-                        format!("NEXT  ·  vv. {}–{}", nxt.vref.verse, nxt.end_verse)
-                    } else {
-                        format!("NEXT  ·  v. {}", nxt.vref.verse)
+                // Unfocused wheel context: previous verse directly above, next verse directly below.
+                // No divider lines and no "PREV"/"NEXT" labels — pure focus depth & opacity.
+                if show_wheel_context {
+                    // Previous verse (receding gently upward above the focused verse).
+                    if let Some(prev_v) = prev
+                        && let Some(prev_view) = prev_v.translation.verse_view(prev_v.global_index)
+                    {
+                        let prev_pt = (active_pt * 0.64).clamp(10.5 * scale, 32.0 * scale);
+                        let prev_colors = StageColors {
+                            ink: blend_color(colors.bg, colors.ink, 0.28),
+                            red_letter: blend_color(colors.bg, colors.red_letter, 0.28),
+                            ..colors
+                        };
+                        let prev_job = build_verse_job(
+                            &prev_view,
+                            prev_pt,
+                            content_w * 0.84,
+                            prev_colors,
+                            red_letters,
+                            1.0,
+                            None,
+                        );
+                        let prev_galley = wheel_painter.layout_job(prev_job);
+                        let prev_top = active_top - gap_y - prev_galley.size().y;
+                        wheel_painter.galley(pos2(cx, prev_top), prev_galley, prev_colors.ink);
                     }
-                } else {
-                    format!("NEXT  ·  {}", nxt.reference_label)
-                };
-                let cue_font = theme::ui_semibold((11.0 * scale).clamp(7.5, 16.0));
-                let cue_color = blend_color(colors.bg, colors.ink_muted, 0.55 * alpha);
-                painter.text(
-                    pos2(rect.center().x, preview_top),
-                    Align2::CENTER_TOP,
-                    next_cue,
-                    cue_font,
-                    cue_color,
-                );
 
-                let text_top = preview_top + (18.0 * scale).clamp(11.0, 26.0);
-                let text_h = (preview_bottom - text_top).max(16.0);
+                    // Next verse (curving cleanly in below the focused verse so speaker can read straight into it).
+                    if let Some(next_v) = next
+                        && let Some(next_view) = next_v.translation.verse_view(next_v.global_index)
+                    {
+                        let next_pt = (active_pt * 0.68).clamp(10.5 * scale, 34.0 * scale);
+                        let next_colors = StageColors {
+                            ink: blend_color(colors.bg, colors.ink, 0.38),
+                            red_letter: blend_color(colors.bg, colors.red_letter, 0.38),
+                            ..colors
+                        };
+                        let next_job = build_verse_job(
+                            &next_view,
+                            next_pt,
+                            content_w * 0.86,
+                            next_colors,
+                            red_letters,
+                            1.0,
+                            None,
+                        );
+                        let next_galley = wheel_painter.layout_job(next_job);
+                        let next_top = active_bottom + gap_y;
+                        wheel_painter.galley(pos2(cx, next_top), next_galley, next_colors.ink);
+                    }
 
-                if let Some(next_view) = nxt.translation.verse_view(nxt.global_index) {
-                    let preview_pt = (26.0 * scale).clamp(11.0, 38.0);
-                    let preview_colors = StageColors {
-                        ink: blend_color(colors.bg, colors.ink, 0.42 * alpha),
-                        red_letter: blend_color(colors.bg, colors.red_letter, 0.42 * alpha),
-                        ..colors
-                    };
-                    let job = build_verse_job(
-                        &next_view,
-                        preview_pt,
-                        content_w * 0.92,
-                        preview_colors,
-                        red_letters,
-                        1.0,
-                        Some(3),
+                    // Cylindrical top & bottom edge fades (dissolving outer wheel edges into stage bg
+                    // without touching the centered active verse).
+                    let top_fade = Rect::from_min_max(
+                        pos2(rect.left(), wheel_top - 1.0),
+                        pos2(rect.right(), wheel_top + wheel_h * 0.19),
                     );
-                    let galley = painter.layout_job(job);
-                    let clip =
-                        Rect::from_min_max(pos2(rect.left(), text_top), pos2(rect.right(), preview_bottom));
-                    let clipped = painter.with_clip_rect(clip);
-                    let gx = rect.center().x - galley.size().x / 2.0;
-                    clipped.galley(pos2(gx.max(content_left), text_top), galley, preview_colors.ink);
+                    paint_vertical_fade(&wheel_painter, top_fade, colors.bg, true);
 
-                    // Soft vertical gradient fade mask over the bottom 55% of the next-verse preview
-                    // so the opening words stay legible while the rest fades smoothly into the stage.
-                    let fade_rect = Rect::from_min_max(
-                        pos2(rect.left(), text_top + text_h * 0.35),
-                        pos2(rect.right(), preview_bottom + 2.0),
+                    let bottom_fade = Rect::from_min_max(
+                        pos2(rect.left(), wheel_bottom - wheel_h * 0.21),
+                        pos2(rect.right(), wheel_bottom + 1.0),
                     );
-                    paint_vertical_fade(painter, fade_rect, colors.bg);
+                    paint_vertical_fade(&wheel_painter, bottom_fade, colors.bg, false);
                 }
             }
 
-            // 4. Required copyright attribution footer (subtle, never collides with preview).
+            // 3. Required copyright attribution footer (subtle, outside the wheel viewport).
             if !current.copyright.is_empty() && !is_monitor_preview {
                 let notice = if current.copyright.len() > 140 {
                     let mut cut = 140;
@@ -1764,7 +1873,7 @@ fn paint_stage(
                     current.copyright.clone()
                 };
                 painter.text(
-                    pos2(rect.center().x, rect.bottom() - (16.0 * scale).clamp(8.0, 24.0)),
+                    pos2(cx, rect.bottom() - (16.0 * scale).clamp(8.0, 24.0)),
                     Align2::CENTER_CENTER,
                     notice,
                     theme::ui_medium((11.0 * scale).clamp(8.0, 14.0)),
@@ -1786,18 +1895,21 @@ fn paint_stage(
     }
 }
 
-/// Paints a smooth vertical linear gradient from transparent (`top`) to opaque `color` (`bottom`).
-fn paint_vertical_fade(painter: &egui::Painter, rect: Rect, color: Color32) {
+/// Paints a smooth vertical linear gradient across `rect`:
+/// - `top_opaque == true`: opaque `color` at top edge fading to transparent at bottom edge.
+/// - `top_opaque == false`: transparent at top edge fading to opaque `color` at bottom edge.
+fn paint_vertical_fade(painter: &egui::Painter, rect: Rect, color: Color32, top_opaque: bool) {
     if rect.height() <= 0.0 || rect.width() <= 0.0 {
         return;
     }
     let transparent = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    let (top_c, bot_c) = if top_opaque { (color, transparent) } else { (transparent, color) };
     let mut mesh = Mesh::default();
     let uv = Pos2::ZERO;
-    mesh.vertices.push(Vertex { pos: rect.left_top(), uv, color: transparent });
-    mesh.vertices.push(Vertex { pos: rect.right_top(), uv, color: transparent });
-    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv, color });
-    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv, color });
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv, color: top_c });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv, color: top_c });
+    mesh.vertices.push(Vertex { pos: rect.right_bottom(), uv, color: bot_c });
+    mesh.vertices.push(Vertex { pos: rect.left_bottom(), uv, color: bot_c });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::mesh(mesh));
 }
@@ -2036,7 +2148,7 @@ fn make_resolved(
     }
 }
 
-/// Resolves the active verse and next verse (across chapter/book boundaries) with online prefetch.
+/// Resolves the previous, active, and next verses (across chapter/book boundaries) with online prefetch.
 pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) -> StageContent {
     let cur_ch = target.chapter_idx();
     let abbrev = library
@@ -2070,12 +2182,36 @@ pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) 
             let cur_vref = VerseRef::new(cur_ch.book(), cur_ch.chapter(), cur_num);
             let remaining_in_ch = entries.len().saturating_sub(pos + 1);
 
-            // Proactively prefetch next chapter when within 3 verses of the chapter end.
+            // Proactively prefetch adjacent chapters when near start or end of the current chapter.
+            if pos <= 2
+                && let Some(prev_ch) = cur_ch.prev()
+            {
+                let _ = library.chapter(translation_id, prev_ch);
+            }
             if remaining_in_ch <= 3
                 && let Some(next_ch) = cur_ch.next()
             {
                 let _ = library.chapter(translation_id, next_ch);
             }
+
+            // Previous verse: either in this chapter or last verse of previous chapter.
+            let prev = if pos > 0 {
+                let (p_idx, p_num, p_end) = entries[pos - 1];
+                let pvref = VerseRef::new(cur_ch.book(), cur_ch.chapter(), p_num);
+                Some(make_resolved(library, translation_id, t.clone(), p_idx, pvref, p_end))
+            } else if let Some(prev_ch) = cur_ch.prev() {
+                if let Chapter::Ready(pt) = library.chapter(translation_id, prev_ch) {
+                    pt.verses_in(prev_ch).last().map(|pv| {
+                        let pvref = VerseRef::new(prev_ch.book(), prev_ch.chapter(), pv.number);
+                        let pend = pv.number_end.max(pv.number);
+                        make_resolved(library, translation_id, pt.clone(), pv.index, pvref, pend)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             // Next verse: either in this chapter or first verse of next chapter.
             let next = if let Some(&(n_idx, n_num, n_end)) = entries.get(pos + 1) {
@@ -2095,9 +2231,8 @@ pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) 
                 None
             };
 
-            let prev_ref = prev_verse_ref(library, translation_id, cur_vref);
             let current = make_resolved(library, translation_id, t, cur_idx, cur_vref, cur_end);
-            StageContent::Ready { current, next, prev_ref }
+            StageContent::Ready { prev, current, next }
         }
     }
 }
@@ -2182,20 +2317,66 @@ mod tests {
     }
 
     #[test]
-    fn resolve_stage_supplies_faded_next_verse_across_chapter_rollover() {
+    fn resolve_stage_supplies_prev_and_next_verses_across_chapter_rollover() {
         let lib = test_library();
         let jn3_36 = VerseRef::new(BookId(42), 3, 36);
         let stage = resolve_stage(&lib, "kjv", jn3_36);
-        let StageContent::Ready { current, next, prev_ref } = stage else {
+        let StageContent::Ready { prev, current, next } = stage else {
             panic!("expected ready stage for bundled KJV");
         };
         assert_eq!(current.vref, jn3_36);
         assert_eq!(current.reference_label, "John 3:36");
         assert_eq!(current.translation_abbrev, "KJV");
-        let next = next.expect("John 4:1 should be resolved as next preview");
+        let prev = prev.expect("John 3:35 should be resolved as previous wheel verse");
+        assert_eq!(prev.vref, VerseRef::new(BookId(42), 3, 35));
+        assert_eq!(prev.reference_label, "John 3:35");
+        let next = next.expect("John 4:1 should be resolved as next wheel verse");
         assert_eq!(next.vref, VerseRef::new(BookId(42), 4, 1));
         assert_eq!(next.reference_label, "John 4:1");
-        assert_eq!(prev_ref, Some(VerseRef::new(BookId(42), 3, 35)));
+
+        // Chapter start rollover: John 4:1 should resolve John 3:36 as its previous wheel verse.
+        let jn4_1 = VerseRef::new(BookId(42), 4, 1);
+        let stage4 = resolve_stage(&lib, "kjv", jn4_1);
+        let StageContent::Ready { prev: prev4, current: cur4, next: next4 } = stage4 else {
+            panic!("expected ready stage for John 4:1");
+        };
+        assert_eq!(cur4.vref, jn4_1);
+        assert_eq!(prev4.expect("John 3:36 prev").vref, jn3_36);
+        assert_eq!(next4.expect("John 4:2 next").vref, VerseRef::new(BookId(42), 4, 2));
+
+        // Genesis 1:1 has no previous verse; Revelation 22:21 has no next verse.
+        let StageContent::Ready { prev: gen_prev, next: gen_next, .. } =
+            resolve_stage(&lib, "kjv", VerseRef::new(BookId(0), 1, 1))
+        else {
+            panic!("expected ready stage for Genesis 1:1");
+        };
+        assert!(gen_prev.is_none());
+        assert_eq!(gen_next.expect("Gen 1:2").vref, VerseRef::new(BookId(0), 1, 2));
+    }
+
+    #[test]
+    fn scroll_wheel_detent_rolls_forward_and_backward_with_direction() {
+        let lib = test_library();
+        let mut p = Presenter::default();
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 16));
+
+        // Small trackpad jitter below detent should not step.
+        assert!(!p.handle_scroll(-10.0, &lib, "kjv", 1.0));
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 16));
+
+        // Scrolling down (negative delta_y) crosses detent -> advances to 3:17 with roll_dir > 0.
+        assert!(p.handle_scroll(-30.0, &lib, "kjv", 1.05));
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17));
+        assert!(p.roll_dir > 0.0);
+
+        // Immediate extra delta inside cooldown is paced and doesn't double-skip.
+        assert!(!p.handle_scroll(-40.0, &lib, "kjv", 1.08));
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17));
+
+        // Scrolling up (positive delta_y) after cooldown -> steps back to 3:16 with roll_dir < 0.
+        assert!(p.handle_scroll(38.0, &lib, "kjv", 1.30));
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 16));
+        assert!(p.roll_dir < 0.0);
     }
 
     #[test]
