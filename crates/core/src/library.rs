@@ -105,6 +105,7 @@ pub struct Library {
     notify: Notify,
     device_id: String,
     pub api_bible_base: String,
+    pub youversion_base: String,
 }
 
 impl Library {
@@ -118,6 +119,7 @@ impl Library {
             notify,
             device_id: String::new(),
             api_bible_base: online::apibible::DEFAULT_BASE.into(),
+            youversion_base: online::youversion::DEFAULT_BASE.into(),
         };
         #[cfg(feature = "bundled")]
         for (_, bytes) in crate::bundled::BUNDLED {
@@ -342,6 +344,9 @@ impl Library {
             )),
             ProviderKind::Nlt => Arc::new(online::nlt::Nlt::new(Some(self.data_dir.join("nlt-requests")))),
             ProviderKind::Net => Arc::new(online::net::Net::default()),
+            ProviderKind::YouVersion { bible_id } => {
+                Arc::new(online::youversion::YouVersion::with_base(&self.youversion_base, *bible_id))
+            }
         };
         let name = cfg.provider.secret_name();
         let keys = self.keys.clone();

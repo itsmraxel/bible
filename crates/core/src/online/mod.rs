@@ -20,6 +20,7 @@ pub mod apibible;
 pub mod esv;
 pub mod net;
 pub mod nlt;
+pub mod youversion;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ pub enum ProviderKind {
     ApiBible { bible_id: String },
     Nlt,
     Net,
+    YouVersion { bible_id: u32 },
 }
 
 impl ProviderKind {
@@ -61,6 +63,7 @@ impl ProviderKind {
             ProviderKind::ApiBible { .. } => "api-bible-key",
             ProviderKind::Nlt => "nlt-api-key",
             ProviderKind::Net => "net-api-key",
+            ProviderKind::YouVersion { .. } => "youversion-api-key",
         }
     }
 
@@ -71,6 +74,7 @@ impl ProviderKind {
             ProviderKind::ApiBible { .. } => "api.scripture.api.bible",
             ProviderKind::Nlt => "api.nlt.to",
             ProviderKind::Net => "labs.bible.org",
+            ProviderKind::YouVersion { .. } => "api.youversion.com",
         }
     }
 
@@ -80,6 +84,7 @@ impl ProviderKind {
             ProviderKind::ApiBible { .. } => "API.Bible",
             ProviderKind::Nlt => "NLT API (Tyndale)",
             ProviderKind::Net => "NET Bible API (bible.org)",
+            ProviderKind::YouVersion { .. } => "YouVersion Platform",
         }
     }
 
@@ -90,6 +95,7 @@ impl ProviderKind {
             ProviderKind::ApiBible { .. } => "https://api.bible",
             ProviderKind::Nlt => "https://www.newlivingtranslation.com",
             ProviderKind::Net => "http://netbible.org",
+            ProviderKind::YouVersion { .. } => youversion::WEBSITE,
         }
     }
 }
@@ -196,12 +202,14 @@ impl OnlineTranslation {
                     ProviderKind::ApiBible { .. } => "api.bible".into(),
                     ProviderKind::Nlt => "nlt".into(),
                     ProviderKind::Net => "net".into(),
+                    ProviderKind::YouVersion { .. } => "youversion".into(),
                 },
                 remote_id: match &config.provider {
                     ProviderKind::Esv => "ESV".into(),
                     ProviderKind::ApiBible { bible_id } => bible_id.clone(),
                     ProviderKind::Nlt => "NLT".into(),
                     ProviderKind::Net => "NET".into(),
+                    ProviderKind::YouVersion { bible_id } => bible_id.to_string(),
                 },
             },
             books: Vec::new(),

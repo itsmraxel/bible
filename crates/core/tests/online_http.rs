@@ -13,6 +13,7 @@ use bible_core::online::apibible::{ApiBible, list_bibles};
 use bible_core::online::esv::Esv;
 use bible_core::online::net::Net;
 use bible_core::online::nlt::Nlt;
+use bible_core::online::youversion::{self, YouVersion};
 use bible_core::online::{OnlineConfig, ProviderKind};
 
 /// Keeps these tests out of the user's own Keychain entries (macOS stores API keys there).
@@ -353,5 +354,96 @@ fn net_fetches_without_a_key() {
     assert!(online.notice().contains("Biblical Studies Press"));
     assert!(!online.needs_key());
     assert!(log.lock().unwrap()[0].path.contains("type=json"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const YVP_PASSAGE_BODY: &str = r#"{"id":"JHN.3","reference":"John 3","content":"<div class=\"s1 yv-h\">Jesus Teaches Nicodemus</div><div class=\"p\"><span class=\"yv-v\" v=\"16\"><span class=\"yv-vlbl\">16&nbsp;</span><span class=\"wj\">For God so loved the world, that he gave his only begotten Son,</span></span><span class=\"yv-v\" v=\"17\"><span class=\"yv-vlbl\">17&nbsp;</span>For God sent not his Son into the world to condemn the world.</span></div>"}"#;
+
+const YVP_META_BODY: &str = r#"{"id":1,"abbreviation":"KJV","title":"King James Version","language_tag":"en","copyright":"Public Domain.","promotional_content":"Read more at bible.com."}"#;
+
+#[test]
+fn youversion_lists_bibles_fetches_chapters_and_handles_errors() {
+    isolate_keychain();
+    let (base, log) = serve(Arc::new(|path: &str| {
+        if path.starts_with("/v1/bibles?page_size=99&language_ranges[]=zz") {
+            (204, String::new())
+        } else if path.contains("page_token=p2") {
+            (
+                200,
+                r#"{"data":[{"id":3034,"abbreviation":"BSB","title":"Berean Standard Bible","language_tag":"en","copyright":"Public Domain."}]}"#
+                    .into(),
+            )
+        } else if path.starts_with("/v1/bibles?page_size=99") {
+            (
+                200,
+                r#"{"data":[{"id":1,"abbreviation":"KJV","title":"King James Version","language_tag":"en","copyright":"Public Domain."}],"next_page_token":"p2"}"#
+                    .into(),
+            )
+        } else if path == "/v1/bibles/1" {
+            (200, YVP_META_BODY.to_string())
+        } else if path.starts_with("/v1/bibles/1/passages/JHN.3") {
+            (200, YVP_PASSAGE_BODY.to_string())
+        } else if path.starts_with("/v1/bibles/999/passages/") {
+            (429, "Rate limit exceeded".into())
+        } else {
+            (404, "{}".into())
+        }
+    }));
+
+    // Pagination & 204 No Content handling.
+    let bibles = youversion::list_bibles(&format!("{base}/v1"), "YVP_KEY", &["en"]).unwrap();
+    assert_eq!(bibles.len(), 2);
+    assert_eq!(bibles[0].abbreviation, "BSB");
+    assert_eq!(bibles[1].abbreviation, "KJV");
+    let empty = youversion::list_bibles(&format!("{base}/v1"), "YVP_KEY", &["zz"]).unwrap();
+    assert!(empty.is_empty());
+
+    // Fetch a chapter, verify X-YVP-App-Key header, HTML parsing, attribution, and disk cache.
+    let dir = temp_dir("youversion");
+    let (notify, rx) = notifier();
+    let mut lib = Library::open(&dir, notify);
+    let cfg = OnlineConfig {
+        id: "yv-1".into(),
+        abbrev: "KJV".into(),
+        name: "King James Version".into(),
+        provider: ProviderKind::YouVersion { bible_id: 1 },
+        copyright: String::new(),
+    };
+    lib.add_online_with_source(cfg.clone(), Arc::new(YouVersion::with_base(&format!("{base}/v1"), 1)));
+    let jn3 = ChapterIdx::new(BookId(42), 3).unwrap();
+    assert!(matches!(lib.chapter("yv-1", jn3), Chapter::NoKey));
+
+    lib.set_api_key("youversion-api-key", "YVP_SECRET").unwrap();
+    let Chapter::Ready(t) = wait_ready(&lib, "yv-1", jn3, &rx) else { panic!("not ready") };
+    let v16 = t.find(VerseRef::new(BookId(42), 3, 16)).unwrap();
+    assert_eq!(v16.text, "For God so loved the world, that he gave his only begotten Son,");
+    assert!(lib.get("yv-1").unwrap().copyright().contains("Public Domain."));
+    assert!(lib.get("yv-1").unwrap().copyright().contains("bible.com"));
+
+    let passage_req = log
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path.contains("/passages/JHN.3"))
+        .cloned()
+        .unwrap();
+    assert!(passage_req.headers.contains(&("x-yvp-app-key".into(), "YVP_SECRET".into())));
+    assert!(passage_req.path.contains("format=html"));
+
+    // Plain-text 429 rate limit surfaces cleanly without a JSON parse panic.
+    let limited_cfg = OnlineConfig {
+        id: "yv-999".into(),
+        abbrev: "LIM".into(),
+        name: "Rate Limited".into(),
+        provider: ProviderKind::YouVersion { bible_id: 999 },
+        copyright: String::new(),
+    };
+    lib.add_online_with_source(limited_cfg, Arc::new(YouVersion::with_base(&format!("{base}/v1"), 999)));
+    match wait_ready(&lib, "yv-999", jn3, &rx) {
+        Chapter::Failed(m) => assert!(m.contains("rate limit") && m.contains("429"), "{m}"),
+        _ => panic!("expected 429 failure"),
+    }
+
+    lib.set_api_key("youversion-api-key", "").unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
