@@ -78,6 +78,8 @@ pub struct Settings {
     pub stt_auto_jump: bool,
     #[serde(default = "yes")]
     pub stt_auto_advance: bool,
+    #[serde(default)]
+    pub stt_paraphrase_mode: crate::presenter::ParaphraseMode,
 }
 
 fn yes() -> bool {
@@ -120,6 +122,7 @@ impl Default for Settings {
             stt_device: None,
             stt_auto_jump: true,
             stt_auto_advance: true,
+            stt_paraphrase_mode: crate::presenter::ParaphraseMode::AutoSmart,
         }
     }
 }
@@ -1376,6 +1379,44 @@ impl BibleApp {
                 "about" => SettingsTab::About,
                 _ => SettingsTab::Reading,
             })),
+            "present" => {
+                let target = verse().unwrap_or_else(|| {
+                    let (ch, v) = self.here();
+                    VerseRef::new(ch.book(), ch.chapter(), v.max(1))
+                });
+                self.presenter.enter(ctx, target);
+            }
+            "operator" => {
+                let target = verse().unwrap_or_else(|| {
+                    let (ch, v) = self.here();
+                    VerseRef::new(ch.book(), ch.chapter(), v.max(1))
+                });
+                self.presenter.set_verse(target, ctx.input(|i| i.time));
+                if !self.presenter.active || !self.presenter.projector_window {
+                    self.presenter.toggle_projector_window(ctx);
+                }
+            }
+            "paraphrase-mode" => {
+                self.settings.stt_paraphrase_mode = match arg {
+                    "confirm" => crate::presenter::ParaphraseMode::ConfirmOnly,
+                    "solo" => crate::presenter::ParaphraseMode::SoloHandsFree,
+                    _ => crate::presenter::ParaphraseMode::AutoSmart,
+                };
+            }
+            "say" => {
+                let now = ctx.input(|i| i.time);
+                self.presenter.process_transcript(
+                    &self.library,
+                    &mut self.settings,
+                    arg,
+                    true,
+                    now + 10.0,
+                    actions,
+                );
+            }
+            "op-tab" => {
+                self.presenter.set_operator_tab(arg);
+            }
             _ => eprintln!("BIBLE_RS_DEMO: unknown step {step:?}"),
         }
     }

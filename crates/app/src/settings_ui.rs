@@ -22,6 +22,7 @@ use crate::icons;
 use crate::reader::layout::{Mode, Typography};
 use crate::sidebar::BookGrouping;
 use crate::stt::SttController;
+use crate::presenter::ParaphraseMode;
 use crate::stt::audio::AudioSourceMode;
 use crate::stt::models::{self as stt_models, SttModelId};
 use crate::theme::{self, Palette, Theme, text};
@@ -1996,7 +1997,7 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
     let devices: Vec<String> = stt.input_devices().to_vec();
     let mut refresh_devices = false;
 
-    rows_card(ui, p, &[56.0, 48.0, 56.0, 56.0, 52.0], |ui, i, r| {
+    rows_card(ui, p, &[56.0, 48.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
         let right = r.right() - 16.0;
         let cy = r.center().y;
         match i {
@@ -2095,6 +2096,34 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     ui.scope_id().with("stt-auto-advance"),
                     &mut settings.stt_auto_advance,
                 );
+            }
+            4 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Paraphrase projection",
+                    Some(settings.stt_paraphrase_mode.description()),
+                );
+                let field_w = 210.0;
+                let field = Rect::from_min_size(pos2(right - field_w, cy - 16.0), vec2(field_w, 32.0));
+                let resp = widgets::select_field(
+                    ui,
+                    p,
+                    field,
+                    settings.stt_paraphrase_mode.label(),
+                    None,
+                    ui.scope_id().with("stt-paraphrase-mode"),
+                );
+                crate::menu::popup(&resp, p).show(|ui| {
+                    ui.set_min_width(230.0);
+                    for mode in ParaphraseMode::ALL {
+                        let on = settings.stt_paraphrase_mode == mode;
+                        if ui.selectable_label(on, mode.label()).clicked() {
+                            settings.stt_paraphrase_mode = mode;
+                        }
+                    }
+                });
             }
             _ => {
                 row_label(

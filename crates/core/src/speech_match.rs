@@ -29,9 +29,9 @@ pub enum SpokenIntent {
     },
     /// Explicit forward navigation phrase ("next verse", "keep reading", standalone "next").
     NextVerse,
-    /// Explicit backward navigation phrase ("previous verse", "step back", standalone "back").
+    /// Explicit single-verse backward navigation ("previous verse", "step back", "back one verse").
     PrevVerse,
-    /// Return to the previous passage on the history stack ("previous passage", "go back to where we were").
+    /// Smart return to the previous passage / cross-book correlation ("back", "go back", "let's go back", "previous passage").
     PreviousPassage,
     /// Return to the pinned Main Sermon Text ("go back to our main text", "back to our text").
     MainText,
@@ -172,15 +172,27 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         }
     }
 
-    // 3. History / previous passage ("previous passage", "go back to where we were").
+    // 3. History / previous passage & cross-book correlation ("previous passage", "let's go back", "where we were").
+    //    Uses word-boundary end matching so "let's go back to verse 3" or "let's go back to Luke"
+    //    fall through cleanly to contextual verse / ReturnToBook matching instead of firing early!
     for phrase in [
         "previous passage",
         "last passage",
         "where we were",
         "where we came from",
         "back to the previous passage",
+        "back to the last one",
+        "back to the previous one",
+        "back to what we had",
+        "back to the first one",
+        "take us back",
+        "lets go back",
+        "let us go back",
+        "can we go back",
+        "please go back",
+        "go back please",
     ] {
-        if tail_joined.ends_with(phrase) {
+        if ends_with_words(tail, phrase) {
             return Some(SpokenIntent::PreviousPassage);
         }
     }
@@ -254,8 +266,19 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
             return Some(SpokenIntent::NextVerse);
         }
     }
-    for phrase in ["step back", "go back one", "back one verse", "back one"] {
-        if tail4_joined.ends_with(phrase) {
+    for phrase in [
+        "step back",
+        "go back one",
+        "go back one verse",
+        "go back a verse",
+        "back one verse",
+        "back a verse",
+        "one verse back",
+        "back one",
+        "verse before",
+        "the verse before",
+    ] {
+        if ends_with_words(tail4, phrase) {
             return Some(SpokenIntent::PrevVerse);
         }
     }
@@ -271,12 +294,14 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
 
     // 8. Pause-gated standalone short cues ONLY (1-3 total tokens) so mid-sentence preaching
     //    ("he came back home", "the next morning") NEVER misfires!
+    //    Standalone "back" / "go back" triggers smart passage return (PreviousPassage), which
+    //    returns to the prior book/passage or falls back to PrevVerse when no history exists.
     if n <= 3 {
         let full = tokens.join(" ");
-        if matches!(
-            full.as_str(),
-            "back" | "go back" | "go back please" | "back please" | "previous" | "previous please"
-        ) {
+        if matches!(full.as_str(), "back" | "go back" | "go back please" | "back please") {
+            return Some(SpokenIntent::PreviousPassage);
+        }
+        if matches!(full.as_str(), "previous" | "previous please") {
             return Some(SpokenIntent::PrevVerse);
         }
         if matches!(full.as_str(), "next" | "next please" | "continue" | "go on") {
@@ -296,6 +321,58 @@ fn ends_with_words(tokens: &[String], phrase: &str) -> bool {
         .iter()
         .zip(words.iter())
         .all(|(t, w)| t == w)
+}
+
+/// Returns `true` when the speaker explicitly signals that they are citing or paraphrasing
+/// Scripture (e.g. "the Bible says…", "it is written…", "Jesus said…", "remember where it says…").
+/// Used by the 3-tier automated paraphrase engine to safely lower the auto-projection threshold
+/// for intentional Scripture references while keeping normal sermon commentary quiet.
+pub fn has_scripture_cue(transcript: &str) -> bool {
+    let tokens = tokenize_spoken(transcript);
+    if tokens.len() < 2 {
+        return false;
+    }
+    const CUES: &[&[&str]] = &[
+        &["bible", "says"],
+        &["bible", "said"],
+        &["bible", "tells"],
+        &["scripture", "says"],
+        &["scriptures", "say"],
+        &["scripture", "tells"],
+        &["word", "of", "god", "says"],
+        &["the", "word", "says"],
+        &["it", "is", "written"],
+        &["jesus", "said"],
+        &["jesus", "says"],
+        &["the", "lord", "says"],
+        &["the", "lord", "said"],
+        &["god", "says"],
+        &["god", "said"],
+        &["paul", "says"],
+        &["paul", "said"],
+        &["paul", "wrote"],
+        &["paul", "writes"],
+        &["david", "says"],
+        &["david", "said"],
+        &["psalmist", "says"],
+        &["solomon", "says"],
+        &["peter", "says"],
+        &["john", "says"],
+        &["remember", "where", "it", "says"],
+        &["verse", "that", "says"],
+        &["verse", "says"],
+        &["in", "the", "bible", "where"],
+    ];
+    for cue in CUES {
+        if tokens.len() >= cue.len()
+            && tokens
+                .windows(cue.len())
+                .any(|w| w.iter().zip(cue.iter()).all(|(a, b)| a == b))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_translation_switch(tail: &[String]) -> Option<String> {
@@ -2112,11 +2189,24 @@ mod tests {
             other => panic!("expected contextual Reference John 3:3, got {other:?}"),
         }
 
-        // Standalone short "back" / "go back" steps back, while mid-sentence "came back home" does NOT fire!
-        assert_eq!(parse_spoken_reference("back", jn3_16), Some(SpokenIntent::PrevVerse));
-        assert_eq!(parse_spoken_reference("go back", jn3_16), Some(SpokenIntent::PrevVerse));
+        // Standalone "back" / "go back" / "let's go back" trigger smart PreviousPassage (which returns
+        // to the prior passage or falls back to PrevVerse), while "previous verse" / "go back a verse"
+        // always trigger PrevVerse, and mid-sentence "came back home" NEVER misfires!
+        assert_eq!(parse_spoken_reference("back", jn3_16), Some(SpokenIntent::PreviousPassage));
+        assert_eq!(parse_spoken_reference("go back", jn3_16), Some(SpokenIntent::PreviousPassage));
+        assert_eq!(parse_spoken_reference("let's go back", jn3_16), Some(SpokenIntent::PreviousPassage));
+        assert_eq!(parse_spoken_reference("okay let us go back", jn3_16), Some(SpokenIntent::PreviousPassage));
+        assert_eq!(parse_spoken_reference("previous verse", jn3_16), Some(SpokenIntent::PrevVerse));
+        assert_eq!(parse_spoken_reference("go back a verse", jn3_16), Some(SpokenIntent::PrevVerse));
+        assert_eq!(parse_spoken_reference("back one verse", jn3_16), Some(SpokenIntent::PrevVerse));
         assert_eq!(parse_spoken_reference("and then he came back home to his father", jn3_16), None);
         assert_eq!(parse_spoken_reference("the next morning we woke up early", jn3_16), None);
+
+        // Scripture cue detector for 3-tier automated paraphrase projection
+        assert!(has_scripture_cue("remember where the Bible says do not worry about tomorrow"));
+        assert!(has_scripture_cue("Jesus said ask and it will be given"));
+        assert!(has_scripture_cue("as it is written man shall not live by bread alone"));
+        assert!(!has_scripture_cue("please remember to pick up your coffee after church"));
 
         // Main sermon text, history, book return, chapter start
         assert_eq!(parse_spoken_reference("let us go back to our main text", jn3_16), Some(SpokenIntent::MainText));

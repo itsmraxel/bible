@@ -10,6 +10,7 @@
 //! projection via a dedicated secondary OS window (`ctx.show_viewport_immediate`), turning the
 //! main window into an Operator Console with live stage preview and chapter verse cueing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bible_core::books::{BOOKS, BookId, FIRST_NT_BOOK};
@@ -171,6 +172,79 @@ enum OperatorTab {
     Service,
 }
 
+/// Automation level for paraphrased / semantic Scripture projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ParaphraseMode {
+    /// Auto-project clear winners & scripture-cued paraphrases; show Top-3 quick-pick bar on close ties.
+    #[default]
+    AutoSmart,
+    /// Never auto-project paraphrases; always surface Top-3 quick-picks for 1-click / 1-2-3 confirmation.
+    ConfirmOnly,
+    /// More eager auto-projection for solo preachers presenting without an operator.
+    SoloHandsFree,
+}
+
+impl ParaphraseMode {
+    pub const ALL: [ParaphraseMode; 3] = [
+        ParaphraseMode::AutoSmart,
+        ParaphraseMode::ConfirmOnly,
+        ParaphraseMode::SoloHandsFree,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ParaphraseMode::AutoSmart => "Auto (Smart)",
+            ParaphraseMode::ConfirmOnly => "Confirm Only",
+            ParaphraseMode::SoloHandsFree => "Solo / Hands-Free",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ParaphraseMode::AutoSmart => "Paraphrase: Auto",
+            ParaphraseMode::ConfirmOnly => "Paraphrase: Confirm",
+            ParaphraseMode::SoloHandsFree => "Paraphrase: Solo",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ParaphraseMode::AutoSmart => {
+                "Auto-projects clear or cued matches; shows [1][2][3] on ties"
+            }
+            ParaphraseMode::ConfirmOnly => {
+                "Always shows [1][2][3] quick-picks before projecting"
+            }
+            ParaphraseMode::SoloHandsFree => {
+                "Lower threshold for solo presenters without an operator"
+            }
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ParaphraseMode::AutoSmart => ParaphraseMode::SoloHandsFree,
+            ParaphraseMode::SoloHandsFree => ParaphraseMode::ConfirmOnly,
+            ParaphraseMode::ConfirmOnly => ParaphraseMode::AutoSmart,
+        }
+    }
+}
+
+/// Deduplication key for voice navigation/control commands across interim + final STT chunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VoiceCommandKey {
+    NextVerse,
+    PrevVerse,
+    PreviousPassage,
+    MainText,
+    ReturnToBook(BookId),
+    ChapterStart,
+    HoldVerse,
+    ResumeReading,
+    BlankScreen(bool),
+    SwitchTranslation(String),
+}
+
 pub struct Presenter {
     pub active: bool,
     pub projector_window: bool,
@@ -232,6 +306,24 @@ pub struct Presenter {
     /// Tracks the last `(verse, translation)` logged into an active sermon recording so each
     /// projected passage is recorded cleanly once.
     last_logged_verse: Option<(VerseRef, String)>,
+    /// Last verse visited in each Bible book so "back to Luke" / "back to Matthew" always
+    /// returns to the exact verse being read in that book (even after history pops).
+    book_last_verse: HashMap<BookId, VerseRef>,
+    /// Preserves the passage just left during a "go back" so saying "go back" again toggles
+    /// smoothly between two correlated passages (e.g. Matthew 7 <-> Luke 5).
+    correlation_swap: Option<VerseRef>,
+    /// Tracks a voice command already executed on an interim transcript so the matching final
+    /// transcript for the same utterance does NOT double-execute (fixing 2-verse skips!).
+    interim_cmd_fired: Option<(VoiceCommandKey, f64)>,
+    /// Short anti-bounce guard for back-to-back identical voice commands.
+    last_cmd_fired: Option<(VoiceCommandKey, f64)>,
+    /// Tier-2 medium-confidence / ambiguous paraphrase picks shown inline in Operator Console
+    /// with 1-click and `1` / `2` / `3` keyboard shortcuts.
+    pub quick_picks: Vec<VoiceSuggestion>,
+    /// Timestamp when `quick_picks` was last updated.
+    quick_picks_at: f64,
+    /// Cooldown for Tier-1 automatic paraphrase projections so stage never ping-pongs.
+    last_paraphrase_jump: Option<(VerseRef, f64)>,
 }
 
 impl Default for Presenter {
@@ -271,6 +363,13 @@ impl Default for Presenter {
             advance_locked: false,
             last_spoken_jump: None,
             last_logged_verse: None,
+            book_last_verse: HashMap::new(),
+            correlation_swap: None,
+            interim_cmd_fired: None,
+            last_cmd_fired: None,
+            quick_picks: Vec::new(),
+            quick_picks_at: 0.0,
+            last_paraphrase_jump: None,
         }
     }
 }
@@ -304,6 +403,10 @@ impl Presenter {
             self.active = true;
             self.projector_window = true;
             self.blackout = false;
+            if self.anim_verse.is_none() {
+                self.anim_verse = Some(self.verse);
+            }
+            self.book_last_verse.insert(self.verse.book, self.verse);
             return;
         }
         self.projector_window = !self.projector_window;
@@ -328,22 +431,37 @@ impl Presenter {
     fn set_verse_internal(&mut self, verse: VerseRef, dir: f32, now: f64, record_history: bool) {
         if self.anim_verse != Some(verse) {
             let prev = self.verse;
+            let had_live_verse = self.anim_verse.is_some();
             let same_chapter = prev.book == verse.book && prev.chapter == verse.chapter;
             let far_jump = !same_chapter || prev.verse.abs_diff(verse.verse) > 2;
-            if record_history && self.anim_verse.is_some() && prev != verse && far_jump {
+            if had_live_verse {
+                self.book_last_verse.insert(prev.book, prev);
+            }
+            if record_history && had_live_verse && prev != verse && far_jump {
                 if self.verse_history.last() != Some(&prev) {
                     self.verse_history.push(prev);
                     if self.verse_history.len() > 32 {
                         self.verse_history.remove(0);
                     }
                 }
+                self.correlation_swap = None;
             }
             self.verse = verse;
             self.anim_verse = Some(verse);
+            self.book_last_verse.insert(verse.book, verse);
             self.anim_since = now;
             self.roll_dir = dir;
             self.verse_anim = Spring::new(0.0);
         }
+    }
+
+    /// Selects an Operator Console right-desk tab by name (`chapter`, `search`, `service`).
+    pub fn set_operator_tab(&mut self, name: &str) {
+        self.operator_tab = match name {
+            "search" => OperatorTab::Search,
+            "service" => OperatorTab::Service,
+            _ => OperatorTab::Chapter,
+        };
     }
 
     /// Pins the currently projected verse as the sermon's Main Text anchor.
@@ -361,15 +479,96 @@ impl Presenter {
         }
     }
 
-    /// Returns to the most recent passage on the history stack.
+    /// Returns to the most recent passage on the history stack, preserving the passage we just
+    /// left in `correlation_swap` so saying "go back" again toggles smoothly between two passages
+    /// (e.g. Matthew 7 <-> Luke 5 correlation).
     pub fn go_back_history(&mut self, now: f64) -> bool {
+        let leaving = self.verse;
         while let Some(prev) = self.verse_history.pop() {
-            if prev != self.verse {
+            if prev != leaving {
+                self.book_last_verse.insert(leaving.book, leaving);
+                self.correlation_swap = Some(leaving);
                 self.set_verse_internal(prev, -1.0, now, false);
                 return true;
             }
         }
+        if let Some(swap) = self.correlation_swap.take()
+            && swap != leaving
+        {
+            self.book_last_verse.insert(leaving.book, leaving);
+            self.correlation_swap = Some(leaving);
+            self.set_verse_internal(swap, -0.8, now, false);
+            return true;
+        }
         false
+    }
+
+    /// Smart voice "back" / "go back" / "let's go back":
+    /// 1. Returns to the previous passage in history (or toggles with the correlated passage).
+    /// 2. If the speaker hasn't jumped between passages yet, falls back cleanly to stepping one
+    ///    verse backward (`step_prev`) instead of staying stuck.
+    pub fn smart_go_back(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
+        if self.go_back_history(now) {
+            return true;
+        }
+        self.step_prev(library, translation_id, now)
+    }
+
+    /// Deduplicates voice navigation/control commands across interim + final transcripts so a
+    /// single spoken command ("next", "go to the next verse", "previous verse", "go back")
+    /// executes immediately once on interim and is NOT re-executed when its final arrives.
+    fn should_skip_voice_command(&mut self, key: VoiceCommandKey, is_final: bool, now: f64) -> bool {
+        const INTERIM_WINDOW_S: f64 = 3.5;
+        const BOUNCE_WINDOW_S: f64 = 0.55;
+
+        if !is_final {
+            if let Some((prev_k, prev_t)) = &self.interim_cmd_fired
+                && *prev_k == key
+                && (now - *prev_t).abs() < INTERIM_WINDOW_S
+            {
+                return true;
+            }
+            if let Some((last_k, last_t)) = &self.last_cmd_fired
+                && *last_k == key
+                && (now - *last_t).abs() < BOUNCE_WINDOW_S
+            {
+                return true;
+            }
+            self.interim_cmd_fired = Some((key.clone(), now));
+            self.last_cmd_fired = Some((key, now));
+            false
+        } else {
+            if let Some((prev_k, prev_t)) = self.interim_cmd_fired.take()
+                && prev_k == key
+                && (now - prev_t).abs() < INTERIM_WINDOW_S
+            {
+                return true;
+            }
+            if let Some((last_k, last_t)) = &self.last_cmd_fired
+                && *last_k == key
+                && (now - *last_t).abs() < BOUNCE_WINDOW_S
+            {
+                return true;
+            }
+            self.last_cmd_fired = Some((key, now));
+            false
+        }
+    }
+
+    /// Projects one of the Tier-2 quick-pick suggestions (0-indexed: 0, 1, or 2).
+    pub fn select_quick_pick(&mut self, idx: usize, now: f64) -> bool {
+        if let Some(pick) = self.quick_picks.get(idx).cloned() {
+            self.set_verse(pick.vref, now);
+            self.last_spoken_jump = Some((pick.vref, now));
+            self.last_paraphrase_jump = Some((pick.vref, now));
+            self.quick_picks.clear();
+            self.pending_jump = None;
+            self.rolling_words.clear();
+            self.live_status = Some(format!("Selected → {}", pick.label));
+            true
+        } else {
+            false
+        }
     }
 
     /// Parses comma-, semicolon-, or newline-separated Bible references and appends them to the
@@ -614,74 +813,116 @@ impl Presenter {
         if let Some(intent) = intent {
             match intent {
                 SpokenIntent::NextVerse => {
+                    if self.should_skip_voice_command(VoiceCommandKey::NextVerse, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     if self.step_next(library, &settings.translation, now) {
                         self.rolling_words.clear();
                         self.pending_jump = None;
+                        self.quick_picks.clear();
                         self.live_status = Some(format!("Voice command → {}", format_vref(self.verse)));
                     }
                     return;
                 }
                 SpokenIntent::PrevVerse => {
+                    if self.should_skip_voice_command(VoiceCommandKey::PrevVerse, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     if self.step_prev(library, &settings.translation, now) {
                         self.rolling_words.clear();
                         self.pending_jump = None;
-                        self.live_status = Some(format!("Voice command → {}", format_vref(self.verse)));
+                        self.quick_picks.clear();
+                        self.live_status = Some(format!("Previous verse → {}", format_vref(self.verse)));
                     }
                     return;
                 }
                 SpokenIntent::PreviousPassage => {
-                    if self.go_back_history(now) {
+                    if self.should_skip_voice_command(VoiceCommandKey::PreviousPassage, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
+                    if self.smart_go_back(library, &settings.translation, now) {
                         self.rolling_words.clear();
                         self.pending_jump = None;
+                        self.quick_picks.clear();
                         self.live_status = Some(format!("Returned → {}", format_vref(self.verse)));
                     }
                     return;
                 }
                 SpokenIntent::MainText => {
+                    if self.should_skip_voice_command(VoiceCommandKey::MainText, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     if self.return_to_main_text(now) {
                         self.rolling_words.clear();
                         self.pending_jump = None;
+                        self.quick_picks.clear();
                         self.live_status = Some(format!("Main text → {}", format_vref(self.verse)));
                     }
                     return;
                 }
                 SpokenIntent::ReturnToBook(book) => {
-                    // Prefer the most recent history/main-text verse in that book, otherwise book 1:1.
+                    if self.should_skip_voice_command(VoiceCommandKey::ReturnToBook(book), is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
+                    // Prefer the exact last verse visited in that book (persisted even after history pops),
+                    // then history/main-text, otherwise book 1:1.
                     let target = self
-                        .verse_history
-                        .iter()
-                        .rev()
+                        .book_last_verse
+                        .get(&book)
                         .copied()
-                        .find(|v| v.book == book)
+                        .or_else(|| self.verse_history.iter().rev().copied().find(|v| v.book == book))
                         .or_else(|| self.main_text.filter(|v| v.book == book))
                         .unwrap_or_else(|| VerseRef::new(book, 1, 1));
                     self.set_verse_dir(target, -0.8, now);
                     self.rolling_words.clear();
                     self.pending_jump = None;
+                    self.quick_picks.clear();
                     self.live_status = Some(format!("Back to {}", format_vref(target)));
                     return;
                 }
                 SpokenIntent::ChapterStart => {
+                    if self.should_skip_voice_command(VoiceCommandKey::ChapterStart, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     let target = VerseRef::new(self.verse.book, self.verse.chapter, 1);
                     self.set_verse_dir(target, -1.0, now);
                     self.rolling_words.clear();
                     self.pending_jump = None;
+                    self.quick_picks.clear();
                     self.live_status = Some(format!("From top → {}", format_vref(target)));
                     return;
                 }
                 SpokenIntent::HoldVerse => {
+                    if self.should_skip_voice_command(VoiceCommandKey::HoldVerse, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     self.advance_locked = true;
                     self.rolling_words.clear();
                     self.live_status = Some(format!("Holding on {} (auto-advance paused)", format_vref(self.verse)));
                     return;
                 }
                 SpokenIntent::ResumeReading => {
+                    if self.should_skip_voice_command(VoiceCommandKey::ResumeReading, is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     self.advance_locked = false;
                     self.rolling_words.clear();
                     self.live_status = Some("Auto-advance resumed".into());
                     return;
                 }
                 SpokenIntent::BlankScreen(blank) => {
+                    if self.should_skip_voice_command(VoiceCommandKey::BlankScreen(blank), is_final, now) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     self.blackout = blank;
                     self.rolling_words.clear();
                     self.live_status = Some(if blank { "Screen blanked".into() } else { "Screen restored".into() });
@@ -689,6 +930,14 @@ impl Presenter {
                 }
                 SpokenIntent::SwitchTranslation(code) => {
                     let wanted = code.to_lowercase();
+                    if self.should_skip_voice_command(
+                        VoiceCommandKey::SwitchTranslation(wanted.clone()),
+                        is_final,
+                        now,
+                    ) {
+                        self.rolling_words.clear();
+                        return;
+                    }
                     if let Some(entry) = library.entries().iter().find(|e| {
                         e.meta.id.eq_ignore_ascii_case(&wanted)
                             || e.meta.abbrev.eq_ignore_ascii_case(&wanted)
@@ -705,6 +954,9 @@ impl Presenter {
                     return;
                 }
                 SpokenIntent::Reference { reference, confidence, .. } => {
+                    if is_final {
+                        self.interim_cmd_fired = None;
+                    }
                     let target = VerseRef::new(reference.book, reference.chapter, reference.verse.unwrap_or(1));
                     let duplicate = self
                         .last_spoken_jump
@@ -715,6 +967,7 @@ impl Presenter {
                             self.set_verse(target, now);
                             self.last_spoken_jump = Some((target, now));
                             self.pending_jump = None;
+                            self.quick_picks.clear();
                             self.rolling_words.clear();
                             self.live_status = Some(format!("Spoken reference → {label}"));
                         } else {
@@ -730,6 +983,9 @@ impl Presenter {
                 }
                 SpokenIntent::Quote { .. } => {}
             }
+        } else if is_final {
+            // Utterance finalized without matching a command — clear any stale interim marker.
+            self.interim_cmd_fired = None;
         }
 
         // 2. Live 2-verse reading tracker (advances when speaker finishes active verse or begins reading
@@ -742,6 +998,7 @@ impl Presenter {
                     if self.step_next(library, &settings.translation, now) {
                         self.rolling_words.clear();
                         self.pending_jump = None;
+                        self.quick_picks.clear();
                         self.live_status = Some(format!("Auto-advanced → {}", format_vref(self.verse)));
                     }
                     return;
@@ -750,6 +1007,7 @@ impl Presenter {
                     if self.step_prev(library, &settings.translation, now) {
                         self.rolling_words.clear();
                         self.pending_jump = None;
+                        self.quick_picks.clear();
                         self.live_status = Some(format!("Stepped back → {}", format_vref(self.verse)));
                     }
                     return;
@@ -758,43 +1016,52 @@ impl Presenter {
             }
         }
 
-        // 3. Spoken quote & paraphrase matching on finalized utterances when speaker isn't actively
-        //    reading the current verse (searches multiple local translations so modern paraphrases
-        //    and classic quotes both work even when an online YouVersion translation is on stage!).
+        // 3. Spoken quote & 3-tier automated paraphrase matching on finalized utterances when speaker
+        //    isn't actively reading the current verse (searches all local translations — BSB, WEB, KJV —
+        //    plus local ONNX semantic embeddings so modern paraphrases and classic quotes both work
+        //    even when an online YouVersion translation is on stage!).
         if is_final && self.tracker.progress() < 0.35 {
             let window = self.rolling_words.join(" ");
-            let mut matched_exact = false;
-            if let Some(t) = local_index_translation(library, &settings.translation) {
+            let locals = local_paraphrase_translations(library, &settings.translation);
+
+            // 3a. Multi-translation verbatim/near-verbatim quote matching.
+            let mut best_quote: Option<(VerseRef, f32)> = None;
+            for t in &locals {
                 if let Some(SpokenIntent::Quote { verse, confidence, .. }) =
-                    speech_match::match_spoken_quote(&t, &window, Some(self.verse))
+                    speech_match::match_spoken_quote(t, &window, Some(self.verse))
                 {
-                    matched_exact = true;
-                    let duplicate = self
-                        .last_spoken_jump
-                        .is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
-                    if verse != self.verse && !duplicate {
-                        let label = format_vref(verse);
-                        if settings.stt_auto_jump && confidence >= 0.72 {
-                            self.set_verse(verse, now);
-                            self.last_spoken_jump = Some((verse, now));
-                            self.pending_jump = None;
-                            self.rolling_words.clear();
-                            self.live_status = Some(format!("Matched quote → {label}"));
-                        } else {
-                            self.pending_jump = Some(PendingJump {
-                                vref: verse,
-                                label,
-                                reason: "Matched Scripture quote",
-                                heard: trimmed.to_string(),
-                            });
-                        }
+                    if best_quote.is_none_or(|(_, c)| confidence > c) {
+                        best_quote = Some((verse, confidence));
+                    }
+                }
+            }
+            let mut matched_exact = false;
+            if let Some((verse, confidence)) = best_quote {
+                matched_exact = true;
+                let duplicate = self
+                    .last_spoken_jump
+                    .is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
+                if verse != self.verse && !duplicate {
+                    let label = format_vref(verse);
+                    if settings.stt_auto_jump && confidence >= 0.72 && !self.advance_locked {
+                        self.set_verse(verse, now);
+                        self.last_spoken_jump = Some((verse, now));
+                        self.pending_jump = None;
+                        self.quick_picks.clear();
+                        self.rolling_words.clear();
+                        self.live_status = Some(format!("Matched quote → {label}"));
+                    } else if !self.advance_locked {
+                        self.pending_jump = Some(PendingJump {
+                            vref: verse,
+                            label,
+                            reason: "Matched Scripture quote",
+                            heard: trimmed.to_string(),
+                        });
                     }
                 }
             }
 
-            // Always compute Top-3 hybrid (lexical + local ONNX semantic) paraphrase suggestions
-            // for the Operator Console Search tab (never auto-jumping blindly on paraphrases!).
-            let locals = local_paraphrase_translations(library, &settings.translation);
+            // 3b. Hybrid (lexical + local ONNX semantic) paraphrase ranking + 3-Tier Automation.
             if !locals.is_empty() {
                 let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
                 let lex_sugs = speech_match::suggest_verses(&refs, &window, Some(self.verse), 6);
@@ -804,7 +1071,61 @@ impl Presenter {
                     .unwrap_or_default();
                 let fused = build_hybrid_suggestions(&refs, &lex_sugs, &sem_hits, matched_exact, 3);
                 if !fused.is_empty() {
-                    self.voice_suggestions = fused;
+                    self.voice_suggestions = fused.clone();
+                }
+
+                // 3-Tier Paraphrase Projection (only when not already handled by exact quote and not locked).
+                if !matched_exact && !fused.is_empty() && !self.advance_locked {
+                    let word_count = window.split_whitespace().count();
+                    if word_count >= 5 {
+                        let top = &fused[0];
+                        let top1 = top.score;
+                        let top2 = fused.get(1).map_or(0.0, |s| s.score);
+                        let margin = top1 - top2;
+                        let has_cue = speech_match::has_scripture_cue(&window);
+                        let auto_allowed = settings.stt_auto_jump
+                            && settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
+
+                        let tier1_auto = auto_allowed
+                            && match settings.stt_paraphrase_mode {
+                                ParaphraseMode::AutoSmart => {
+                                    (top1 >= 0.78 && margin >= 0.10)
+                                        || (has_cue && top1 >= 0.62 && margin >= 0.08)
+                                }
+                                ParaphraseMode::SoloHandsFree => {
+                                    (top1 >= 0.68 && margin >= 0.08)
+                                        || (has_cue && top1 >= 0.56 && margin >= 0.06)
+                                }
+                                ParaphraseMode::ConfirmOnly => false,
+                            };
+
+                        let cooldown_active = self
+                            .last_paraphrase_jump
+                            .is_some_and(|(_, ts)| (now - ts).abs() < 6.0)
+                            || self
+                                .last_spoken_jump
+                                .is_some_and(|(v, ts)| v == top.vref && (now - ts).abs() < 6.0);
+
+                        if tier1_auto && top.vref != self.verse && !cooldown_active {
+                            // Tier 1: Clear winner -> project immediately!
+                            self.set_verse(top.vref, now);
+                            self.last_spoken_jump = Some((top.vref, now));
+                            self.last_paraphrase_jump = Some((top.vref, now));
+                            self.quick_picks.clear();
+                            self.pending_jump = None;
+                            self.rolling_words.clear();
+                            self.live_status = Some(format!(
+                                "Paraphrase → {} ({:.0}%)",
+                                top.label,
+                                (top1 * 100.0).clamp(0.0, 100.0)
+                            ));
+                        } else if top1 >= 0.56 {
+                            // Tier 2: Ambiguous / medium confidence / ConfirmOnly -> populate instant Top-3 Quick-Pick Bar!
+                            self.quick_picks = fused.into_iter().take(3).collect();
+                            self.quick_picks_at = now;
+                        }
+                        // Tier 3 (< 0.56): Stay completely quiet on stage; Operator Search tab retains suggestions.
+                    }
                 }
             }
         }
@@ -986,6 +1307,8 @@ impl Presenter {
         let mut toggle_blackout = false;
         let mut toggle_preview = false;
         let mut toggle_listen = false;
+        let mut pick_idx: Option<usize> = None;
+        let has_picks = !self.quick_picks.is_empty();
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::Escape) {
                 exit = true;
@@ -1014,6 +1337,15 @@ impl Presenter {
             if i.consume_key(Modifiers::NONE, Key::L) {
                 toggle_listen = true;
             }
+            if has_picks {
+                if i.consume_key(Modifiers::NONE, Key::Num1) {
+                    pick_idx = Some(0);
+                } else if i.consume_key(Modifiers::NONE, Key::Num2) {
+                    pick_idx = Some(1);
+                } else if i.consume_key(Modifiers::NONE, Key::Num3) {
+                    pick_idx = Some(2);
+                }
+            }
         });
         if exit {
             let _ = stt.stop_recording();
@@ -1034,6 +1366,9 @@ impl Presenter {
             }
             if toggle_listen {
                 self.toggle_listening(ctx, library, settings, stt);
+            }
+            if let Some(idx) = pick_idx {
+                self.select_quick_pick(idx, now);
             }
         }
     }
@@ -1284,7 +1619,7 @@ impl Presenter {
             .get(&settings.translation)
             .map(|e| e.meta.abbrev.clone())
             .unwrap_or_else(|| settings.translation.to_uppercase());
-        let (tr_r, tr_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ▾"))
+        let (tr_r, tr_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ›"))
             .small()
             .show_left(&mut bar, p, x, cy, Id::unique("pres-translation"));
         show_translation_popup(&tr_resp, p, library, settings, actions);
@@ -1306,7 +1641,7 @@ impl Presenter {
         // Live Listen (L) toggle
         let listen_label = match &stt.status {
             SttStatus::LoadingModel(_) => "Loading…",
-            SttStatus::Listening { .. } => "● Listening (L)",
+            SttStatus::Listening { .. } => "• Listening (L)",
             _ => "Listen (L)",
         };
         let listen_kind = if stt.is_active() { Kind::Primary } else { Kind::Secondary };
@@ -1374,7 +1709,7 @@ impl Presenter {
         ui.painter().hline(top_rect.x_range(), top_rect.bottom() - 0.5, Stroke::new(1.0, p.separator));
 
         let cy = top_rect.center().y;
-        let mut x = top_rect.left() + 16.0;
+        let mut x = top_rect.left() + if cfg!(target_os = "macos") { 82.0 } else { 16.0 };
 
         // Live indicator badge + current reference
         let badge_label = if self.blackout { "BLANKED" } else { "LIVE" };
@@ -1398,14 +1733,14 @@ impl Presenter {
 
         // Prev / Next buttons
         let (pr, presp) =
-            Button::new(Kind::Secondary, "◀ Prev").small().show_left(ui, p, x, cy, Id::unique("op-prev"));
+            Button::new(Kind::Secondary, "← Prev").small().show_left(ui, p, x, cy, Id::unique("op-prev"));
         if presp.clicked() {
             self.step_prev(library, &settings.translation, now);
         }
         x = pr.right() + 6.0;
 
         let (nr, nresp) =
-            Button::new(Kind::Primary, "Next ▶").small().show_left(ui, p, x, cy, Id::unique("op-next"));
+            Button::new(Kind::Primary, "Next →").small().show_left(ui, p, x, cy, Id::unique("op-next"));
         if nresp.clicked() {
             self.step_next(library, &settings.translation, now);
         }
@@ -1435,7 +1770,7 @@ impl Presenter {
 
         let listen_label = match &stt.status {
             SttStatus::LoadingModel(_) => "Loading…",
-            SttStatus::Listening { .. } => "● Listening (L)",
+            SttStatus::Listening { .. } => "• Listening (L)",
             _ => "Listen (L)",
         };
         let (lr, lresp) = Button::new(
@@ -1451,7 +1786,7 @@ impl Presenter {
 
         // Compact audio source mode selector (Mic / System Audio / Call Mix).
         let (src_r, src_resp) =
-            Button::new(Kind::Secondary, &format!("{} ▾", settings.stt_source_mode.short_label()))
+            Button::new(Kind::Secondary, &format!("{} ›", settings.stt_source_mode.short_label()))
                 .small()
                 .show_left(ui, p, x, cy, Id::unique("op-audio-src"));
         crate::menu::popup(&src_resp, p).show(|ui| {
@@ -1477,9 +1812,9 @@ impl Presenter {
 
         // Crash-safe 6h+ Sermon Recorder button.
         let rec_label = if stt.is_recording() {
-            format!("■ Stop {}", sermon::format_hms(stt.recording_elapsed_secs()))
+            format!("Stop {}", sermon::format_hms(stt.recording_elapsed_secs()))
         } else {
-            "● Record".into()
+            "• Record".into()
         };
         let (_, rec_resp) = Button::new(
             if stt.is_recording() { Kind::Primary } else { Kind::Secondary },
@@ -1530,7 +1865,7 @@ impl Presenter {
             .get(&settings.translation)
             .map(|e| e.meta.abbrev.clone())
             .unwrap_or_else(|| settings.translation.to_uppercase());
-        let (_, trans_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ▾"))
+        let (_, trans_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ›"))
             .small()
             .show_right(ui, p, rx, cy, Id::unique("op-translation"));
         show_translation_popup(&trans_resp, p, library, settings, actions);
@@ -1717,7 +2052,7 @@ impl Presenter {
             "{} {} {}",
             cur_ch.book().ref_name(),
             cur_ch.chapter(),
-            if self.picker_open { "▴" } else { "▾" }
+            if self.picker_open { "×" } else { "›" }
         );
         let (pick_r, pick_resp) = Button::new(
             if self.picker_open { Kind::Primary } else { Kind::Secondary },
@@ -2424,8 +2759,15 @@ impl Presenter {
                 theme::ui_bold(10.5),
                 p.ink_3,
             );
-            if !self.verse_history.is_empty() {
-                let (_, b_resp) = Button::new(Kind::Secondary, "◀ Back")
+            let mut hist: Vec<VerseRef> = self.verse_history.iter().rev().copied().collect();
+            if let Some(swap) = self.correlation_swap
+                && swap != self.verse
+                && !hist.contains(&swap)
+            {
+                hist.insert(0, swap);
+            }
+            if !hist.is_empty() {
+                let (_, b_resp) = Button::new(Kind::Secondary, "← Back")
                     .small()
                     .show_right(ui, p, hh.right() - 10.0, hh.center().y, Id::unique("op-hist-back"));
                 if b_resp.clicked() {
@@ -2433,7 +2775,7 @@ impl Presenter {
                 }
             }
 
-            if self.verse_history.is_empty() {
+            if hist.is_empty() {
                 let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                 ui.painter().text(
                     pos2(er.left() + 12.0, er.center().y),
@@ -2443,7 +2785,6 @@ impl Presenter {
                     p.ink_3,
                 );
             } else {
-                let hist: Vec<VerseRef> = self.verse_history.iter().rev().copied().collect();
                 for (i, vref) in hist.iter().enumerate() {
                     let (row_r, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
@@ -2494,7 +2835,7 @@ impl Presenter {
                 ui.painter().text(
                     pos2(rc_card.left() + 12.0, rc_card.center().y),
                     Align2::LEFT_CENTER,
-                    format!("● REC {elapsed} · Part {parts} ({})", settings.stt_source_mode.short_label()),
+                    format!("• REC {elapsed} · Part {parts} ({})", settings.stt_source_mode.short_label()),
                     theme::ui_semibold(12.5),
                     p.accent,
                 );
@@ -2512,7 +2853,7 @@ impl Presenter {
                     text::SMALL.font(),
                     p.ink_2,
                 );
-                let (_, start_resp) = Button::new(Kind::Secondary, "● Record Sermon")
+                let (_, start_resp) = Button::new(Kind::Secondary, "• Record Sermon")
                     .small()
                     .show_right(ui, p, rc_card.right() - 8.0, rc_card.center().y, Id::unique("op-svc-rec-start"));
                 if start_resp.clicked() {
@@ -2585,7 +2926,7 @@ impl Presenter {
                     sermon::format_hms(item.duration_secs),
                     item.part_count,
                     if item.part_count == 1 { "" } else { "s" },
-                    if item.has_clean_transcript { " · Clean ✓" } else { "" }
+                    if item.has_clean_transcript { " · Clean" } else { "" }
                 );
                 ui.painter().text(
                     pos2(card.left() + 10.0, card.top() + 13.0),
@@ -2708,6 +3049,21 @@ impl Presenter {
         }
         rx = lock_r.left() - 6.0;
 
+        let (para_r, para_resp) = Button::new(
+            if settings.stt_paraphrase_mode == ParaphraseMode::ConfirmOnly {
+                Kind::Ghost
+            } else {
+                Kind::Secondary
+            },
+            settings.stt_paraphrase_mode.short_label(),
+        )
+        .small()
+        .show_right(ui, p, rx, row1_y, Id::unique("op-stt-para-mode"));
+        if para_resp.clicked() {
+            settings.stt_paraphrase_mode = settings.stt_paraphrase_mode.next();
+        }
+        rx = para_r.left() - 6.0;
+
         let (jump_r, jump_resp) = Button::new(
             if settings.stt_auto_jump { Kind::Secondary } else { Kind::Ghost },
             if settings.stt_auto_jump { "Auto-Jump: On" } else { "Auto-Jump: Confirm" },
@@ -2738,41 +3094,6 @@ impl Presenter {
             let frac = dl.fraction().unwrap_or(((now * 0.6) as f32).sin().abs());
             let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
             ui.painter().rect_filled(fill, 3.0, p.accent);
-            return;
-        }
-
-        // Inline 1-click model download when no speech model is installed yet.
-        if models::first_installed(library.data_dir(), settings.stt_model).is_none() {
-            let (p_rect, p_resp) =
-                Button::new(Kind::Primary, "Download Parakeet v3 (~464 MB · Best Accents)")
-                    .small()
-                    .show_left(ui, p, left, row2_y + 14.0, Id::unique("op-dl-parakeet"));
-            if p_resp.clicked() {
-                settings.stt_model = SttModelId::ParakeetV3Int8;
-                let wake_ctx = ctx.clone();
-                stt.start_download(library.data_dir().to_path_buf(), SttModelId::ParakeetV3Int8, move || {
-                    wake_ctx.request_repaint()
-                });
-            }
-            let (_, m_resp) = Button::new(Kind::Secondary, "Download Moonshine Tiny (~60 MB)")
-                .small()
-                .show_left(ui, p, p_rect.right() + 8.0, row2_y + 14.0, Id::unique("op-dl-moonshine"));
-            if m_resp.clicked() {
-                settings.stt_model = SttModelId::MoonshineTiny;
-                let wake_ctx = ctx.clone();
-                stt.start_download(library.data_dir().to_path_buf(), SttModelId::MoonshineTiny, move || {
-                    wake_ctx.request_repaint()
-                });
-            }
-            if let Some(notice) = &stt.last_download_notice {
-                ui.painter().text(
-                    pos2(left, row2_y + 38.0),
-                    Align2::LEFT_TOP,
-                    notice,
-                    text::SMALL.font(),
-                    p.ink_3,
-                );
-            }
             return;
         }
 
@@ -2810,6 +3131,101 @@ impl Presenter {
                 self.rolling_words.clear();
             } else if dresp.clicked() {
                 self.pending_jump = None;
+            }
+            return;
+        }
+
+        // Tier-2 Instant Top-3 Paraphrase Quick-Pick Bar ([1] [2] [3] + Dismiss).
+        if !self.quick_picks.is_empty() {
+            let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
+            ui.painter().rect_filled(bar, 8.0, p.accent_soft);
+            ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
+                ui,
+                p,
+                bar.right() - 6.0,
+                bar.center().y,
+                Id::unique("op-quick-dismiss"),
+            );
+            let picks = self.quick_picks.clone();
+            let mut x = bar.left() + 8.0;
+            let mut chosen = None;
+            for (idx, sug) in picks.iter().take(3).enumerate() {
+                let pct = (sug.score * 100.0).round().clamp(0.0, 100.0) as u32;
+                let label = format!("[{}] {} ({pct}%)", idx + 1, sug.label);
+                let kind = if idx == 0 { Kind::Primary } else { Kind::Secondary };
+                let (br, resp) = Button::new(kind, &label).small().show_left(
+                    ui,
+                    p,
+                    x,
+                    bar.center().y,
+                    Id::unique(("op-quick-pick", idx)),
+                );
+                if resp.clicked() {
+                    chosen = Some(idx);
+                }
+                x = br.right() + 6.0;
+                if x + 90.0 > dis_r.left() {
+                    break;
+                }
+            }
+            if dis_resp.clicked() {
+                self.quick_picks.clear();
+            } else if let Some(idx) = chosen {
+                self.select_quick_pick(idx, now);
+            }
+            let transcript_line = if !self.last_transcript.is_empty() {
+                format!("Heard: \"{}\" · Press 1–3 to project", self.last_transcript)
+            } else {
+                "Press 1, 2, or 3 to project a match immediately".into()
+            };
+            let line_elided = crate::pages::elide(
+                ui.painter(),
+                &transcript_line,
+                &text::SMALL.font(),
+                (right - left).max(80.0),
+            );
+            ui.painter().text(
+                pos2(left, bar.bottom() + 6.0),
+                Align2::LEFT_TOP,
+                line_elided,
+                text::SMALL.font(),
+                p.ink_3,
+            );
+            return;
+        }
+
+        // Inline 1-click model download when no speech model is installed yet.
+        if models::first_installed(library.data_dir(), settings.stt_model).is_none() {
+            let (p_rect, p_resp) =
+                Button::new(Kind::Primary, "Download Parakeet v3 (~464 MB · Best Accents)")
+                    .small()
+                    .show_left(ui, p, left, row2_y + 14.0, Id::unique("op-dl-parakeet"));
+            if p_resp.clicked() {
+                settings.stt_model = SttModelId::ParakeetV3Int8;
+                let wake_ctx = ctx.clone();
+                stt.start_download(library.data_dir().to_path_buf(), SttModelId::ParakeetV3Int8, move || {
+                    wake_ctx.request_repaint()
+                });
+            }
+            let (_, m_resp) = Button::new(Kind::Secondary, "Download Moonshine Tiny (~60 MB)")
+                .small()
+                .show_left(ui, p, p_rect.right() + 8.0, row2_y + 14.0, Id::unique("op-dl-moonshine"));
+            if m_resp.clicked() {
+                settings.stt_model = SttModelId::MoonshineTiny;
+                let wake_ctx = ctx.clone();
+                stt.start_download(library.data_dir().to_path_buf(), SttModelId::MoonshineTiny, move || {
+                    wake_ctx.request_repaint()
+                });
+            }
+            if let Some(notice) = &stt.last_download_notice {
+                ui.painter().text(
+                    pos2(left, row2_y + 38.0),
+                    Align2::LEFT_TOP,
+                    notice,
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
             }
             return;
         }
@@ -3921,5 +4337,147 @@ mod tests {
         assert_eq!(ready, 3);
         assert_eq!(pending, 0);
         assert!(p.preload_notice.as_deref().unwrap_or("").contains("ready offline"));
+    }
+
+    #[test]
+    fn voice_next_and_prev_never_double_skip_across_interim_and_final() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        settings.stt_auto_advance = true;
+
+        let mut p = Presenter::default();
+        let mut actions = Vec::new();
+        p.set_verse(VerseRef::new(BookId(42), 3, 16), 1.0); // John 3:16
+
+        // Interim + Final for "go to the next verse" MUST advance ONLY 1 verse (3:16 -> 3:17), NOT 2!
+        p.process_transcript(&lib, &mut settings, "go to the next verse", false, 2.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17));
+        p.process_transcript(&lib, &mut settings, "go to the next verse", true, 2.6, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17), "final must not double-skip!");
+
+        // Second deliberate "next" utterance immediately after MUST advance 1 verse (3:17 -> 3:18)!
+        p.process_transcript(&lib, &mut settings, "next", false, 3.5, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 18));
+        p.process_transcript(&lib, &mut settings, "next", true, 4.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 18));
+
+        // Interim + Final for "previous verse" MUST step back ONLY 1 verse (3:18 -> 3:17), NOT 2!
+        p.process_transcript(&lib, &mut settings, "previous verse", false, 5.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17));
+        p.process_transcript(&lib, &mut settings, "previous verse", true, 5.5, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(42), 3, 17), "final must not double-step back!");
+    }
+
+    #[test]
+    fn smart_back_and_two_way_cross_book_correlation() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        settings.stt_auto_advance = true;
+
+        let mut p = Presenter::default();
+        let mut actions = Vec::new();
+
+        // Scenario 1: Correlating Luke 5:4 <-> Matthew 7:7
+        let luke5_4 = VerseRef::new(BookId(41), 5, 4);
+        let matt7_7 = VerseRef::new(BookId(39), 7, 7);
+        p.set_verse(luke5_4, 1.0);
+        p.process_transcript(&lib, &mut settings, "turn to matthew chapter 7 verse 7", true, 2.0, &mut actions);
+        assert_eq!(p.verse, matt7_7);
+
+        // "let's go back" (interim + final) returns to Luke 5:4 once (and does NOT stay stuck or bounce!)
+        p.process_transcript(&lib, &mut settings, "let's go back", false, 3.0, &mut actions);
+        assert_eq!(p.verse, luke5_4);
+        p.process_transcript(&lib, &mut settings, "let's go back", true, 3.5, &mut actions);
+        assert_eq!(p.verse, luke5_4);
+
+        // Saying "go back" again toggles smoothly back to Matthew 7:7 for effortless correlation!
+        p.process_transcript(&lib, &mut settings, "go back", true, 5.0, &mut actions);
+        assert_eq!(p.verse, matt7_7);
+
+        // Saying "back to Luke" jumps right back to Luke 5:4 (exact verse remembered per book!)
+        p.process_transcript(&lib, &mut settings, "go back to luke", true, 6.5, &mut actions);
+        assert_eq!(p.verse, luke5_4);
+
+        // "previous verse" while on Luke 5:4 steps within Luke (5:4 -> 5:3), NOT back to Matthew!
+        p.process_transcript(&lib, &mut settings, "previous verse", true, 8.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(41), 5, 3));
+
+        // Scenario 2: Fresh presenter with NO passage history yet -> "go back" falls back to step_prev!
+        let mut p2 = Presenter::default();
+        p2.set_verse(VerseRef::new(BookId(42), 3, 16), 1.0);
+        p2.step_next(&lib, "kjv", 2.0);
+        assert_eq!(p2.verse, VerseRef::new(BookId(42), 3, 17));
+        p2.process_transcript(&lib, &mut settings, "let's go back", true, 3.0, &mut actions);
+        assert_eq!(p2.verse, VerseRef::new(BookId(42), 3, 16));
+    }
+
+    #[test]
+    fn three_tier_automated_paraphrase_projection_and_quick_picks() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        settings.stt_auto_advance = true;
+        settings.stt_paraphrase_mode = ParaphraseMode::AutoSmart;
+
+        // Tier 1: Scripture-cued clear paraphrase auto-projects immediately in AutoSmart mode!
+        let mut p = Presenter::default();
+        let mut actions = Vec::new();
+        p.set_verse(VerseRef::new(BookId(42), 3, 16), 1.0);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "jesus says do not worry about tomorrow because tomorrow has trouble",
+            true,
+            10.0,
+            &mut actions,
+        );
+        assert_eq!(
+            p.verse,
+            VerseRef::new(BookId(39), 6, 34),
+            "expected Tier 1 AutoSmart to project Matthew 6:34 immediately"
+        );
+
+        // ConfirmOnly mode NEVER auto-projects paraphrases — instead populates Tier 2 Quick-Picks!
+        let mut p2 = Presenter::default();
+        settings.stt_paraphrase_mode = ParaphraseMode::ConfirmOnly;
+        p2.set_verse(VerseRef::new(BookId(42), 3, 16), 1.0);
+        p2.process_transcript(
+            &lib,
+            &mut settings,
+            "jesus says do not worry about tomorrow because tomorrow has trouble",
+            true,
+            10.0,
+            &mut actions,
+        );
+        assert_eq!(p2.verse, VerseRef::new(BookId(42), 3, 16), "ConfirmOnly must not auto-jump");
+        assert!(!p2.quick_picks.is_empty(), "ConfirmOnly must populate quick_picks");
+        let idx = p2
+            .quick_picks
+            .iter()
+            .position(|s| s.vref == VerseRef::new(BookId(39), 6, 34))
+            .expect("Matthew 6:34 should be in quick_picks");
+        assert!(p2.select_quick_pick(idx, 11.0));
+        assert_eq!(p2.verse, VerseRef::new(BookId(39), 6, 34));
+        assert!(p2.quick_picks.is_empty());
+
+        // Tier 3: Ordinary sermon commentary stays completely quiet on stage!
+        let mut p3 = Presenter::default();
+        settings.stt_paraphrase_mode = ParaphraseMode::AutoSmart;
+        p3.set_verse(VerseRef::new(BookId(42), 3, 16), 1.0);
+        p3.process_transcript(
+            &lib,
+            &mut settings,
+            "please remember to pick up your coffee in the lobby right after church today",
+            true,
+            10.0,
+            &mut actions,
+        );
+        assert_eq!(p3.verse, VerseRef::new(BookId(42), 3, 16));
+        assert!(p3.quick_picks.is_empty());
     }
 }
