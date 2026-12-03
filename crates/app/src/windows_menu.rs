@@ -94,6 +94,8 @@ impl AppMenu {
                 &item("parallel", "&Parallel Translations", Some("CmdOrCtrl+Shift+P")),
                 &item("sidebar", "Side&bar", Some("CmdOrCtrl+B")),
                 &PredefinedMenuItem::separator(),
+                &item("present", "&Presentation Mode", Some("F5")),
+                &item("projector", "Projector &Window", None),
                 &focus,
             ],
         )

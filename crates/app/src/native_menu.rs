@@ -31,6 +31,8 @@ pub fn action(id: &str) -> Option<Action> {
         "parallel" => Action::ToggleParallel,
         "sidebar" => Action::ToggleSidebar,
         "focus" => Action::ToggleFocus,
+        "present" => Action::TogglePresenter,
+        "projector" => Action::ToggleProjectorWindow,
         "jump" => Action::OpenPalette,
         "search" => Action::OpenSearch(None),
         "back" => Action::Back,

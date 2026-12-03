@@ -74,6 +74,8 @@ impl Item {
 
 fn command_list(settings: &Settings) -> Vec<(&'static str, IconFn, Vec<&'static str>, Action)> {
     vec![
+        ("Presentation mode", icons::expand, vec!["F5"], Action::TogglePresenter),
+        ("Projector window (dual screen)", icons::external, vec![], Action::ToggleProjectorWindow),
         ("Toggle parallel translations", icons::columns, vec!["⇧", "⌘", "P"], Action::ToggleParallel),
         ("Theme: Light", sun_icon, vec![], Action::SetTheme(Theme::Light)),
         ("Theme: Sepia", sun_icon, vec![], Action::SetTheme(Theme::Sepia)),

@@ -342,6 +342,8 @@ pub struct BibleApp {
     import_sheet: Option<crate::import_sheet::ImportSheet>,
     /// Focus mode (frame 30): full screen, the chrome hidden, larger type.
     focus: bool,
+    /// Presentation / Projection mode with faded next-verse preview.
+    presenter: crate::presenter::Presenter,
     /// Screenshots: show focus mode's reveal bar as if the pointer were at the top.
     focus_reveal: bool,
     /// When an automatic backup was last considered (egui time).
@@ -481,6 +483,7 @@ impl BibleApp {
             compare: None,
             reminded: None,
             focus: false,
+            presenter: crate::presenter::Presenter::default(),
             focus_reveal: false,
             backup_checked: None,
             study_sync: Default::default(),
@@ -580,6 +583,9 @@ impl BibleApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.presenter.active {
+            return;
+        }
         let typing = ctx.egui_wants_keyboard_input();
         // The book picker takes the single keys (arrows, return, escape) while it's open.
         let picker = crate::book_picker::is_open(ctx);
@@ -1120,6 +1126,40 @@ impl BibleApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.focus));
                 }
             }
+            Action::TogglePresenter => {
+                if self.presenter.active {
+                    self.presenter.exit(ctx);
+                } else {
+                    let target = self
+                        .reader
+                        .selected_refs()
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| {
+                            let (ch, v) = self.here();
+                            VerseRef::new(ch.book(), ch.chapter(), v.max(1))
+                        });
+                    self.presenter.enter(ctx, target);
+                }
+            }
+            Action::ToggleProjectorWindow => {
+                if !self.presenter.active {
+                    let target = self
+                        .reader
+                        .selected_refs()
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| {
+                            let (ch, v) = self.here();
+                            VerseRef::new(ch.book(), ch.chapter(), v.max(1))
+                        });
+                    self.presenter.set_verse(target, ctx.input(|i| i.time));
+                }
+                self.presenter.toggle_projector_window(ctx);
+            }
+            Action::PresentVerse(v) => {
+                self.presenter.enter(ctx, v);
+            }
             Action::SetAccent(a) => {
                 self.settings.accent = a;
                 theme::set_accent(a);
@@ -1651,6 +1691,12 @@ impl BibleApp {
             } else {
                 let tools = [
                     CapsuleButton {
+                        tooltip: "Presentation mode (F5)",
+                        enabled: true,
+                        on: self.presenter.active,
+                        icon: crate::icons::expand,
+                    },
+                    CapsuleButton {
                         tooltip: "Parallel translations (⌘⇧P)",
                         enabled: true,
                         on: self.settings.parallel_on,
@@ -1663,13 +1709,16 @@ impl BibleApp {
                         icon: crate::icons::text_size,
                     },
                 ];
-                let tools_left = search.left() - GROUP_GAP - 2.0 * BUTTON_WIDTH;
+                let tools_left = search.left() - GROUP_GAP - 3.0 * BUTTON_WIDTH;
                 let (tools_rect, resp) =
                     widgets::button_capsule(ui, p, tools_left, cy, BUTTON_WIDTH, false, &tools);
                 if resp[0].clicked() {
+                    actions.push(Action::TogglePresenter);
+                }
+                if resp[1].clicked() {
                     actions.push(Action::ToggleParallel);
                 }
-                text_anchor = Some((resp[1].clone(), true));
+                text_anchor = Some((resp[2].clone(), true));
                 items.push(tools_rect);
                 tools_rect.left()
             };
@@ -2019,7 +2068,8 @@ impl BibleApp {
                 .unwrap_or_default()
         };
         let sidebar = if self.settings.sidebar_open { "Hide Sidebar" } else { "Show Sidebar" };
-        let items: [Option<(widgets::IconFn, &str, String, Action)>; 5] = [
+        let items: [Option<(widgets::IconFn, &str, String, Action)>; 6] = [
+            Some((crate::icons::expand, "Presentation Mode", chord("present"), Action::TogglePresenter)),
             Some((crate::icons::columns, "Parallel Translations", chord("parallel"), Action::ToggleParallel)),
             Some((crate::icons::text_size, "Text & Layout", "⌘T".into(), Action::TextFormat)),
             None,
@@ -2643,6 +2693,13 @@ impl eframe::App for BibleApp {
                 self.settings.onboarded = true;
                 open_reader_window(&ctx);
             }
+            self.end_frame(&ctx, frame, frame_start, actions);
+            return;
+        }
+        if self.presenter.active {
+            egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+                self.presenter.show(ui, &self.library, &mut self.settings, &mut actions);
+            });
             self.end_frame(&ctx, frame, frame_start, actions);
             return;
         }

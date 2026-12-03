@@ -63,6 +63,7 @@ impl VerseMenu {
             item(icons::copy, "Copy", "⌘C", Some(Action::CopyText)),
             item(icons::quote, "Copy with Reference", "⇧⌘C", Some(Action::Copy)),
             item(icons::share, "Share as Image…", "", Some(Action::ShareImage)),
+            item(icons::expand, "Present from Here", "F5", Some(Action::PresentVerse(first))),
             Line::Separator,
             item(icons::compare, "Compare Translations", "C", Some(Action::Compare)),
             item(icons::columns, "Open in Parallel", "⇧⌘P", Some(Action::ToggleParallel)),

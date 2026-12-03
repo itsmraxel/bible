@@ -170,7 +170,7 @@ pub const GROUPS: [&str; 3] = ["Navigate", "Verses", "View"];
 /// the same Ctrl key there, so ⌃⌘F would be Search's Ctrl+F.
 const FOCUS: Chord = if cfg!(target_os = "macos") { Chord::ctrl_cmd(Key::F) } else { Chord::new(Key::F11) };
 
-pub const ALL: [Shortcut; 18] = [
+pub const ALL: [Shortcut; 19] = [
     bindable("jump", "Navigate", "Jump to a reference", Chord::cmd(Key::K)),
     fixed("chapter", "Navigate", "Previous / next chapter", &["←", "→"]),
     fixed("history", "Navigate", "Back / forward", &["⌘", "[", "⌘", "]"]),
@@ -189,6 +189,7 @@ pub const ALL: [Shortcut; 18] = [
     bindable("red", "View", "Red letters", Chord::cmd(Key::R)),
     bindable("theme", "View", "Theme", Chord::shift_cmd(Key::L)),
     bindable("focus", "View", "Focus mode", FOCUS),
+    bindable("present", "View", "Presentation mode", Chord::new(Key::F5)),
 ];
 
 /// What a changeable row does.
@@ -206,6 +207,7 @@ pub fn action(id: &str) -> Option<Action> {
         "red" => Action::ToggleRedLetters,
         "theme" => Action::CycleTheme,
         "focus" => Action::ToggleFocus,
+        "present" => Action::TogglePresenter,
         _ => return None,
     })
 }

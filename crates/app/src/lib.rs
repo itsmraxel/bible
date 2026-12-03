@@ -34,6 +34,7 @@ pub mod pages;
 pub mod palette;
 pub mod panel;
 pub mod platform;
+pub mod presenter;
 pub mod probe;
 pub mod reader;
 pub mod reading;

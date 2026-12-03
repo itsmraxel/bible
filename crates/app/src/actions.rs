@@ -77,6 +77,12 @@ pub enum Action {
     DismissConflict(VerseRef, bible_core::sync::Stamp),
     /// Focus mode: full screen with the chrome out of the way.
     ToggleFocus,
+    /// Presentation / Projection mode with faded next-verse preview.
+    TogglePresenter,
+    /// Toggle a dedicated secondary projector window (dual-screen operator mode).
+    ToggleProjectorWindow,
+    /// Start Presentation mode directly at a specific verse.
+    PresentVerse(VerseRef),
     /// Open the text & layout popover (⌘T).
     TextFormat,
     /// Forget the reading history from this time (Unix seconds) on.
