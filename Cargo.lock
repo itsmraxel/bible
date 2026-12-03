@@ -588,6 +588,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "bible-core",
+ "cc",
  "cpal",
  "criterion",
  "dirs 6.0.0",

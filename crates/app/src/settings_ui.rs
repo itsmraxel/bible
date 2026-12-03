@@ -22,6 +22,7 @@ use crate::icons;
 use crate::reader::layout::{Mode, Typography};
 use crate::sidebar::BookGrouping;
 use crate::stt::SttController;
+use crate::stt::audio::AudioSourceMode;
 use crate::stt::models::{self as stt_models, SttModelId};
 use crate::theme::{self, Palette, Theme, text};
 use crate::widgets::{self, Button, Kind};
@@ -1995,12 +1996,40 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
     let devices: Vec<String> = stt.input_devices().to_vec();
     let mut refresh_devices = false;
 
-    rows_card(ui, p, &[48.0, 56.0, 56.0], |ui, i, r| {
+    rows_card(ui, p, &[56.0, 48.0, 56.0, 56.0, 52.0], |ui, i, r| {
         let right = r.right() - 16.0;
         let cy = r.center().y;
         match i {
             0 => {
-                row_label(ui, p, r, "Microphone", Some("Local input for Presentation Mode (press L)"));
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Audio source",
+                    Some(settings.stt_source_mode.description()),
+                );
+                let field_w = 260.0;
+                let field = Rect::from_min_size(pos2(right - field_w, cy - 16.0), vec2(field_w, 32.0));
+                let resp = widgets::select_field(
+                    ui,
+                    p,
+                    field,
+                    settings.stt_source_mode.label(),
+                    None,
+                    ui.scope_id().with("stt-source-mode"),
+                );
+                crate::menu::popup(&resp, p).show(|ui| {
+                    ui.set_min_width(290.0);
+                    for mode in AudioSourceMode::ALL {
+                        let on = settings.stt_source_mode == mode;
+                        if ui.selectable_label(on, mode.label()).clicked() {
+                            settings.stt_source_mode = mode;
+                        }
+                    }
+                });
+            }
+            1 => {
+                row_label(ui, p, r, "Microphone", Some("Used for Mic and Call Mode (System Audio + Mic)"));
                 let (ref_r, ref_resp) = Button::new(Kind::Ghost, "Refresh").small().show_right(
                     ui,
                     p,
@@ -2035,7 +2064,7 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     }
                 });
             }
-            1 => {
+            2 => {
                 row_label(
                     ui,
                     p,
@@ -2051,7 +2080,7 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     &mut settings.stt_auto_jump,
                 );
             }
-            _ => {
+            3 => {
                 row_label(
                     ui,
                     p,
@@ -2066,6 +2095,23 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     ui.scope_id().with("stt-auto-advance"),
                     &mut settings.stt_auto_advance,
                 );
+            }
+            _ => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Sermon recordings",
+                    Some("Crash-safe 48 kHz WAV parts + .md, .txt, and .srt transcripts (6h+ ready)"),
+                );
+                let (_, open_resp) = Button::new(Kind::Secondary, crate::platform::SHOW_IN_FILE_BROWSER)
+                    .small()
+                    .show_right(ui, p, right, cy, ui.scope_id().with("stt-open-sermons"));
+                if open_resp.clicked() {
+                    let dir = crate::sermon::sermons_root(&data_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    crate::app::reveal(&dir);
+                }
             }
         }
     });

@@ -30,7 +30,9 @@ use crate::actions::Action;
 use crate::app::Settings;
 use crate::icons;
 use crate::motion::Spring;
+use crate::sermon;
 use crate::stt::SttController;
+use crate::stt::audio::AudioSourceMode;
 use crate::stt::engine::SttStatus;
 use crate::stt::models::{self, SttModelId};
 use crate::theme::{self, Palette, SERIF, SERIF_ITALIC, SERIF_SEMIBOLD, Theme, text};
@@ -226,6 +228,9 @@ pub struct Presenter {
     pub advance_locked: bool,
     /// Avoid repeating an identical spoken jump back-to-back within a short window.
     last_spoken_jump: Option<(VerseRef, f64)>,
+    /// Tracks the last `(verse, translation)` logged into an active sermon recording so each
+    /// projected passage is recorded cleanly once.
+    last_logged_verse: Option<(VerseRef, String)>,
 }
 
 impl Default for Presenter {
@@ -264,6 +269,7 @@ impl Default for Presenter {
             pending_jump: None,
             advance_locked: false,
             last_spoken_jump: None,
+            last_logged_verse: None,
         }
     }
 }
@@ -508,6 +514,31 @@ impl Presenter {
             stt.start(
                 library.data_dir(),
                 settings.stt_model,
+                settings.stt_source_mode,
+                settings.stt_device.as_deref(),
+                move || wake_ctx.request_repaint(),
+            );
+        }
+    }
+
+    /// Toggles crash-safe multi-part Sermon WAV recording & live transcript/verse logging.
+    pub fn toggle_recording(
+        &mut self,
+        ctx: &egui::Context,
+        library: &Library,
+        settings: &Settings,
+        stt: &mut SttController,
+    ) {
+        if stt.is_recording() {
+            let _ = stt.stop_recording();
+            self.last_logged_verse = None;
+        } else {
+            let wake_ctx = ctx.clone();
+            self.last_logged_verse = None;
+            stt.start_recording(
+                library.data_dir(),
+                settings.stt_model,
+                settings.stt_source_mode,
                 settings.stt_device.as_deref(),
                 move || wake_ctx.request_repaint(),
             );
@@ -799,6 +830,7 @@ impl Presenter {
         }
 
         if !self.active {
+            let _ = stt.stop_recording();
             stt.stop();
             return;
         }
@@ -807,7 +839,7 @@ impl Presenter {
         let mut content = self.resolve(library, &translation_id);
         sync_tracker(&mut self.tracker, &content);
 
-        // Drain live local STT transcripts & download updates.
+        // Drain live local STT transcripts, staged batch progress, & download updates.
         let transcripts = stt.poll();
         let mut verse_changed = false;
         let before = self.verse;
@@ -822,10 +854,29 @@ impl Presenter {
                 content = updated;
             }
         }
+        // Automatically timestamp every projected verse into an active sermon recording.
+        if stt.is_recording() {
+            if let StageContent::Ready { current, .. } = &content {
+                let key = (current.vref, current.translation_abbrev.clone());
+                if self.last_logged_verse.as_ref() != Some(&key) {
+                    let plain = plain_verse_text(current);
+                    stt.record_projected_verse(
+                        &current.reference_label,
+                        &current.translation_abbrev,
+                        &plain,
+                    );
+                    self.last_logged_verse = Some(key);
+                }
+            }
+        }
         if verse_changed {
             ctx.request_repaint();
         }
-        if stt.is_active() || stt.download.is_some() {
+        if stt.is_active()
+            || stt.is_recording()
+            || stt.batch_progress().is_some()
+            || stt.download.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         let blackout_t = ctx.animate_bool_with_time(
@@ -948,6 +999,7 @@ impl Presenter {
             }
         });
         if exit {
+            let _ = stt.stop_recording();
             stt.stop();
             self.exit(ctx);
         } else {
@@ -1262,6 +1314,7 @@ impl Presenter {
             Id::unique("pres-exit"),
         );
         if eresp.clicked() {
+            let _ = stt.stop_recording();
             stt.stop();
             self.exit(&ctx);
         }
@@ -1368,7 +1421,7 @@ impl Presenter {
             SttStatus::Listening { .. } => "● Listening (L)",
             _ => "Listen (L)",
         };
-        let (_, lresp) = Button::new(
+        let (lr, lresp) = Button::new(
             if stt.is_active() { Kind::Primary } else { Kind::Secondary },
             listen_label,
         )
@@ -1377,12 +1430,56 @@ impl Presenter {
         if lresp.clicked() {
             self.toggle_listening(&ctx, library, settings, stt);
         }
+        x = lr.right() + 6.0;
+
+        // Compact audio source mode selector (Mic / System Audio / Call Mix).
+        let (src_r, src_resp) =
+            Button::new(Kind::Secondary, &format!("{} ▾", settings.stt_source_mode.short_label()))
+                .small()
+                .show_left(ui, p, x, cy, Id::unique("op-audio-src"));
+        crate::menu::popup(&src_resp, p).show(|ui| {
+            ui.set_min_width(270.0);
+            for mode in AudioSourceMode::ALL {
+                let selected = settings.stt_source_mode == mode;
+                if ui.selectable_label(selected, mode.label()).clicked() && !selected {
+                    settings.stt_source_mode = mode;
+                    if stt.is_active() {
+                        let wake_ctx = ctx.clone();
+                        stt.start(
+                            library.data_dir(),
+                            settings.stt_model,
+                            settings.stt_source_mode,
+                            settings.stt_device.as_deref(),
+                            move || wake_ctx.request_repaint(),
+                        );
+                    }
+                }
+            }
+        });
+        x = src_r.right() + 6.0;
+
+        // Crash-safe 6h+ Sermon Recorder button.
+        let rec_label = if stt.is_recording() {
+            format!("■ Stop {}", sermon::format_hms(stt.recording_elapsed_secs()))
+        } else {
+            "● Record".into()
+        };
+        let (_, rec_resp) = Button::new(
+            if stt.is_recording() { Kind::Primary } else { Kind::Secondary },
+            &rec_label,
+        )
+        .small()
+        .show_left(ui, p, x, cy, Id::unique("op-sermon-rec"));
+        if rec_resp.clicked() {
+            self.toggle_recording(&ctx, library, settings, stt);
+        }
 
         // Right-aligned operator controls.
         let mut rx = top_rect.right() - 16.0;
         let (er, eresp) =
             Button::new(Kind::Secondary, "Exit").small().show_right(ui, p, rx, cy, Id::unique("op-exit"));
         if eresp.clicked() {
+            let _ = stt.stop_recording();
             stt.stop();
             self.exit(&ctx);
         }
@@ -1522,10 +1619,10 @@ impl Presenter {
             egui::UiBuilder::new().max_rect(right_area).layout(egui::Layout::top_down(Align::Min)),
         );
         desk_ui.set_clip_rect(right_area);
-        self.show_operator_desk(&mut desk_ui, library, settings, now);
+        self.show_operator_desk(&mut desk_ui, library, settings, stt, now);
     }
 
-    fn show_operator_desk(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+    fn show_operator_desk(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, stt: &mut SttController, now: f64) {
         let p = settings.theme.palette();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.paper);
@@ -1586,7 +1683,7 @@ impl Presenter {
         match self.operator_tab {
             OperatorTab::Chapter => self.show_chapter_tab(&mut body_ui, library, settings, now),
             OperatorTab::Search => self.show_search_tab(&mut body_ui, library, settings, now),
-            OperatorTab::Service => self.show_service_tab(&mut body_ui, library, settings, now),
+            OperatorTab::Service => self.show_service_tab(&mut body_ui, library, settings, stt, now),
         }
     }
 
@@ -2140,7 +2237,14 @@ impl Presenter {
         });
     }
 
-    fn show_service_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+    fn show_service_tab(
+        &mut self,
+        ui: &mut Ui,
+        library: &Library,
+        settings: &Settings,
+        stt: &mut SttController,
+        now: f64,
+    ) {
         let p = settings.theme.palette();
 
         ScrollArea::vertical().id_salt("op-service-scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -2338,6 +2442,169 @@ impl Presenter {
                     }
                     let _ = i;
                 }
+            }
+            // 4. Sermon Recording & 6-Hour Staged Clean Transcription
+            ui.add_space(10.0);
+            let (sh, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            ui.painter().text(
+                pos2(sh.left() + 12.0, sh.center().y),
+                Align2::LEFT_CENTER,
+                "SERMON RECORDING & STAGED TRANSCRIPT",
+                theme::ui_bold(10.5),
+                p.ink_3,
+            );
+            let (_, open_resp) = Button::new(Kind::Ghost, "Folder")
+                .small()
+                .show_right(ui, p, sh.right() - 10.0, sh.center().y, Id::unique("op-sermon-folder"));
+            if open_resp.clicked() {
+                let dir = sermon::sermons_root(library.data_dir());
+                let _ = std::fs::create_dir_all(&dir);
+                crate::app::reveal(&dir);
+            }
+
+            let ctx = ui.ctx().clone();
+            let (rc_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+            let rc_card = rc_row.shrink2(vec2(10.0, 2.0));
+            ui.painter().rect_filled(rc_card, 8.0, p.sidebar);
+            ui.painter().rect_stroke(rc_card, 8.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            if stt.is_recording() {
+                let elapsed = sermon::format_hms(stt.recording_elapsed_secs());
+                let parts = stt.recording_part_count().max(1);
+                ui.painter().text(
+                    pos2(rc_card.left() + 12.0, rc_card.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("● REC {elapsed} · Part {parts} ({})", settings.stt_source_mode.short_label()),
+                    theme::ui_semibold(12.5),
+                    p.accent,
+                );
+                let (_, stop_resp) = Button::new(Kind::Primary, "Stop & Export")
+                    .small()
+                    .show_right(ui, p, rc_card.right() - 8.0, rc_card.center().y, Id::unique("op-svc-rec-stop"));
+                if stop_resp.clicked() {
+                    self.toggle_recording(&ctx, library, settings, stt);
+                }
+            } else {
+                ui.painter().text(
+                    pos2(rc_card.left() + 12.0, rc_card.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("Source: {}", settings.stt_source_mode.short_label()),
+                    text::SMALL.font(),
+                    p.ink_2,
+                );
+                let (_, start_resp) = Button::new(Kind::Secondary, "● Record Sermon")
+                    .small()
+                    .show_right(ui, p, rc_card.right() - 8.0, rc_card.center().y, Id::unique("op-svc-rec-start"));
+                if start_resp.clicked() {
+                    self.toggle_recording(&ctx, library, settings, stt);
+                }
+            }
+
+            // Active staged batch transcription progress bar.
+            if let Some(bp) = stt.batch_progress().cloned() {
+                let (pr_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+                let card = pr_row.shrink2(vec2(10.0, 2.0));
+                ui.painter().rect_filled(card, 8.0, p.accent_soft);
+                ui.painter().rect_stroke(card, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                let (_, cancel_resp) = Button::new(Kind::Ghost, "Cancel")
+                    .small()
+                    .show_right(ui, p, card.right() - 6.0, card.top() + 16.0, Id::unique("op-batch-cancel"));
+                if cancel_resp.clicked() {
+                    stt.cancel_batch();
+                }
+                let txt = crate::pages::elide(
+                    ui.painter(),
+                    &bp.summary(),
+                    &text::SMALL.font(),
+                    (card.width() - 84.0).max(60.0),
+                );
+                ui.painter().text(
+                    pos2(card.left() + 10.0, card.top() + 14.0),
+                    Align2::LEFT_CENTER,
+                    txt,
+                    text::SMALL.font(),
+                    p.ink,
+                );
+                let bar = Rect::from_min_size(
+                    pos2(card.left() + 10.0, card.bottom() - 12.0),
+                    vec2((card.width() - 20.0).max(40.0), 5.0),
+                );
+                ui.painter().rect_filled(bar, 2.5, p.fill);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * bp.fraction(), 5.0)),
+                    2.5,
+                    p.accent,
+                );
+            }
+
+            if let Some(notice) = &stt.last_sermon_notice {
+                let (nr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                let line = crate::pages::elide(
+                    ui.painter(),
+                    notice,
+                    &text::SMALL.font(),
+                    (nr.width() - 24.0).max(40.0),
+                );
+                ui.painter().text(
+                    pos2(nr.left() + 12.0, nr.center().y),
+                    Align2::LEFT_CENTER,
+                    line,
+                    text::SMALL.font(),
+                    p.ink_2,
+                );
+            }
+
+            let recent = stt.recent_sermons(library.data_dir()).to_vec();
+            let mut transcribe_dir: Option<std::path::PathBuf> = None;
+            for (i, item) in recent.iter().enumerate() {
+                let (row_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                let card = row_r.shrink2(vec2(10.0, 2.0));
+                ui.painter().rect_filled(card, 7.0, p.sidebar);
+                let meta = format!(
+                    "{} · {} part{}{}",
+                    sermon::format_hms(item.duration_secs),
+                    item.part_count,
+                    if item.part_count == 1 { "" } else { "s" },
+                    if item.has_clean_transcript { " · Clean ✓" } else { "" }
+                );
+                ui.painter().text(
+                    pos2(card.left() + 10.0, card.top() + 13.0),
+                    Align2::LEFT_CENTER,
+                    &item.name,
+                    theme::ui_medium(12.0),
+                    p.ink,
+                );
+                ui.painter().text(
+                    pos2(card.left() + 10.0, card.bottom() - 11.0),
+                    Align2::LEFT_CENTER,
+                    meta,
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
+                let (fr, fresp) = Button::new(Kind::Ghost, "Open")
+                    .small()
+                    .show_right(ui, p, card.right() - 4.0, card.center().y, Id::unique(("op-sermon-open", i)));
+                if fresp.clicked() {
+                    crate::app::reveal(&item.dir);
+                }
+                let (_, tr_resp) = Button::new(
+                    if item.has_clean_transcript { Kind::Ghost } else { Kind::Secondary },
+                    "Clean Transcribe",
+                )
+                .small()
+                .enabled(stt.batch_progress().is_none())
+                .show_right(ui, p, fr.left() - 4.0, card.center().y, Id::unique(("op-sermon-batch", i)));
+                if tr_resp.clicked() {
+                    transcribe_dir = Some(item.dir.clone());
+                }
+            }
+            if let Some(dir) = transcribe_dir {
+                let wake_ctx = ctx.clone();
+                stt.start_staged_transcription(
+                    library.data_dir().to_path_buf(),
+                    dir,
+                    settings.stt_model,
+                    move || wake_ctx.request_repaint(),
+                );
             }
             ui.add_space(12.0);
         });
@@ -2571,6 +2838,10 @@ impl Presenter {
             p.ink_3,
         );
     }
+}
+
+fn plain_verse_text(v: &ResolvedVerse) -> String {
+    v.translation.find(v.vref).map(|vv| vv.plain_text()).unwrap_or_default()
 }
 
 fn sync_tracker(tracker: &mut ReadingTracker, content: &StageContent) {

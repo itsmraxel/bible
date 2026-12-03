@@ -111,6 +111,9 @@ serde_json.workspace = true
 # The Windows executable's icon, version information and manifest (packaging/windows).
 embed-resource = "3"
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 sha2 = "0.10"
 egui_kittest = { version = "0.37", features = ["eframe", "wgpu"] }

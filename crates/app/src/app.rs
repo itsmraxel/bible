@@ -71,6 +71,8 @@ pub struct Settings {
     pub study_library: Option<String>,
     /// Presentation Mode: local ONNX speech recognition model & preferences.
     pub stt_model: crate::stt::models::SttModelId,
+    #[serde(default)]
+    pub stt_source_mode: crate::stt::audio::AudioSourceMode,
     pub stt_device: Option<String>,
     #[serde(default = "yes")]
     pub stt_auto_jump: bool,
@@ -114,6 +116,7 @@ impl Default for Settings {
             book_grouping: BookGrouping::Testament,
             study_library: None,
             stt_model: crate::stt::models::SttModelId::ParakeetV3Int8,
+            stt_source_mode: crate::stt::audio::AudioSourceMode::Microphone,
             stt_device: None,
             stt_auto_jump: true,
             stt_auto_advance: true,
@@ -1144,6 +1147,7 @@ impl BibleApp {
             }
             Action::TogglePresenter => {
                 if self.presenter.active {
+                    let _ = self.stt.stop_recording();
                     self.stt.stop();
                     self.presenter.exit(ctx);
                 } else {

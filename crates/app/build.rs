@@ -139,9 +139,24 @@ fn main() {
     std::fs::write(dest, out).unwrap();
 
     web_files();
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        macos_audio_tap();
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows_resources();
     }
+}
+
+/// Compiles the native macOS 14.2+ CoreAudio Process Tap helper (`src/stt/macos_tap.m`) for
+/// direct system audio capture without a third-party virtual audio driver.
+#[cfg(target_os = "macos")]
+fn macos_audio_tap() {
+    println!("cargo:rerun-if-changed=src/stt/macos_tap.m");
+    cc::Build::new().file("src/stt/macos_tap.m").flag("-fobjc-arc").compile("bible_macos_tap");
+    println!("cargo:rustc-link-lib=framework=CoreAudio");
+    println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
 /// The bundled website files (`web/`, see `src/webview.rs`) as `web_files.rs`: a table of paths

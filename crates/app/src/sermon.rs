@@ -1,0 +1,1163 @@
+//! Crash-safe 6-hour+ Sermon Audio Recorder & Staged Chunked Transcription pipeline.
+//!
+//! Architecture designed for long services, conferences, and calls (up to 6–12+ hours):
+//! 1. **Crash-safe multi-part WAV recording (`StreamingWavWriter`)**: writes 48 kHz 16-bit mono PCM
+//!    (~345 MB/hr), periodically patches the 44-byte RIFF/WAVE header every 5 seconds, and rolls
+//!    cleanly to `audio-part-001.wav`, `audio-part-002.wav`, ... every 2 hours (~690 MB/part) so it
+//!    never approaches WAV's 4 GB RIFF limit and survives unexpected power loss.
+//! 2. **Incremental structured event log (`events.jsonl`)**: appends every finalized transcript
+//!    segment and every projected Bible verse (`[00:14:22] 📖 John 3:16 (NIV)`) immediately to disk,
+//!    exporting clean `transcript.md`, `transcript.txt`, and `transcript.srt`.
+//! 3. **Staged Chunked Offline Transcription (`BatchTranscriber`)**: streams multi-hour WAV parts
+//!    from disk in tiny 1-second buffers (constant low RAM), segments speech at natural VAD pauses
+//!    into bounded 16–26 s chunks with pre-roll padding, runs local ONNX Parakeet/Moonshine
+//!    chunk-by-chunk with live progress & cancellation, merges projected scripture markers, and
+//!    writes polished `transcript-clean.md`, `transcript-clean.txt`, and `transcript-clean.srt`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use transcribe_rs::vad::{EnergyVad, SileroVad, SmoothedVad, Vad};
+
+use crate::stt::audio::{LinearResampler, RECORDING_SAMPLE_RATE, RecorderSink, TARGET_SAMPLE_RATE};
+use crate::stt::engine::{self, VAD_FRAME_SAMPLES};
+use crate::stt::models::{self, SttModelId};
+
+/// Default rollover duration per WAV part: 2 hours (7,200 s ≈ 691 MB at 48 kHz 16-bit mono).
+pub const DEFAULT_MAX_PART_SECS: u64 = 7_200;
+/// Patch RIFF/WAVE header sizes every ~5 seconds so power loss never corrupts the recording.
+const HEADER_FLUSH_SECS: u64 = 5;
+
+/// Staged chunked transcription bounds (sweet spot for Parakeet TDT v3 & Moonshine accuracy).
+/// Target clean pause split after ~18 s; hard cap continuous monologue at 26 s with 0.6 s overlap.
+const BATCH_SOFT_CHUNK_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 18;
+const BATCH_MAX_CHUNK_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 26;
+const BATCH_OVERLAP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 6) / 10;
+const BATCH_MIN_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 35) / 100;
+
+/// Single structured entry persisted crash-safely into `events.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SermonEvent {
+    Transcript { start_secs: f64, end_secs: f64, text: String },
+    Verse { at_secs: f64, reference: String, translation: String, text: String },
+}
+
+impl SermonEvent {
+    pub fn timestamp_secs(&self) -> f64 {
+        match self {
+            SermonEvent::Transcript { start_secs, .. } => *start_secs,
+            SermonEvent::Verse { at_secs, .. } => *at_secs,
+        }
+    }
+}
+
+/// Summary of a saved sermon directory on disk.
+#[derive(Debug, Clone)]
+pub struct SermonSummary {
+    pub dir: PathBuf,
+    pub name: String,
+    pub part_count: usize,
+    pub duration_secs: f64,
+    pub has_clean_transcript: bool,
+}
+
+/// Live progress snapshot for an in-flight staged batch transcription job.
+#[derive(Debug, Clone)]
+pub struct BatchProgress {
+    pub sermon_name: String,
+    pub stage: String,
+    pub chunks_done: usize,
+    pub audio_secs_done: f64,
+    pub audio_secs_total: f64,
+}
+
+impl BatchProgress {
+    pub fn fraction(&self) -> f32 {
+        if self.audio_secs_total <= 0.01 {
+            return 0.0;
+        }
+        (self.audio_secs_done / self.audio_secs_total).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn summary(&self) -> String {
+        if self.audio_secs_total > 0.5 {
+            format!(
+                "{} · {} / {} ({:.0}%)",
+                self.stage,
+                format_hms(self.audio_secs_done),
+                format_hms(self.audio_secs_total),
+                self.fraction() * 100.0
+            )
+        } else {
+            self.stage.clone()
+        }
+    }
+}
+
+/// Event emitted from the background staged batch transcription worker.
+#[derive(Debug, Clone)]
+pub enum BatchEvent {
+    Progress(BatchProgress),
+    Finished { dir: PathBuf, result: Result<usize, String> },
+}
+
+/// Crash-safe multi-part 16-bit mono PCM WAV writer.
+pub struct StreamingWavWriter {
+    dir: PathBuf,
+    sample_rate: u32,
+    max_part_samples: u64,
+    flush_every_samples: u64,
+    part_index: u32,
+    part_samples: u64,
+    since_header_flush: u64,
+    total_samples: u64,
+    file: Option<File>,
+    part_paths: Vec<PathBuf>,
+}
+
+impl StreamingWavWriter {
+    pub fn create(dir: &Path, sample_rate: u32, max_part_secs: u64) -> Result<Self> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Could not create sermon folder {}", dir.display()))?;
+        let sr = sample_rate.max(8_000);
+        let mut writer = Self {
+            dir: dir.to_path_buf(),
+            sample_rate: sr,
+            max_part_samples: max_part_secs.max(1).saturating_mul(sr as u64),
+            flush_every_samples: HEADER_FLUSH_SECS.saturating_mul(sr as u64),
+            part_index: 0,
+            part_samples: 0,
+            since_header_flush: 0,
+            total_samples: 0,
+            file: None,
+            part_paths: Vec::new(),
+        };
+        writer.open_next_part()?;
+        Ok(writer)
+    }
+
+    fn open_next_part(&mut self) -> Result<()> {
+        self.finalize_current_part()?;
+        self.part_index += 1;
+        let path = self.dir.join(format!("audio-part-{:03}.wav", self.part_index));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("Could not create WAV part {}", path.display()))?;
+        write_wav_header(&mut file, self.sample_rate, 1, 0)?;
+        self.file = Some(file);
+        self.part_samples = 0;
+        self.since_header_flush = 0;
+        self.part_paths.push(path);
+        Ok(())
+    }
+
+    fn patch_current_header(&mut self) -> Result<()> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        let data_bytes = (self.part_samples.saturating_mul(2)).min(u32::MAX as u64 - 44) as u32;
+        file.flush()?;
+        file.seek(SeekFrom::Start(0))?;
+        write_wav_header(file, self.sample_rate, 1, data_bytes)?;
+        file.seek(SeekFrom::End(0))?;
+        file.flush()?;
+        self.since_header_flush = 0;
+        Ok(())
+    }
+
+    fn finalize_current_part(&mut self) -> Result<()> {
+        if self.file.is_some() {
+            self.patch_current_header()?;
+            self.file = None;
+        }
+        Ok(())
+    }
+
+    /// Writes `f32` mono samples (`[-1.0, 1.0]`) as 16-bit little-endian PCM, rolling cleanly to
+    /// the next numbered WAV part when `max_part_samples` is reached.
+    pub fn write_f32(&mut self, samples: &[f32]) -> Result<()> {
+        let mut offset = 0;
+        let mut pcm_buf = Vec::with_capacity(samples.len().min(4096) * 2);
+
+        while offset < samples.len() {
+            if self.part_samples >= self.max_part_samples {
+                self.open_next_part()?;
+            }
+            let room = (self.max_part_samples - self.part_samples) as usize;
+            let take = (samples.len() - offset).min(room).min(4096);
+            pcm_buf.clear();
+            for &s in &samples[offset..offset + take] {
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let q = (clamped * 32767.0).round() as i16;
+                pcm_buf.extend_from_slice(&q.to_le_bytes());
+            }
+            if let Some(file) = self.file.as_mut() {
+                file.write_all(&pcm_buf)?;
+            }
+            offset += take;
+            self.part_samples += take as u64;
+            self.total_samples += take as u64;
+            self.since_header_flush += take as u64;
+
+            if self.since_header_flush >= self.flush_every_samples {
+                self.patch_current_header()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn part_count(&self) -> u32 {
+        self.part_index
+    }
+
+    pub fn total_samples(&self) -> u64 {
+        self.total_samples
+    }
+
+    pub fn part_paths(&self) -> &[PathBuf] {
+        &self.part_paths
+    }
+
+    pub fn finish(mut self) -> Result<Vec<PathBuf>> {
+        self.finalize_current_part()?;
+        Ok(std::mem::take(&mut self.part_paths))
+    }
+}
+
+impl Drop for StreamingWavWriter {
+    fn drop(&mut self) {
+        let _ = self.finalize_current_part();
+    }
+}
+
+fn write_wav_header(file: &mut File, sample_rate: u32, channels: u16, data_bytes: u32) -> Result<()> {
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * block_align as u32;
+    let riff_size: u32 = 36u32.saturating_add(data_bytes);
+
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM format = 1
+    hdr[22..24].copy_from_slice(&channels.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits_per_sample.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    file.write_all(&hdr)?;
+    Ok(())
+}
+
+/// Streaming reader for 16-bit PCM WAV files (never loads the whole file into memory).
+pub struct WavSampleReader {
+    reader: BufReader<File>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub total_frames: u64,
+    frames_read: u64,
+    raw_buf: Vec<u8>,
+}
+
+impl WavSampleReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file =
+            File::open(path).with_context(|| format!("Could not open WAV file {}", path.display()))?;
+        let mut riff = [0u8; 12];
+        file.read_exact(&mut riff).context("WAV file truncated before RIFF header")?;
+        if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+            return Err(anyhow!("Not a valid RIFF/WAVE file: {}", path.display()));
+        }
+
+        let mut sample_rate = 0u32;
+        let mut channels = 0u16;
+        let mut data_bytes = 0u64;
+        let mut found_data = false;
+
+        loop {
+            let mut chunk_hdr = [0u8; 8];
+            if file.read_exact(&mut chunk_hdr).is_err() {
+                break;
+            }
+            let id = &chunk_hdr[0..4];
+            let size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+            if id == b"fmt " {
+                let mut fmt = vec![0u8; size as usize];
+                file.read_exact(&mut fmt)?;
+                if fmt.len() < 16 {
+                    return Err(anyhow!("Malformed WAV fmt chunk"));
+                }
+                let audio_fmt = u16::from_le_bytes([fmt[0], fmt[1]]);
+                if audio_fmt != 1 {
+                    return Err(anyhow!("Unsupported WAV format {audio_fmt} (only 16-bit PCM supported)"));
+                }
+                channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                let bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+                if bits_per_sample != 16 {
+                    return Err(anyhow!("Unsupported WAV bit depth {bits_per_sample} (expected 16-bit)"));
+                }
+            } else if id == b"data" {
+                data_bytes = size;
+                found_data = true;
+                break;
+            } else {
+                // Skip unknown chunk (pad to even byte boundary per RIFF spec).
+                let skip = size + (size % 2);
+                file.seek(SeekFrom::Current(skip as i64))?;
+            }
+        }
+
+        if !found_data || sample_rate == 0 || channels == 0 {
+            return Err(anyhow!("WAV file missing fmt/data chunk: {}", path.display()));
+        }
+        // If a crash prevented final header patching and data_bytes == 0, derive from remaining file size.
+        if data_bytes == 0 {
+            let pos = file.stream_position()?;
+            let len = file.metadata()?.len();
+            data_bytes = len.saturating_sub(pos);
+        }
+        let frame_bytes = (channels as u64) * 2;
+        let total_frames = data_bytes / frame_bytes.max(2);
+
+        Ok(Self {
+            reader: BufReader::with_capacity(64 * 1024, file),
+            sample_rate,
+            channels,
+            total_frames,
+            frames_read: 0,
+            raw_buf: Vec::new(),
+        })
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.total_frames as f64 / self.sample_rate.max(1) as f64
+    }
+
+    /// Reads up to `max_frames` mono `f32` samples into `out`. Returns `0` at EOF.
+    pub fn read_mono_f32(&mut self, max_frames: usize, out: &mut Vec<f32>) -> Result<usize> {
+        out.clear();
+        let remaining = self.total_frames.saturating_sub(self.frames_read) as usize;
+        let want = max_frames.min(remaining);
+        if want == 0 {
+            return Ok(0);
+        }
+        let ch = self.channels.max(1) as usize;
+        let want_bytes = want * ch * 2;
+        self.raw_buf.resize(want_bytes, 0);
+        let mut got = 0;
+        while got < want_bytes {
+            let n = self.reader.read(&mut self.raw_buf[got..])?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        let got_frames = got / (ch * 2);
+        let inv_ch = 1.0 / ch as f32;
+        out.reserve(got_frames);
+        for f in 0..got_frames {
+            let mut sum = 0.0f32;
+            for c in 0..ch {
+                let idx = (f * ch + c) * 2;
+                let sample = i16::from_le_bytes([self.raw_buf[idx], self.raw_buf[idx + 1]]);
+                sum += sample as f32 / 32768.0;
+            }
+            out.push(sum * inv_ch);
+        }
+        self.frames_read += got_frames as u64;
+        Ok(got_frames)
+    }
+}
+
+/// Active live Sermon recording handle.
+pub struct SermonRecorder {
+    session_dir: PathBuf,
+    title: String,
+    audio_tx: Option<SyncSender<Vec<f32>>>,
+    writer_thread: Option<JoinHandle<()>>,
+    samples_written: Arc<AtomicU64>,
+    part_count: Arc<AtomicU32>,
+    events: Vec<SermonEvent>,
+    events_file: Option<BufWriter<File>>,
+    last_transcript_end: f64,
+}
+
+impl SermonRecorder {
+    /// Starts a new crash-safe sermon recording inside `<data_dir>/sermons/<timestamp>/`
+    /// and attaches it immediately to `recorder_sink`.
+    pub fn start(data_dir: &Path, recorder_sink: &RecorderSink) -> Result<Self> {
+        let stamp = session_timestamp_string();
+        let title = format!("Sermon {stamp}");
+        let session_dir = sermons_root(data_dir).join(&stamp);
+        fs::create_dir_all(&session_dir)?;
+
+        let events_path = session_dir.join("events.jsonl");
+        let events_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&events_path)
+            .with_context(|| format!("Could not open {}", events_path.display()))?;
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(128);
+        let samples_written = Arc::new(AtomicU64::new(0));
+        let part_count = Arc::new(AtomicU32::new(1));
+
+        let dir_bg = session_dir.clone();
+        let written_bg = samples_written.clone();
+        let parts_bg = part_count.clone();
+
+        let writer_thread = thread::Builder::new()
+            .name("sermon-wav-writer".into())
+            .spawn(move || {
+                let mut writer =
+                    match StreamingWavWriter::create(&dir_bg, RECORDING_SAMPLE_RATE, DEFAULT_MAX_PART_SECS) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            eprintln!("bible-rs sermon recorder error: {e}");
+                            return;
+                        }
+                    };
+                while let Ok(chunk) = rx.recv() {
+                    if let Err(e) = writer.write_f32(&chunk) {
+                        eprintln!("bible-rs sermon WAV write error: {e}");
+                        break;
+                    }
+                    written_bg.store(writer.total_samples(), Ordering::Relaxed);
+                    parts_bg.store(writer.part_count(), Ordering::Relaxed);
+                }
+                let _ = writer.finish();
+            })
+            .context("spawn sermon-wav-writer thread")?;
+
+        if let Ok(mut guard) = recorder_sink.lock() {
+            *guard = Some(tx.clone());
+        }
+
+        Ok(Self {
+            session_dir,
+            title,
+            audio_tx: Some(tx),
+            writer_thread: Some(writer_thread),
+            samples_written,
+            part_count,
+            events: Vec::new(),
+            events_file: Some(BufWriter::new(events_file)),
+            last_transcript_end: 0.0,
+        })
+    }
+
+    /// Elapsed recorded audio duration in seconds (derived from actual samples written).
+    pub fn elapsed_secs(&self) -> f64 {
+        self.samples_written.load(Ordering::Relaxed) as f64 / RECORDING_SAMPLE_RATE as f64
+    }
+
+    pub fn part_count(&self) -> u32 {
+        self.part_count.load(Ordering::Relaxed)
+    }
+
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    pub fn transcript_count(&self) -> usize {
+        self.events.iter().filter(|e| matches!(e, SermonEvent::Transcript { .. })).count()
+    }
+
+    pub fn verse_count(&self) -> usize {
+        self.events.iter().filter(|e| matches!(e, SermonEvent::Verse { .. })).count()
+    }
+
+    /// Appends a finalized spoken transcript line immediately to `events.jsonl`.
+    pub fn log_transcript(&mut self, text: &str) {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return;
+        }
+        let end = self.elapsed_secs();
+        // Estimate segment start from word count (clamped cleanly after the previous segment).
+        let est_dur = (cleaned.split_whitespace().count() as f64 / 2.6).clamp(1.2, 12.0);
+        let start = (end - est_dur).max(self.last_transcript_end).max(0.0);
+        let end = end.max(start + 0.4);
+        self.last_transcript_end = end;
+
+        self.append_event(SermonEvent::Transcript {
+            start_secs: start,
+            end_secs: end,
+            text: cleaned.to_string(),
+        });
+    }
+
+    /// Appends a projected Bible verse event immediately to `events.jsonl`.
+    pub fn log_verse(&mut self, reference: &str, translation: &str, text: &str) {
+        let at_secs = self.elapsed_secs();
+        self.append_event(SermonEvent::Verse {
+            at_secs,
+            reference: reference.to_string(),
+            translation: translation.to_string(),
+            text: text.trim().to_string(),
+        });
+    }
+
+    fn append_event(&mut self, ev: SermonEvent) {
+        if let Some(f) = self.events_file.as_mut() {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+        self.events.push(ev);
+    }
+
+    /// Stops recording, detaches from `recorder_sink`, finalizes the WAV header cleanly, and
+    /// writes `transcript.md`, `transcript.txt`, and `transcript.srt`.
+    pub fn stop(mut self, recorder_sink: &RecorderSink) -> Result<SermonSummary> {
+        if let Ok(mut guard) = recorder_sink.lock() {
+            *guard = None;
+        }
+        self.audio_tx.take();
+        if let Some(h) = self.writer_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(mut f) = self.events_file.take() {
+            let _ = f.flush();
+        }
+
+        write_exports(&self.session_dir, "transcript", &self.title, &self.events)?;
+        let duration_secs = self.elapsed_secs();
+        let part_count = self.part_count() as usize;
+        let name = self
+            .session_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.title.clone());
+        Ok(SermonSummary {
+            dir: self.session_dir,
+            name,
+            part_count,
+            duration_secs,
+            has_clean_transcript: false,
+        })
+    }
+}
+
+/// Root folder for all saved sermons: `<data_dir>/sermons/`.
+pub fn sermons_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("sermons")
+}
+
+/// Lists the most recent saved sermon folders (newest first).
+pub fn list_recent_sermons(data_dir: &Path, limit: usize) -> Vec<SermonSummary> {
+    let root = sermons_root(data_dir);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    dirs.reverse();
+
+    let mut out = Vec::new();
+    for dir in dirs.into_iter().take(limit) {
+        let parts = discover_wav_parts(&dir);
+        if parts.is_empty() {
+            continue;
+        }
+        let duration_secs: f64 =
+            parts.iter().filter_map(|p| WavSampleReader::open(p).ok()).map(|r| r.duration_secs()).sum();
+        let name =
+            dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Sermon".into());
+        let has_clean_transcript = dir.join("transcript-clean.md").is_file();
+        out.push(SermonSummary { dir, name, part_count: parts.len(), duration_secs, has_clean_transcript });
+    }
+    out
+}
+
+/// Finds all `audio-part-*.wav` (or any `.wav`) files in `dir`, sorted chronologically.
+pub fn discover_wav_parts(dir: &Path) -> Vec<PathBuf> {
+    if dir.is_file() {
+        return vec![dir.to_path_buf()];
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+/// Loads any previously logged events (e.g., projected Bible verses) from `events.jsonl`.
+pub fn load_events(dir: &Path) -> Vec<SermonEvent> {
+    let path = dir.join("events.jsonl");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines().filter_map(|line| serde_json::from_str::<SermonEvent>(line.trim()).ok()).collect()
+}
+
+/// Writes `.md`, `.txt`, and `.srt` files using `stem` (e.g., `"transcript"` or `"transcript-clean"`).
+pub fn write_exports(dir: &Path, stem: &str, title: &str, events: &[SermonEvent]) -> Result<()> {
+    let md = format_markdown(title, events);
+    let txt = format_plain_text(title, events);
+    let srt = format_srt(events);
+    fs::write(dir.join(format!("{stem}.md")), md)?;
+    fs::write(dir.join(format!("{stem}.txt")), txt)?;
+    fs::write(dir.join(format!("{stem}.srt")), srt)?;
+    Ok(())
+}
+
+/// Formats `[HH:MM:SS]` cleanly (supports arbitrary multi-hour durations like `06:14:22`).
+pub fn format_hms(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Formats SRT subtitle timestamp `HH:MM:SS,mmm`.
+pub fn format_srt_time(secs: f64) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let h = total_ms / 3_600_000;
+    let m = (total_ms % 3_600_000) / 60_000;
+    let s = (total_ms % 60_000) / 1_000;
+    let ms = total_ms % 1_000;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+pub fn format_markdown(title: &str, events: &[SermonEvent]) -> String {
+    let mut out = format!("# {title}\n\n");
+    for ev in events {
+        match ev {
+            SermonEvent::Transcript { start_secs, text, .. } => {
+                out.push_str(&format!("- **[{}]** {}\n", format_hms(*start_secs), text.trim()));
+            }
+            SermonEvent::Verse { at_secs, reference, translation, text } => {
+                out.push_str(&format!(
+                    "\n> 📖 **[{}] {} ({})** — {}\n\n",
+                    format_hms(*at_secs),
+                    reference,
+                    translation,
+                    text.trim()
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub fn format_plain_text(title: &str, events: &[SermonEvent]) -> String {
+    let mut out = format!("{title}\n{}\n\n", "=".repeat(title.len().max(12)));
+    for ev in events {
+        match ev {
+            SermonEvent::Transcript { start_secs, text, .. } => {
+                out.push_str(&format!("[{}] {}\n", format_hms(*start_secs), text.trim()));
+            }
+            SermonEvent::Verse { at_secs, reference, translation, text } => {
+                out.push_str(&format!(
+                    "\n[{}] SCRIPTURE: {} ({}) — {}\n\n",
+                    format_hms(*at_secs),
+                    reference,
+                    translation,
+                    text.trim()
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub fn format_srt(events: &[SermonEvent]) -> String {
+    let mut out = String::new();
+    let mut index = 1usize;
+    for ev in events {
+        if let SermonEvent::Transcript { start_secs, end_secs, text } = ev {
+            let t = text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let end = end_secs.max(start_secs + 0.5);
+            out.push_str(&format!(
+                "{index}\n{} --> {}\n{t}\n\n",
+                format_srt_time(*start_secs),
+                format_srt_time(end)
+            ));
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Bounded speech chunk emitted by `StagedChunkSplitter` for offline multi-hour transcription.
+#[derive(Debug, Clone)]
+pub struct SpeechChunk {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub samples_16k: Vec<f32>,
+}
+
+/// Streaming VAD-driven speech chunker tuned for multi-hour offline transcription:
+/// - Never buffers more than ~26 seconds in RAM at any time (constant memory for 6-hour+ audio!)
+/// - Splits preferentially at natural silence pauses once past 18 s (or immediately when speech stops)
+/// - Hard-caps nonstop continuous speech at 26 s with 0.6 s overlap so boundary words aren't clipped.
+pub struct StagedChunkSplitter {
+    vad: SmoothedVad,
+    frame_size: usize,
+    pending: Vec<f32>,
+    chunk: Vec<f32>,
+    in_speech: bool,
+    total_samples_seen: u64,
+    chunk_start_sample: u64,
+}
+
+impl StagedChunkSplitter {
+    pub fn new(vad: SmoothedVad) -> Self {
+        let frame_size = vad.frame_size();
+        Self {
+            vad,
+            frame_size,
+            pending: Vec::with_capacity(frame_size * 4),
+            chunk: Vec::with_capacity(BATCH_MAX_CHUNK_SAMPLES + frame_size),
+            in_speech: false,
+            total_samples_seen: 0,
+            chunk_start_sample: 0,
+        }
+    }
+
+    pub fn push_16k(&mut self, samples: &[f32], mut on_chunk: impl FnMut(SpeechChunk)) {
+        self.pending.extend_from_slice(samples);
+        let mut cursor = 0;
+        while cursor + self.frame_size <= self.pending.len() {
+            let frame = &self.pending[cursor..cursor + self.frame_size];
+            cursor += self.frame_size;
+
+            let speech_now = self.vad.is_speech(frame).unwrap_or(false);
+            if speech_now {
+                if !self.in_speech {
+                    self.in_speech = true;
+                    self.chunk.clear();
+                    let prefill = self.vad.drain_prefill();
+                    let pre_len = prefill.len() as u64;
+                    self.chunk_start_sample = self.total_samples_seen.saturating_sub(pre_len);
+                    self.chunk.extend_from_slice(&prefill);
+                }
+                self.chunk.extend_from_slice(frame);
+
+                if self.chunk.len() >= BATCH_MAX_CHUNK_SAMPLES {
+                    let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
+                    on_chunk(SpeechChunk {
+                        start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                        end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                        samples_16k: self.chunk.clone(),
+                    });
+                    let keep_from = self.chunk.len().saturating_sub(BATCH_OVERLAP_SAMPLES);
+                    self.chunk.drain(..keep_from);
+                    self.chunk_start_sample = end_sample.saturating_sub(self.chunk.len() as u64);
+                }
+            } else if self.in_speech {
+                // Natural pause: flush whenever we have meaningful speech (or already past soft target).
+                self.in_speech = false;
+                if self.chunk.len() >= BATCH_MIN_CHUNK_SAMPLES {
+                    let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
+                    on_chunk(SpeechChunk {
+                        start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                        end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                        samples_16k: std::mem::take(&mut self.chunk),
+                    });
+                } else {
+                    self.chunk.clear();
+                }
+            } else if self.chunk.len() >= BATCH_SOFT_CHUNK_SAMPLES {
+                let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
+                on_chunk(SpeechChunk {
+                    start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                    end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                    samples_16k: std::mem::take(&mut self.chunk),
+                });
+            }
+
+            self.total_samples_seen += self.frame_size as u64;
+        }
+        if cursor > 0 {
+            self.pending.drain(..cursor);
+        }
+    }
+
+    pub fn flush(&mut self, mut on_chunk: impl FnMut(SpeechChunk)) {
+        if self.chunk.len() >= BATCH_MIN_CHUNK_SAMPLES {
+            let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
+            on_chunk(SpeechChunk {
+                start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
+                samples_16k: std::mem::take(&mut self.chunk),
+            });
+        }
+        self.chunk.clear();
+        self.pending.clear();
+        self.in_speech = false;
+        self.vad.reset();
+    }
+}
+
+/// Controller for an asynchronous multi-hour staged offline transcription job.
+pub struct BatchTranscriber {
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<BatchEvent>,
+    pub progress: BatchProgress,
+}
+
+impl BatchTranscriber {
+    /// Launches staged offline transcription over all WAV parts in `sermon_dir`, writing
+    /// `transcript-clean.md`, `transcript-clean.txt`, and `transcript-clean.srt` on completion.
+    pub fn spawn(
+        data_dir: PathBuf,
+        sermon_dir: PathBuf,
+        preferred_model: SttModelId,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
+        let Some(model) = models::first_installed(&data_dir, preferred_model) else {
+            return Err(anyhow!(
+                "No local speech model installed yet — download {} (~{} MB) first.",
+                preferred_model.short_label(),
+                preferred_model.approx_size_mb()
+            ));
+        };
+        let parts = discover_wav_parts(&sermon_dir);
+        if parts.is_empty() {
+            return Err(anyhow!("No WAV audio files found in {}", sermon_dir.display()));
+        }
+
+        let sermon_name = sermon_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Sermon".into());
+        let total_secs: f64 =
+            parts.iter().filter_map(|p| WavSampleReader::open(p).ok()).map(|r| r.duration_secs()).sum();
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let name_bg = sermon_name.clone();
+
+        thread::Builder::new()
+            .name("sermon-staged-stt".into())
+            .spawn(move || {
+                let res = run_staged_transcription(
+                    &data_dir,
+                    &sermon_dir,
+                    &name_bg,
+                    &parts,
+                    total_secs,
+                    model,
+                    &cancel_bg,
+                    &tx,
+                    &wake,
+                );
+                let _ =
+                    tx.send(BatchEvent::Finished { dir: sermon_dir, result: res.map_err(|e| e.to_string()) });
+                wake();
+            })
+            .context("spawn sermon-staged-stt thread")?;
+
+        Ok(Self {
+            cancel,
+            rx,
+            progress: BatchProgress {
+                sermon_name,
+                stage: format!("Loading {}…", model.short_label()),
+                chunks_done: 0,
+                audio_secs_done: 0.0,
+                audio_secs_total: total_secs,
+            },
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Polls background progress. Returns `Some(Finished)` when the job ends.
+    pub fn poll(&mut self) -> Option<(PathBuf, Result<usize, String>)> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(BatchEvent::Progress(p)) => self.progress = p,
+                Ok(BatchEvent::Finished { dir, result }) => return Some((dir, result)),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Some((PathBuf::new(), Err("Transcription worker stopped unexpectedly.".into())));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_staged_transcription(
+    data_dir: &Path,
+    sermon_dir: &Path,
+    sermon_name: &str,
+    parts: &[PathBuf],
+    total_secs: f64,
+    model: SttModelId,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<BatchEvent>,
+    wake: &dyn Fn(),
+) -> Result<usize> {
+    let mut transcriber = engine::load_transcriber(data_dir, model)?;
+    let vad_path = models::silero_vad_path(data_dir);
+    let vad = if vad_path.is_file() {
+        if let Ok(silero) = SileroVad::new(&vad_path, 0.3) {
+            SmoothedVad::new(Box::new(silero), 16, 20, 2)
+        } else {
+            SmoothedVad::new(Box::new(EnergyVad::new(VAD_FRAME_SAMPLES, 0.015)), 16, 20, 2)
+        }
+    } else {
+        SmoothedVad::new(Box::new(EnergyVad::new(VAD_FRAME_SAMPLES, 0.015)), 16, 20, 2)
+    };
+
+    let mut splitter = StagedChunkSplitter::new(vad);
+    let mut clean_events: Vec<SermonEvent> = Vec::new();
+    let chunks_done = std::sync::atomic::AtomicUsize::new(0);
+    let mut secs_processed = 0.0f64;
+
+    let mut emit_chunk = |chunk: SpeechChunk| {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(text) = transcriber.transcribe_16k(&chunk.samples_16k) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                clean_events.push(SermonEvent::Transcript {
+                    start_secs: chunk.start_secs,
+                    end_secs: chunk.end_secs,
+                    text: trimmed.to_string(),
+                });
+            }
+        }
+        let done = chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = tx.send(BatchEvent::Progress(BatchProgress {
+            sermon_name: sermon_name.to_string(),
+            stage: format!("Transcribing chunk {done}"),
+            chunks_done: done,
+            audio_secs_done: chunk.end_secs.min(total_secs),
+            audio_secs_total: total_secs,
+        }));
+        wake();
+    };
+
+    for (part_idx, part_path) in parts.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Cancelled by user.");
+        }
+        let mut reader = WavSampleReader::open(part_path)?;
+        let mut resampler = LinearResampler::new(reader.sample_rate, TARGET_SAMPLE_RATE);
+        let read_block = reader.sample_rate.max(8_000) as usize; // 1 second buffer -> tiny constant RAM
+        let mut mono_buf = Vec::with_capacity(read_block);
+
+        let done_now = chunks_done.load(Ordering::Relaxed);
+        let _ = tx.send(BatchEvent::Progress(BatchProgress {
+            sermon_name: sermon_name.to_string(),
+            stage: format!("Part {}/{} · chunk {done_now}", part_idx + 1, parts.len()),
+            chunks_done: done_now,
+            audio_secs_done: secs_processed,
+            audio_secs_total: total_secs,
+        }));
+        wake();
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("Cancelled by user.");
+            }
+            let got = reader.read_mono_f32(read_block, &mut mono_buf)?;
+            if got == 0 {
+                break;
+            }
+            secs_processed += got as f64 / reader.sample_rate.max(1) as f64;
+            let at16 = resampler.process(&mono_buf);
+            splitter.push_16k(&at16, &mut emit_chunk);
+        }
+    }
+
+    splitter.flush(&mut emit_chunk);
+    let chunks_done = chunks_done.load(Ordering::Relaxed);
+
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("Cancelled by user.");
+    }
+
+    // Merge any projected Bible verses logged during the live sermon into chronological order!
+    let existing = load_events(sermon_dir);
+    for ev in existing {
+        if matches!(ev, SermonEvent::Verse { .. }) {
+            clean_events.push(ev);
+        }
+    }
+    clean_events.sort_by(|a, b| {
+        a.timestamp_secs().partial_cmp(&b.timestamp_secs()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let title = format!("Sermon {sermon_name} (Clean Staged Transcript)");
+    write_exports(sermon_dir, "transcript-clean", &title, &clean_events)?;
+    Ok(chunks_done)
+}
+
+/// Generates a filesystem-safe local timestamp `YYYY-MM-DD_HH-MM-SS` using Unix time.
+fn session_timestamp_string() -> String {
+    let unix =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // Civil date from Unix days (Howard Hinnant algorithm — zero external chrono dependency).
+    let days = (unix / 86_400) as i64;
+    let rem = unix % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02}_{h:02}-{m:02}-{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("bible-rs-sermon-{tag}-{nanos}"));
+        let _ = fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn wav_writer_rolls_over_and_preserves_samples() {
+        let dir = temp_dir("wav-roll");
+        let sr = 16_000u32;
+        // Max 2 seconds per part, write 5 seconds -> 3 valid WAV parts (2s, 2s, 1s).
+        let mut writer = StreamingWavWriter::create(&dir, sr, 2).unwrap();
+        let total = sr as usize * 5;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / sr as f32).sin() * 0.5)
+            .collect();
+        for chunk in signal.chunks(1024) {
+            writer.write_f32(chunk).unwrap();
+        }
+        let parts = writer.finish().unwrap();
+        assert_eq!(parts.len(), 3, "expected 3 rolled WAV parts, got {}", parts.len());
+
+        // Read all 3 parts back and verify total frames + waveform fidelity.
+        let mut read_back = Vec::new();
+        let mut buf = Vec::new();
+        for part in &parts {
+            let mut r = WavSampleReader::open(part).unwrap();
+            assert_eq!(r.sample_rate, sr);
+            assert_eq!(r.channels, 1);
+            while r.read_mono_f32(4096, &mut buf).unwrap() > 0 {
+                read_back.extend_from_slice(&buf);
+            }
+        }
+        assert_eq!(read_back.len(), total);
+        let max_err = signal.iter().zip(read_back.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3, "16-bit PCM round-trip error too large: {max_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_formats_support_six_hour_timestamps_and_verses() {
+        let events = vec![
+            SermonEvent::Transcript {
+                start_secs: 12.5,
+                end_secs: 18.25,
+                text: "Let us turn to John chapter three.".into(),
+            },
+            SermonEvent::Verse {
+                at_secs: 19.0,
+                reference: "John 3:16".into(),
+                translation: "BSB".into(),
+                text: "For God so loved the world that He gave His one and only Son.".into(),
+            },
+            SermonEvent::Transcript {
+                start_secs: 22_324.5, // 06:12:04.500 (6+ hours in!)
+                end_secs: 22_330.0,
+                text: "Thank you for joining this conference.".into(),
+            },
+        ];
+
+        let md = format_markdown("Conference Day 1", &events);
+        assert!(md.contains("**[00:00:12]** Let us turn to John chapter three."));
+        assert!(md.contains("> 📖 **[00:00:19] John 3:16 (BSB)**"));
+        assert!(md.contains("**[06:12:04]** Thank you for joining this conference."));
+
+        let txt = format_plain_text("Conference Day 1", &events);
+        assert!(txt.contains("[00:00:19] SCRIPTURE: John 3:16 (BSB)"));
+
+        let srt = format_srt(&events);
+        assert!(srt.contains("00:00:12,500 --> 00:00:18,250"));
+        assert!(srt.contains("06:12:04,500 --> 06:12:10,000"));
+        assert!(!srt.contains("SCRIPTURE"), "SRT subtitles should only carry spoken lines");
+    }
+
+    #[test]
+    fn staged_chunk_splitter_caps_continuous_monologue_under_max_window() {
+        let vad = SmoothedVad::new(Box::new(EnergyVad::new(VAD_FRAME_SAMPLES, 0.05)), 2, 3, 2);
+        let mut splitter = StagedChunkSplitter::new(vad);
+
+        // Simulate 65 seconds of nonstop continuous speech (no pauses at all) -> must split
+        // cleanly into bounded <= 26 s chunks with monotonically increasing timestamps!
+        let speech_65s: Vec<f32> = (0..(16_000 * 65))
+            .map(|i| (2.0 * std::f32::consts::PI * 320.0 * i as f32 / 16_000.0).sin() * 0.4)
+            .collect();
+        let mut chunks = Vec::new();
+        for slice in speech_65s.chunks(16_000) {
+            splitter.push_16k(slice, |c| chunks.push(c));
+        }
+        splitter.flush(|c| chunks.push(c));
+
+        assert!(
+            chunks.len() >= 3,
+            "65s continuous speech must split into >=3 bounded chunks, got {}",
+            chunks.len()
+        );
+        let mut prev_start = -1.0f64;
+        for c in &chunks {
+            let dur = c.end_secs - c.start_secs;
+            assert!(dur <= 26.5, "chunk exceeded 26s Parakeet window: {dur:.2}s");
+            assert!(c.start_secs > prev_start, "timestamps must strictly advance");
+            prev_start = c.start_secs;
+        }
+        assert!(chunks.last().unwrap().end_secs >= 64.0, "must cover full 65s duration");
+    }
+}

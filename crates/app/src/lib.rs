@@ -38,6 +38,7 @@ pub mod presenter;
 pub mod probe;
 pub mod reader;
 pub mod reading;
+pub mod sermon;
 pub mod settings_ui;
 pub mod share_sheet;
 pub mod shortcuts_overlay;
