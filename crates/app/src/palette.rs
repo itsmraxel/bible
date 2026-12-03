@@ -108,6 +108,7 @@ fn command_list(settings: &Settings) -> Vec<(&'static str, IconFn, Vec<&'static 
             vec![],
             Action::OpenSettings(SettingsTab::Translations),
         ),
+        ("Download speech models…", icons::download, vec![], Action::OpenSettings(SettingsTab::Reading)),
         ("Settings", icons::sidebar, vec!["⌘", ","], Action::OpenSettings(SettingsTab::Reading)),
         ("Keyboard shortcuts", icons::list, vec!["⌘", "/"], Action::ShowShortcuts),
     ]

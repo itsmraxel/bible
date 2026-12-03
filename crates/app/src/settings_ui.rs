@@ -2084,8 +2084,8 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
         let model = models[i];
         let installed = stt_models::is_installed(&data_dir, model);
         let selected = settings.stt_model == model;
-        let downloading_this = stt.download.as_ref().is_some_and(|d| d.model == model);
-        let downloading_any = stt.download.is_some();
+        let downloading_this = stt.is_downloading(model);
+        let queued_this = stt.is_queued(model);
         let right = r.right() - 16.0;
         let cy = r.center().y;
 
@@ -2137,12 +2137,18 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     settings.stt_model = model;
                 }
             }
+        } else if queued_this {
+            let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Accent, "Queued…");
+            widgets::badge(ui.painter(), p, right - w, cy, widgets::BadgeKind::Accent, "Queued…");
         } else {
-            let dl_label = format!("Download (~{} MB)", model.approx_size_mb());
+            let dl_label = if stt.has_pending_downloads() {
+                format!("Queue (~{} MB)", model.approx_size_mb())
+            } else {
+                format!("Download (~{} MB)", model.approx_size_mb())
+            };
             let kind = if model == SttModelId::ParakeetV3Int8 { Kind::Primary } else { Kind::Secondary };
             let (_, dl_resp) = Button::new(kind, &dl_label)
                 .small()
-                .enabled(!downloading_any)
                 .show_right(ui, p, right, cy, ui.scope_id().with(("stt-dl", i)));
             if dl_resp.clicked() {
                 settings.stt_model = model;

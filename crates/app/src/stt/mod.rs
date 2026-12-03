@@ -1,13 +1,14 @@
 //! Local Speech-to-Text subsystem (`cpal` audio capture + `transcribe-rs` ONNX Parakeet/Moonshine
 //! + Silero/Energy VAD + on-demand model downloads).
 //!
-//! Coordinates microphone capture, background model loading/inference, and on-demand model
+//! Coordinates microphone capture, background model loading/inference, and on-demand multi-model
 //! downloads while keeping the UI thread 100% non-blocking.
 
 pub mod audio;
 pub mod engine;
 pub mod models;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -18,7 +19,7 @@ use crate::stt::audio::AudioCapture;
 use crate::stt::engine::{SttEvent, SttStatus};
 use crate::stt::models::{DownloadEvent, SttModelId};
 
-/// Active download progress snapshot for display in Settings and Operator Console.
+/// Active download progress snapshot for display in Onboarding, Settings, and Operator Console.
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
     pub model: SttModelId,
@@ -47,7 +48,8 @@ impl DownloadProgress {
     }
 }
 
-/// Top-level controller owned by the application and shared between Presentation Mode and Settings.
+/// Top-level controller owned by the application and shared between Onboarding, Presentation Mode,
+/// and Settings.
 pub struct SttController {
     capture: Option<AudioCapture>,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -57,6 +59,9 @@ pub struct SttController {
     pub status: SttStatus,
     download_rx: Option<Receiver<DownloadEvent>>,
     pub download: Option<DownloadProgress>,
+    download_queue: VecDeque<SttModelId>,
+    download_data_dir: Option<PathBuf>,
+    download_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub last_download_notice: Option<String>,
     /// Cached list of OS audio input devices (refreshed on demand so we don't query CoreAudio every frame).
     devices_cache: Option<Vec<String>>,
@@ -73,6 +78,9 @@ impl Default for SttController {
             status: SttStatus::Idle,
             download_rx: None,
             download: None,
+            download_queue: VecDeque::new(),
+            download_data_dir: None,
+            download_wake: None,
             last_download_notice: None,
             devices_cache: None,
         }
@@ -107,6 +115,21 @@ impl SttController {
     /// Forces a refresh of OS audio input devices.
     pub fn refresh_devices(&mut self) {
         self.devices_cache = Some(audio::list_input_devices());
+    }
+
+    /// Returns true if `model` is currently downloading.
+    pub fn is_downloading(&self, model: SttModelId) -> bool {
+        self.download.as_ref().is_some_and(|d| d.model == model)
+    }
+
+    /// Returns true if `model` is waiting in the download queue.
+    pub fn is_queued(&self, model: SttModelId) -> bool {
+        self.download_queue.contains(&model)
+    }
+
+    /// Returns true if any download is running or queued.
+    pub fn has_pending_downloads(&self) -> bool {
+        self.download.is_some() || !self.download_queue.is_empty()
     }
 
     /// Starts live microphone capture + local ONNX transcription.
@@ -164,13 +187,10 @@ impl SttController {
 
     /// Stops live microphone capture and signals the worker thread to exit cleanly.
     pub fn stop(&mut self) {
-        // Drop capture stream first so the audio channel disconnects promptly.
         self.capture = None;
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
-        // Detach worker join onto a tiny helper if needed or drop handle; stopping is fast (<=80ms)
-        // unless mid-inference, so don't block the UI frame on join().
         self.worker = None;
         self.event_rx = None;
         self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -179,11 +199,47 @@ impl SttController {
         }
     }
 
-    /// Begins an asynchronous download of `model` (and Silero VAD if needed) into `<data_dir>/models/`.
-    pub fn start_download(&mut self, data_dir: PathBuf, model: SttModelId, wake: impl Fn() + Send + 'static) {
+    /// Begins an asynchronous download of `model` (or enqueues it if another model is already
+    /// downloading) into `<data_dir>/models/`.
+    pub fn start_download(
+        &mut self,
+        data_dir: PathBuf,
+        model: SttModelId,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.enqueue_downloads(data_dir, &[model], Arc::new(wake));
+    }
+
+    /// Enqueues one or more models for sequential background download (skipping already installed,
+    /// active, or already queued models).
+    pub fn enqueue_downloads(
+        &mut self,
+        data_dir: PathBuf,
+        models_to_get: &[SttModelId],
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.download_data_dir = Some(data_dir.clone());
+        self.download_wake = Some(wake);
+        for &m in models_to_get {
+            if models::is_installed(&data_dir, m) || self.is_downloading(m) || self.is_queued(m) {
+                continue;
+            }
+            self.download_queue.push_back(m);
+        }
+        self.kick_next_download();
+    }
+
+    fn kick_next_download(&mut self) {
         if self.download.is_some() {
             return;
         }
+        let Some(model) = self.download_queue.pop_front() else {
+            return;
+        };
+        let Some(data_dir) = self.download_data_dir.clone() else {
+            return;
+        };
+        let wake = self.download_wake.clone();
         let (tx, rx) = mpsc::channel();
         self.download_rx = Some(rx);
         self.download = Some(DownloadProgress {
@@ -193,7 +249,11 @@ impl SttController {
             bytes_total: None,
         });
         self.last_download_notice = None;
-        models::spawn_download(data_dir, model, tx, wake);
+        models::spawn_download(data_dir, model, tx, move || {
+            if let Some(w) = &wake {
+                w();
+            }
+        });
     }
 
     /// Polls background STT transcripts/status and model download progress.
@@ -265,6 +325,7 @@ impl SttController {
         }
         if finish_dl {
             self.download_rx = None;
+            self.kick_next_download();
         }
 
         transcripts

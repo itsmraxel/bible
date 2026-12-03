@@ -17,8 +17,10 @@ use bible_core::{BookId, VerseRef, bundled};
 use crate::actions::Action;
 use crate::app::Settings;
 use crate::icons;
+use crate::stt::SttController;
+use crate::stt::models::{self as stt_models, SttModelId};
 use crate::theme::{self, Palette, Theme, text};
-use crate::widgets::{self, css_baseline, flow, line, paint_on_baseline, paint_runs};
+use crate::widgets::{self, Button, Kind, css_baseline, flow, line, paint_on_baseline, paint_runs};
 
 /// The onboarding window's size.
 pub const SIZE: egui::Vec2 = vec2(960.0, 680.0);
@@ -26,7 +28,7 @@ pub const SIZE: egui::Vec2 = vec2(960.0, 680.0);
 /// Translations offered on the first step, in the design's order.
 const OFFERED: [&str; 6] = ["kjv", "web", "bsb", "asv", "ylt", "dby"];
 
-const STEPS: [&str; 3] = ["Translation", "Theme", "Ready"];
+const STEPS: [&str; 3] = ["Translation", "Theme", "Speech"];
 
 const FOOTER: f32 = 72.0;
 
@@ -42,12 +44,15 @@ pub struct Onboarding {
     pub step: usize,
     samples: Option<Samples>,
     rx: Option<Receiver<Samples>>,
+    /// Speech models checked for download on Step 3 (defaults to Parakeet v3 INT8).
+    pub selected_models: Vec<SttModelId>,
 }
 
 impl Onboarding {
     pub fn new(ctx: &egui::Context) -> Self {
+        let selected_models = vec![SttModelId::ParakeetV3Int8];
         if crate::offscreen() {
-            return Self { step: 0, samples: Some(samples()), rx: None };
+            return Self { step: 0, samples: Some(samples()), rx: None, selected_models };
         }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -55,7 +60,15 @@ impl Onboarding {
             let _ = tx.send(samples());
             ctx.request_repaint();
         });
-        Self { step: 0, samples: None, rx: Some(rx) }
+        Self { step: 0, samples: None, rx: Some(rx), selected_models }
+    }
+
+    pub fn toggle_model(&mut self, model: SttModelId) {
+        if let Some(pos) = self.selected_models.iter().position(|&m| m == model) {
+            self.selected_models.remove(pos);
+        } else {
+            self.selected_models.push(model);
+        }
     }
 
     /// Draws the current step over `ui`'s whole rectangle; returns true when the reader should open.
@@ -64,15 +77,19 @@ impl Onboarding {
         ui: &mut Ui,
         library: &Library,
         settings: &mut Settings,
+        stt: &mut SttController,
         actions: &mut Vec<Action>,
     ) -> bool {
         // Past the last designed step, the reader opens.
-        if self.step >= 2 {
+        if self.step >= 3 {
             return true;
         }
         if let Some(s) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.samples = Some(s);
             self.rx = None;
+        }
+        if stt.has_pending_downloads() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
         let p = palette(ui.ctx());
         let full = ui.max_rect();
@@ -85,8 +102,7 @@ impl Onboarding {
         match self.step {
             0 => {
                 self.welcome(ui, p, full, library, settings, actions);
-                let hint = "Have a licensed translation (NASB, ESV, NLT…)? You can import it or add an API key \
-                            later in Settings.";
+                let hint = "Have a YouVersion API key or licensed translation? You can add it anytime in Settings.";
                 let cy = footer.center().y;
                 let icon = Rect::from_center_size(pos2(footer.left() + 32.0 + 8.0, cy), vec2(16.0, 16.0));
                 icons::heavy(|| icons::download(ui.painter(), icon, p.ink_2));
@@ -98,7 +114,7 @@ impl Onboarding {
                     p.ink_2,
                 );
             }
-            _ => {
+            1 => {
                 self.appearance(ui, p, full, settings, actions);
                 let w = widgets::plain_button_width(ui, "Back");
                 let r =
@@ -109,14 +125,37 @@ impl Onboarding {
                     next = false;
                 }
             }
+            _ => {
+                self.speech_models(ui, p, full, library, settings, stt);
+                let w = widgets::plain_button_width(ui, "Back");
+                let r =
+                    Rect::from_min_size(pos2(footer.left() + 32.0, footer.center().y - 16.0), vec2(w, 32.0));
+                let back = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if widgets::plain_button(ui, p, r, "Back", ui.scope_id().with("back")).clicked() || back {
+                    self.step = 1;
+                    next = false;
+                }
+            }
         }
-        let w = widgets::primary_button_width(ui, "Continue", true);
+
+        let primary_label = if self.step == 2 {
+            if stt.has_pending_downloads() {
+                "Open Bible (Download in Background)"
+            } else if stt_models::first_installed(library.data_dir(), settings.stt_model).is_some() {
+                "Start Reading"
+            } else {
+                "Skip & Start Reading"
+            }
+        } else {
+            "Continue"
+        };
+        let w = widgets::primary_button_width(ui, primary_label, true);
         let r = Rect::from_min_size(pos2(footer.right() - 32.0 - w, footer.center().y - 16.0), vec2(w, 32.0));
         if widgets::primary_button(
             ui,
             p,
             r,
-            "Continue",
+            primary_label,
             Some(icons::arrow_right),
             ui.scope_id().with("continue"),
         )
@@ -125,8 +164,8 @@ impl Onboarding {
             next = true;
         }
         if next {
-            if self.step == 0 {
-                self.step = 1;
+            if self.step < 2 {
+                self.step += 1;
             } else {
                 return true;
             }
@@ -362,6 +401,252 @@ impl Onboarding {
             settings.theme_system = !settings.theme_system;
         }
     }
+
+    /// Step 3: choose and download local ONNX speech-to-text models for live Presentation Mode.
+    fn speech_models(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        full: Rect,
+        library: &Library,
+        settings: &mut Settings,
+        stt: &mut SttController,
+    ) {
+        let painter = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let cx = full.center().x;
+        let top = full.top();
+        let data_dir = library.data_dir().to_path_buf();
+
+        centered(&painter, cx, top + 72.0, 40.0, "Set up live speech tracking", display(32.0), p.ink, -0.015);
+        centered(
+            &painter,
+            cx,
+            top + 118.0,
+            22.0,
+            "Choose local offline models to detect spoken verses and advance Presentation Mode.",
+            theme::ui_font(14.5),
+            p.ink_2,
+            0.0,
+        );
+        centered(
+            &painter,
+            cx,
+            top + 142.0,
+            18.0,
+            "100% on-device CPU inference (Parakeet / Moonshine + Silero VAD) — audio never leaves your computer.",
+            text::SMALL.font(),
+            p.ink_3,
+            0.0,
+        );
+
+        let card_w = 266.0;
+        let card_h = 248.0;
+        let gap = 16.0;
+        let total_w = 3.0 * card_w + 2.0 * gap;
+        let left = cx - total_w / 2.0;
+        let card_top = top + 186.0;
+
+        let mut single_download: Option<SttModelId> = None;
+
+        for (i, model) in SttModelId::ALL.into_iter().enumerate() {
+            let card = Rect::from_min_size(pos2(left + i as f32 * (card_w + gap), card_top), vec2(card_w, card_h));
+            let installed = stt_models::is_installed(&data_dir, model);
+            let downloading = stt.is_downloading(model);
+            let queued = stt.is_queued(model);
+            let checked = self.selected_models.contains(&model) || installed;
+
+            let resp = ui.interact(card, ui.scope_id().with(("onb-stt-card", i)), Sense::click());
+            if checked {
+                painter.rect_filled(card.expand(2.0), 14.0, p.accent);
+                painter.rect_filled(card, 12.0, p.accent_soft);
+            } else {
+                painter.add(
+                    egui::epaint::RectShape::filled(
+                        card.translate(vec2(0.0, 1.0)),
+                        12.0,
+                        Color32::from_black_alpha(10),
+                    )
+                    .with_blur_width(4.0),
+                );
+                let ring = if resp.hovered() { p.ink_3 } else { p.border };
+                painter.rect_filled(card.expand(0.5), 12.5, ring);
+                painter.rect_filled(card, 12.0, p.surface);
+            }
+
+            let x = card.left() + 16.0;
+            let right = card.right() - 16.0;
+
+            // Top row: recommended / size badge + check circle
+            let tag = match model {
+                SttModelId::ParakeetV3Int8 => "RECOMMENDED · ~464 MB",
+                SttModelId::MoonshineMedium => "BALANCED · ~290 MB",
+                SttModelId::MoonshineTiny => "LIGHTWEIGHT · ~60 MB",
+            };
+            let tag_color = if model == SttModelId::ParakeetV3Int8 { p.accent } else { p.ink_3 };
+            painter.text(pos2(x, card.top() + 20.0), Align2::LEFT_CENTER, tag, theme::ui_bold(10.0), tag_color);
+
+            let check_c = pos2(right - 9.0, card.top() + 20.0);
+            if checked {
+                painter.circle_filled(check_c, 9.0, p.accent);
+                icons::check(&painter, Rect::from_center_size(check_c, vec2(10.0, 10.0)), p.on_accent);
+            } else {
+                painter.circle_stroke(check_c, 8.5, Stroke::new(1.0, p.border));
+            }
+
+            // Title
+            painter.text(
+                pos2(x, card.top() + 48.0),
+                Align2::LEFT_CENTER,
+                model.label(),
+                theme::ui_semibold(14.0),
+                p.ink,
+            );
+
+            // Description body
+            let body = match model {
+                SttModelId::ParakeetV3Int8 => {
+                    "Best multi-accent accuracy across Nigerian, African, British, American & international speakers. Fast INT8 CPU model."
+                }
+                SttModelId::MoonshineMedium => {
+                    "Strong streaming English accuracy with a smaller footprint for laptops and older CPUs."
+                }
+                SttModelId::MoonshineTiny => {
+                    "Ultra-compact download that sets up in seconds. Great for quick testing or low-RAM machines."
+                }
+            };
+            let mut job = egui::text::LayoutJob::single_section(
+                body.to_string(),
+                egui::text::TextFormat {
+                    font_id: text::SMALL.font(),
+                    color: p.ink_2,
+                    line_height: Some(18.0),
+                    ..Default::default()
+                },
+            );
+            job.wrap.max_width = card_w - 32.0;
+            let g = painter.layout_job(job);
+            painter.galley(pos2(x, card.top() + 68.0), g, p.ink_2);
+
+            // Bottom status / action row inside card
+            let btn_y = card.bottom() - 26.0;
+            if downloading {
+                if let Some(dl) = &stt.download {
+                    painter.text(
+                        pos2(x, btn_y - 12.0),
+                        Align2::LEFT_CENTER,
+                        dl.summary(),
+                        theme::ui_medium(11.0),
+                        p.ink,
+                    );
+                    let bar = Rect::from_min_size(pos2(x, btn_y + 2.0), vec2(card_w - 32.0, 6.0));
+                    painter.rect_filled(bar, 3.0, p.fill);
+                    let frac = dl.fraction().unwrap_or(0.35);
+                    painter.rect_filled(
+                        Rect::from_min_size(bar.min, vec2(bar.width() * frac, 6.0)),
+                        3.0,
+                        p.accent,
+                    );
+                }
+            } else if queued {
+                widgets::badge(&painter, p, x, btn_y, widgets::BadgeKind::Accent, "Queued for download…");
+            } else if installed {
+                widgets::badge(&painter, p, x, btn_y, widgets::BadgeKind::Success, "Installed");
+                if settings.stt_model == model {
+                    painter.text(
+                        pos2(right, btn_y),
+                        Align2::RIGHT_CENTER,
+                        "Active",
+                        theme::ui_semibold(11.5),
+                        p.accent,
+                    );
+                }
+            } else {
+                let (_, dl_resp) = Button::new(Kind::Secondary, "Download Now")
+                    .small()
+                    .show_left(ui, p, x, btn_y, ui.scope_id().with(("onb-dl-one", i)));
+                if dl_resp.clicked() {
+                    if !self.selected_models.contains(&model) {
+                        self.selected_models.push(model);
+                    }
+                    settings.stt_model = model;
+                    single_download = Some(model);
+                }
+            }
+
+            if resp.clicked() {
+                if installed {
+                    settings.stt_model = model;
+                } else {
+                    self.toggle_model(model);
+                    if self.selected_models.contains(&model) {
+                        settings.stt_model = model;
+                    }
+                }
+            }
+        }
+
+        if let Some(model) = single_download {
+            let wake_ctx = ctx.clone();
+            stt.start_download(data_dir.clone(), model, move || wake_ctx.request_repaint());
+        }
+
+        // Batch "Download Selected" button row below the cards
+        let to_download: Vec<SttModelId> = self
+            .selected_models
+            .iter()
+            .copied()
+            .filter(|&m| !stt_models::is_installed(&data_dir, m) && !stt.is_downloading(m) && !stt.is_queued(m))
+            .collect();
+        let action_y = card_top + card_h + 36.0;
+        if !to_download.is_empty() {
+            let total_mb: u64 = to_download.iter().map(|m| m.approx_size_mb()).sum();
+            let label = if to_download.len() == 1 {
+                format!("Download {} (~{} MB)", to_download[0].short_label(), total_mb)
+            } else {
+                format!("Download {} Selected Models (~{} MB)", to_download.len(), total_mb)
+            };
+            let w = widgets::primary_button_width(ui, &label, false);
+            let r = Rect::from_center_size(pos2(cx, action_y), vec2(w, 34.0));
+            if widgets::primary_button(ui, p, r, &label, None, ui.scope_id().with("onb-dl-selected")).clicked() {
+                if let Some(&first) = to_download.first() {
+                    settings.stt_model = first;
+                }
+                let wake_ctx = ctx.clone();
+                stt.enqueue_downloads(
+                    data_dir.clone(),
+                    &to_download,
+                    Arc::new(move || wake_ctx.request_repaint()),
+                );
+            }
+        } else if let Some(dl) = &stt.download {
+            centered(&painter, cx, action_y - 10.0, 20.0, &dl.summary(), theme::ui_medium(13.0), p.ink_2, 0.0);
+        } else if let Some(notice) = &stt.last_download_notice {
+            centered(&painter, cx, action_y - 10.0, 20.0, notice, theme::ui_medium(13.0), p.accent, 0.0);
+        } else if stt_models::first_installed(&data_dir, settings.stt_model).is_some() {
+            centered(
+                &painter,
+                cx,
+                action_y - 10.0,
+                20.0,
+                "Speech model installed and ready for offline Presentation Mode.",
+                theme::ui_medium(13.0),
+                p.accent,
+                0.0,
+            );
+        } else {
+            centered(
+                &painter,
+                cx,
+                action_y - 10.0,
+                20.0,
+                "Select one or more models above, or skip and download anytime in Settings › Reading.",
+                text::SMALL.font(),
+                p.ink_3,
+                0.0,
+            );
+        }
+    }
 }
 
 /// The palette the onboarding window itself uses.
@@ -550,4 +835,24 @@ fn samples() -> Samples {
         })
         .unwrap_or_default();
     Samples { john, psalm }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_defaults_to_parakeet_and_toggles_multiple_models() {
+        let mut o = Onboarding {
+            step: 0,
+            samples: None,
+            rx: None,
+            selected_models: vec![SttModelId::ParakeetV3Int8],
+        };
+        assert_eq!(o.selected_models, vec![SttModelId::ParakeetV3Int8]);
+        o.toggle_model(SttModelId::MoonshineTiny);
+        assert_eq!(o.selected_models, vec![SttModelId::ParakeetV3Int8, SttModelId::MoonshineTiny]);
+        o.toggle_model(SttModelId::ParakeetV3Int8);
+        assert_eq!(o.selected_models, vec![SttModelId::MoonshineTiny]);
+    }
 }

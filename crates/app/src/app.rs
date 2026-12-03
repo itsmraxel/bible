@@ -2703,7 +2703,7 @@ impl eframe::App for BibleApp {
         if let Some(onboarding) = &mut self.onboarding {
             let done = egui::CentralPanel::default()
                 .frame(Frame::NONE)
-                .show(ui, |ui| onboarding.show(ui, &self.library, &mut self.settings, &mut actions))
+                .show(ui, |ui| onboarding.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions))
                 .inner;
             if done {
                 self.onboarding = None;
