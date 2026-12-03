@@ -21,6 +21,7 @@ pub mod online;
 pub mod plans;
 pub mod reference;
 pub mod search;
+pub mod speech_match;
 #[cfg(feature = "native")]
 pub mod secrets;
 pub mod study;
