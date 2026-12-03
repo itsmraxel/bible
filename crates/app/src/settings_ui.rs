@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 use bible_core::library::{EntryKind, Library};
 use bible_core::model::Origin;
 use bible_core::online::apibible::RemoteBible;
+use bible_core::online::youversion::YouVersionBible;
 use bible_core::online::{OnlineConfig, ProviderKind};
 use bible_core::study::StudyStore;
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -42,6 +43,11 @@ const TABS: [(SettingsTab, &str, IconFn); 6] = [
 
 pub struct SettingsUi {
     tab: SettingsTab,
+    youversion_key: String,
+    youversion_langs: String,
+    youversion_bibles: Option<Result<Vec<YouVersionBible>, String>>,
+    loading_youversion: bool,
+    youversion_filter: String,
     esv_key: String,
     nlt_key: String,
     apibible_key: String,
@@ -64,6 +70,11 @@ impl SettingsUi {
     pub fn new(tab: SettingsTab, library: &Library) -> Self {
         Self {
             tab,
+            youversion_key: library.api_key("youversion-api-key").unwrap_or_default(),
+            youversion_langs: "en".into(),
+            youversion_bibles: None,
+            loading_youversion: false,
+            youversion_filter: String::new(),
             esv_key: library.api_key("esv-api-key").unwrap_or_default(),
             nlt_key: library.api_key("nlt-api-key").unwrap_or_default(),
             apibible_key: library.api_key("api-bible-key").unwrap_or_default(),
@@ -82,6 +93,11 @@ impl SettingsUi {
     pub fn bibles_loaded(&mut self, r: Result<Vec<RemoteBible>, String>) {
         self.loading_bibles = false;
         self.bibles = Some(r);
+    }
+
+    pub fn youversion_bibles_loaded(&mut self, r: Result<Vec<YouVersionBible>, String>) {
+        self.loading_youversion = false;
+        self.youversion_bibles = Some(r);
     }
 
     /// Shortcuts (frame 26): every shortcut by group; a row that does one thing takes a new
@@ -1091,8 +1107,256 @@ impl SettingsUi {
         );
         ui.add_space(24.0);
 
-        // Online translations: the publishers' own APIs.
-        group_title(ui, p, "Online translations");
+        // Primary online catalog: YouVersion Platform API (1,200+ languages).
+        group_title(ui, p, "YouVersion Platform");
+        let yv_saved = library.api_key("youversion-api-key").unwrap_or_default();
+        let mut save_yv = false;
+        let mut list_yv = false;
+        rows_card(ui, p, &[56.0, 56.0], |ui, i, r| {
+            let right = r.right() - 16.0;
+            let cy = r.center().y;
+            let field_at = |x: f32| Rect::from_min_size(pos2(x - 10.0 - 220.0, cy - 16.0), vec2(220.0, 32.0));
+            match i {
+                0 => {
+                    row_label(
+                        ui,
+                        p,
+                        r,
+                        "YouVersion App Key",
+                        Some("api.youversion.com · 1,200+ languages"),
+                    );
+                    let trailing = if self.youversion_key.trim() != yv_saved {
+                        Trailing::Button(Kind::Primary, "Save")
+                    } else if yv_saved.is_empty() {
+                        Trailing::Button(Kind::Secondary, "Get App Key…")
+                    } else {
+                        Trailing::Badge("Connected")
+                    };
+                    let get_key = matches!(trailing, Trailing::Button(_, "Get App Key…"));
+                    let (x, clicked) = trailing.show(ui, p, right, cy, "youversion");
+                    if clicked && get_key {
+                        crate::app::open_url("https://platform.youversion.com");
+                    } else {
+                        save_yv = clicked;
+                    }
+                    key_field(
+                        ui,
+                        p,
+                        field_at(x),
+                        &mut self.youversion_key,
+                        "Paste your YouVersion App Key",
+                        egui::Id::unique("youversion-key"),
+                    );
+                }
+                _ => {
+                    row_label(
+                        ui,
+                        p,
+                        r,
+                        "Browse versions",
+                        Some("Language codes, e.g. en, fr, yo, ig, ha"),
+                    );
+                    let label = if self.loading_youversion { "Listing…" } else { "List Bibles…" };
+                    let enabled = !self.loading_youversion && !self.youversion_key.trim().is_empty();
+                    let (btn_rect, resp) = Button::new(Kind::Secondary, label)
+                        .small()
+                        .icon(icons::list)
+                        .enabled(enabled)
+                        .show_right(ui, p, right, cy, ui.scope_id().with("list-yv-bibles"));
+                    list_yv = resp.clicked();
+                    let lang_rect = Rect::from_min_size(
+                        pos2(btn_rect.left() - 10.0 - 120.0, cy - 16.0),
+                        vec2(120.0, 32.0),
+                    );
+                    widgets::text_field(
+                        ui,
+                        p,
+                        lang_rect,
+                        &mut self.youversion_langs,
+                        "en",
+                        None,
+                        false,
+                        false,
+                        egui::Id::unique("youversion-langs"),
+                    );
+                }
+            }
+        });
+        if save_yv {
+            match library.set_api_key("youversion-api-key", &self.youversion_key) {
+                Ok(()) => self.message = None,
+                Err(e) => self.message = Some(format!("Couldn't save the key: {e:#}")),
+            }
+        }
+        if list_yv {
+            self.loading_youversion = true;
+            let key = self.youversion_key.trim().to_string();
+            let base = library.youversion_base.clone();
+            let langs: Vec<String> = self
+                .youversion_langs
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let tx = tx.clone();
+            let _ = library.set_api_key("youversion-api-key", &key);
+            std::thread::spawn(move || {
+                let refs: Vec<&str> = langs.iter().map(String::as_str).collect();
+                let r = bible_core::online::youversion::list_bibles(&base, &key, &refs)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TaskResult::YouVersionBibles(r));
+            });
+        }
+        match &self.youversion_bibles {
+            Some(Ok(list)) => {
+                ui.add_space(12.0);
+                let (fr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                widgets::text_field(
+                    ui,
+                    p,
+                    fr,
+                    &mut self.youversion_filter,
+                    "Filter YouVersion Bibles (e.g. NIV, ESV, NLT, KJV, yo)",
+                    Some(icons::search),
+                    false,
+                    false,
+                    egui::Id::unique("yv-bible-filter"),
+                );
+                ui.add_space(8.0);
+                let f = self.youversion_filter.trim().to_lowercase();
+                let total_matches = list
+                    .iter()
+                    .filter(|b| {
+                        f.is_empty()
+                            || b.display_name().to_lowercase().contains(&f)
+                            || b.title.to_lowercase().contains(&f)
+                            || b.abbreviation.to_lowercase().contains(&f)
+                            || b.language_tag.to_lowercase().contains(&f)
+                    })
+                    .count();
+                let shown: Vec<&YouVersionBible> = list
+                    .iter()
+                    .filter(|b| {
+                        f.is_empty()
+                            || b.display_name().to_lowercase().contains(&f)
+                            || b.title.to_lowercase().contains(&f)
+                            || b.abbreviation.to_lowercase().contains(&f)
+                            || b.language_tag.to_lowercase().contains(&f)
+                    })
+                    .take(60)
+                    .collect();
+                let mut add_yv: Option<YouVersionBible> = None;
+                let heights = vec![44.0; shown.len().max(1)];
+                rows_card(ui, p, &heights, |ui, i, r| {
+                    let Some(b) = shown.get(i) else {
+                        let empty = if list.is_empty() {
+                            "No versions returned for those language codes"
+                        } else {
+                            "No matches"
+                        };
+                        row_label(ui, p, r, empty, None);
+                        return;
+                    };
+                    let installed = library.entries().iter().any(|e| {
+                        e.online().is_some_and(|o| {
+                            o.config.provider == ProviderKind::YouVersion { bible_id: b.id }
+                        })
+                    });
+                    let painter = ui.painter().clone();
+                    painter.text(
+                        pos2(r.left() + 16.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &b.abbreviation,
+                        theme::ui_bold(11.0),
+                        p.accent,
+                    );
+                    let lang_reserve = if b.language_tag.is_empty() { 0.0 } else { 52.0 };
+                    let name = crate::pages::elide(
+                        &painter,
+                        b.display_name(),
+                        &text::UI.font(),
+                        (r.width() - 200.0 - lang_reserve).max(60.0),
+                    );
+                    painter.text(
+                        pos2(r.left() + 80.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        name,
+                        text::UI.font(),
+                        p.ink,
+                    );
+                    let right_edge = if installed {
+                        let w = widgets::badge_width(&painter, widgets::BadgeKind::Neutral, "Added");
+                        widgets::badge(
+                            &painter,
+                            p,
+                            r.right() - 16.0 - w,
+                            r.center().y,
+                            widgets::BadgeKind::Neutral,
+                            "Added",
+                        )
+                        .left()
+                    } else {
+                        let (btn_rect, resp) = Button::new(Kind::Secondary, "Add")
+                            .small()
+                            .show_right(
+                                ui,
+                                p,
+                                r.right() - 16.0,
+                                r.center().y,
+                                ui.scope_id().with(("add-yv-bible", b.id)),
+                            );
+                        if resp.clicked() {
+                            add_yv = Some((*b).clone());
+                        }
+                        btn_rect.left()
+                    };
+                    if !b.language_tag.is_empty() {
+                        painter.text(
+                            pos2(right_edge - 12.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            &b.language_tag,
+                            text::SMALL.font(),
+                            p.ink_3,
+                        );
+                    }
+                });
+                if total_matches > shown.len() {
+                    ui.add_space(6.0);
+                    footnote(
+                        ui,
+                        p,
+                        &format!(
+                            "Showing {} of {} matching versions — refine the filter to narrow results.",
+                            shown.len(),
+                            total_matches
+                        ),
+                    );
+                }
+                if let Some(b) = add_yv {
+                    let cfg = OnlineConfig {
+                        id: format!("yv-{}", b.id),
+                        abbrev: b.abbreviation.clone(),
+                        name: b.display_name().to_string(),
+                        provider: ProviderKind::YouVersion { bible_id: b.id },
+                        copyright: b.attribution(),
+                    };
+                    match library.add_online(cfg) {
+                        Ok(id) => actions.push(Action::SetTranslation(id)),
+                        Err(e) => self.message = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                ui.add_space(8.0);
+                footnote(ui, p, e);
+            }
+            None => {}
+        }
+        ui.add_space(24.0);
+
+        // Other online translations: the publishers' own APIs.
+        group_title(ui, p, "Other online translations");
         let esv_saved = library.api_key("esv-api-key").unwrap_or_default();
         let nlt_saved = library.api_key("nlt-api-key").unwrap_or_default();
         let bible_saved = library.api_key("api-bible-key").unwrap_or_default();
@@ -1280,9 +1544,8 @@ impl SettingsUi {
             p,
             &format!(
                 "Chapters are fetched as you read and shown with the publisher’s notice; cached text \
-                 follows each one’s terms (ESV and NLT: at most 500 verses). The NLT needs no key: 50 \
-                 verses a request and 500 requests a day, or 500 and 5,000 with a free key from \
-                 api.nlt.to. Keys live in the {}.",
+                 follows each provider’s terms (YouVersion, ESV, and NLT: at most 499–500 verses). \
+                 Bundled public-domain translations remain available offline. Keys live in the {}.",
                 library.secrets().backend_name()
             ),
         );
