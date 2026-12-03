@@ -12,8 +12,10 @@
 
 use std::sync::Arc;
 
+use bible_core::books::{BOOKS, BookId, FIRST_NT_BOOK};
 use bible_core::library::{Chapter, EntryKind, Library};
 use bible_core::model::{MarkKind, Style, Translation, VerseView};
+use bible_core::search::{Query, Scope};
 use bible_core::speech_match::{self, ReadingTracker, SpokenIntent, TrackerEvent};
 use bible_core::{ChapterIdx, VerseRef};
 use eframe::egui::epaint::{Mesh, Vertex};
@@ -147,6 +149,25 @@ pub struct PendingJump {
     pub heard: String,
 }
 
+/// Ranked verse suggestion shown live in the Operator Console Search & Suggestions panel.
+#[derive(Debug, Clone)]
+pub struct VoiceSuggestion {
+    pub vref: VerseRef,
+    pub label: String,
+    pub snippet: String,
+    pub score: f32,
+    pub source: &'static str,
+}
+
+/// Active tab in the Operator Console right-hand desk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OperatorTab {
+    #[default]
+    Chapter,
+    Search,
+    Service,
+}
+
 pub struct Presenter {
     pub active: bool,
     pub projector_window: bool,
@@ -157,6 +178,28 @@ pub struct Presenter {
     pub verse: VerseRef,
     /// Quick reference input in the Operator Console.
     jump_input: String,
+    /// Active tab in the Operator Console right panel.
+    operator_tab: OperatorTab,
+    /// Inline Book -> Chapter picker open state in the Chapter tab.
+    picker_open: bool,
+    /// Book currently selected inside the inline chapter grid picker.
+    picker_book: Option<BookId>,
+    /// Type-to-filter box for the inline 66-book picker.
+    picker_filter: String,
+    /// Live keyword/phrase search box inside the Operator Search tab.
+    search_input: String,
+    /// Live ranked verse suggestions surfaced from speech / paraphrase detection.
+    pub voice_suggestions: Vec<VoiceSuggestion>,
+    /// Pinned Main Sermon Text for 1-click or spoken return ("back to our main text").
+    pub main_text: Option<VerseRef>,
+    /// Recent passage history stack (non-adjacent jumps / chapter switches), newest last.
+    pub verse_history: Vec<VerseRef>,
+    /// Pre-service / sermon cue list (also pre-warmable into YouVersion's local cache).
+    pub service_queue: Vec<VerseRef>,
+    /// Input box for adding passages to the Service Queue.
+    service_input: String,
+    /// Status notice shown after clicking "Preload Cache" in the Service tab.
+    preload_notice: Option<String>,
     /// Spring animation driven from 0 -> 1 whenever `verse` changes.
     verse_anim: Spring,
     anim_verse: Option<VerseRef>,
@@ -194,8 +237,19 @@ impl Default for Presenter {
             blackout: false,
             show_next_preview: true,
             stage_theme: StageTheme::PureBlack,
-            verse: VerseRef::new(bible_core::BookId(42), 3, 16), // John 3:16 default
+            verse: VerseRef::new(BookId(42), 3, 16), // John 3:16 default
             jump_input: String::new(),
+            operator_tab: OperatorTab::Chapter,
+            picker_open: false,
+            picker_book: None,
+            picker_filter: String::new(),
+            search_input: String::new(),
+            voice_suggestions: Vec::new(),
+            main_text: None,
+            verse_history: Vec::new(),
+            service_queue: Vec::new(),
+            service_input: String::new(),
+            preload_notice: None,
             verse_anim: Spring::new(1.0),
             anim_verse: None,
             anim_since: 0.0,
@@ -257,17 +311,112 @@ impl Presenter {
     }
 
     pub fn set_verse(&mut self, verse: VerseRef, now: f64) {
-        self.set_verse_dir(verse, 0.45, now);
+        self.set_verse_internal(verse, 0.45, now, true);
     }
 
     fn set_verse_dir(&mut self, verse: VerseRef, dir: f32, now: f64) {
+        self.set_verse_internal(verse, dir, now, true);
+    }
+
+    fn set_verse_internal(&mut self, verse: VerseRef, dir: f32, now: f64, record_history: bool) {
         if self.anim_verse != Some(verse) {
+            let prev = self.verse;
+            let same_chapter = prev.book == verse.book && prev.chapter == verse.chapter;
+            let far_jump = !same_chapter || prev.verse.abs_diff(verse.verse) > 2;
+            if record_history && self.anim_verse.is_some() && prev != verse && far_jump {
+                if self.verse_history.last() != Some(&prev) {
+                    self.verse_history.push(prev);
+                    if self.verse_history.len() > 32 {
+                        self.verse_history.remove(0);
+                    }
+                }
+            }
             self.verse = verse;
             self.anim_verse = Some(verse);
             self.anim_since = now;
             self.roll_dir = dir;
             self.verse_anim = Spring::new(0.0);
         }
+    }
+
+    /// Pins the currently projected verse as the sermon's Main Text anchor.
+    pub fn pin_main_text(&mut self) {
+        self.main_text = Some(self.verse);
+    }
+
+    /// Jumps back to the pinned Main Sermon Text (if one is set).
+    pub fn return_to_main_text(&mut self, now: f64) -> bool {
+        if let Some(target) = self.main_text {
+            self.set_verse_internal(target, -0.6, now, true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns to the most recent passage on the history stack.
+    pub fn go_back_history(&mut self, now: f64) -> bool {
+        while let Some(prev) = self.verse_history.pop() {
+            if prev != self.verse {
+                self.set_verse_internal(prev, -1.0, now, false);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Parses comma-, semicolon-, or newline-separated Bible references and appends them to the
+    /// Service Passage Queue. Returns the number of passages added.
+    pub fn add_service_passages(&mut self, raw: &str) -> usize {
+        let mut added = 0usize;
+        for chunk in raw.split([',', ';', '\n']) {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(parsed) = bible_core::reference::parse(trimmed) {
+                let vref = VerseRef::new(parsed.book, parsed.chapter, parsed.verse.unwrap_or(1));
+                if !self.service_queue.contains(&vref) {
+                    self.service_queue.push(vref);
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
+    /// Proactively warms all chapters in the Service Queue (and pinned Main Text) into the
+    /// active translation's cache (e.g. YouVersion SQLite disk cache within publisher limits).
+    /// Returns `(ready_chapters, fetching_chapters)`.
+    pub fn preload_service_queue(&mut self, library: &Library, translation_id: &str) -> (usize, usize) {
+        let mut chapters: Vec<ChapterIdx> = Vec::new();
+        for v in self.main_text.iter().chain(self.service_queue.iter()) {
+            let ch = v.chapter_idx();
+            if !chapters.contains(&ch) {
+                chapters.push(ch);
+            }
+        }
+        let mut ready = 0usize;
+        let mut pending = 0usize;
+        for ch in &chapters {
+            match library.chapter(translation_id, *ch) {
+                Chapter::Ready(_) => ready += 1,
+                Chapter::Pending => pending += 1,
+                _ => {}
+            }
+        }
+        let abbrev = library
+            .get(translation_id)
+            .map(|e| e.meta.abbrev.clone())
+            .unwrap_or_else(|| translation_id.to_uppercase());
+        self.preload_notice = Some(if chapters.is_empty() {
+            "Add passages above to preload.".into()
+        } else if pending == 0 {
+            format!("All {ready} chapter{} ready offline in {abbrev} cache.", if ready == 1 { "" } else { "s" })
+        } else {
+            format!("Preloading {pending} chapter{} into {abbrev} cache ({ready} already ready)…", if pending == 1 { "" } else { "s" })
+        });
+        (ready, pending)
     }
 
     /// Steps to the next verse (seamlessly crossing chapter and book boundaries).
@@ -905,7 +1054,7 @@ impl Presenter {
             return;
         }
         let bar_h = 48.0;
-        let bar_w = (full.width() - 48.0).min(880.0);
+        let bar_w = (full.width() - 48.0).min(980.0);
         let bar_rect = Rect::from_center_size(pos2(full.center().x, full.top() + 34.0), vec2(bar_w, bar_h));
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
         bar.set_opacity(alpha);
@@ -960,6 +1109,17 @@ impl Presenter {
             self.show_next_preview = !self.show_next_preview;
         }
         x = pr.right() + 8.0;
+
+        // Live translation switcher
+        let active_abbrev = library
+            .get(&settings.translation)
+            .map(|e| e.meta.abbrev.clone())
+            .unwrap_or_else(|| settings.translation.to_uppercase());
+        let (tr_r, tr_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ▾"))
+            .small()
+            .show_left(&mut bar, p, x, cy, Id::unique("pres-translation"));
+        show_translation_popup(&tr_resp, p, library, settings, actions);
+        x = tr_r.right() + 8.0;
 
         // Stage theme cycle
         let (tr, tresp) = Button::new(Kind::Secondary, self.stage_theme.label()).small().show_left(
@@ -1150,11 +1310,20 @@ impl Presenter {
         if tresp.clicked() {
             self.stage_theme = self.stage_theme.next();
         }
-        let _ = tr;
+        rx = tr.left() - 8.0;
 
-        // Main body split: Left = Live Stage Monitor + Quick Jump; Right = Chapter Verse Cue List.
+        let active_abbrev = library
+            .get(&settings.translation)
+            .map(|e| e.meta.abbrev.clone())
+            .unwrap_or_else(|| settings.translation.to_uppercase());
+        let (_, trans_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ▾"))
+            .small()
+            .show_right(ui, p, rx, cy, Id::unique("op-translation"));
+        show_translation_popup(&trans_resp, p, library, settings, actions);
+
+        // Main body split: Left = Live Stage Monitor + Quick Jump + STT; Right = 3-tab Operator Desk.
         let body = Rect::from_min_max(pos2(full.left(), top_rect.bottom()), full.max);
-        let right_w = (body.width() * 0.36).clamp(280.0, 440.0);
+        let right_w = (body.width() * 0.38).clamp(310.0, 470.0);
         let left_area = Rect::from_min_max(body.min, pos2(body.right() - right_w, body.bottom()));
         let right_area = Rect::from_min_max(pos2(body.right() - right_w, body.top()), body.max);
 
@@ -1248,32 +1417,123 @@ impl Presenter {
         );
         self.show_stt_console_card(ui, p, stt_rect, library, settings, stt, now);
 
-        // Right: Chapter Verse Cue List.
-        let mut cue_ui = ui.new_child(
+        // Right: 3-Tab Operator Desk (Chapter + Book/Ch Picker | Search & Suggestions | Service & History).
+        let mut desk_ui = ui.new_child(
             egui::UiBuilder::new().max_rect(right_area).layout(egui::Layout::top_down(Align::Min)),
         );
-        cue_ui.set_clip_rect(right_area);
-        self.show_cue_list(&mut cue_ui, library, settings, now);
+        desk_ui.set_clip_rect(right_area);
+        self.show_operator_desk(&mut desk_ui, library, settings, now);
     }
 
-    fn show_cue_list(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+    fn show_operator_desk(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
         let p = settings.theme.palette();
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, p.paper);
 
+        // Top 3-tab strip: Chapter | Search | Service
+        let tabs_rect = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
+        ui.painter().hline(tabs_rect.x_range(), tabs_rect.bottom() - 0.5, Stroke::new(1.0, p.separator));
+        let tab_specs = [
+            (OperatorTab::Chapter, "Chapter".to_string()),
+            (
+                OperatorTab::Search,
+                if self.voice_suggestions.is_empty() {
+                    "Search".to_string()
+                } else {
+                    format!("Search ({})", self.voice_suggestions.len())
+                },
+            ),
+            (
+                OperatorTab::Service,
+                if self.service_queue.is_empty() {
+                    "Service".to_string()
+                } else {
+                    format!("Service ({})", self.service_queue.len())
+                },
+            ),
+        ];
+        let tab_w = (tabs_rect.width() - 16.0) / 3.0;
+        for (idx, (tab, label)) in tab_specs.iter().enumerate() {
+            let r = Rect::from_min_size(
+                pos2(tabs_rect.left() + 8.0 + idx as f32 * tab_w, tabs_rect.top() + 5.0),
+                vec2(tab_w - 4.0, 30.0),
+            );
+            let selected = self.operator_tab == *tab;
+            let resp = ui.interact(r, Id::unique(("op-desk-tab", idx)), Sense::click());
+            if selected {
+                ui.painter().rect_filled(r, 7.0, p.accent_soft);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 7.0, p.fill);
+            }
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                if selected { theme::ui_semibold(12.5) } else { theme::ui_medium(12.5) },
+                if selected { p.accent } else { p.ink_2 },
+            );
+            if resp.clicked() {
+                self.operator_tab = *tab;
+            }
+        }
+
+        let body_rect = Rect::from_min_max(pos2(rect.left(), tabs_rect.bottom()), rect.max);
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(Align::Min)),
+        );
+        body_ui.set_clip_rect(body_rect);
+
+        match self.operator_tab {
+            OperatorTab::Chapter => self.show_chapter_tab(&mut body_ui, library, settings, now),
+            OperatorTab::Search => self.show_search_tab(&mut body_ui, library, settings, now),
+            OperatorTab::Service => self.show_service_tab(&mut body_ui, library, settings, now),
+        }
+    }
+
+    fn show_chapter_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+        let p = settings.theme.palette();
+        let rect = ui.max_rect();
         let cur_ch = self.verse.chapter_idx();
+
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), 44.0));
         ui.painter().hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, p.separator));
-        let title = format!("{} {}", cur_ch.book().ref_name(), cur_ch.chapter());
-        ui.painter().text(
-            pos2(header.left() + 16.0, header.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            theme::ui_semibold(13.0),
-            p.ink,
-        );
 
-        // Prev / Next chapter quick steppers in cue header.
+        // Clickable Book & Chapter selector button ("John 3 ▾")
+        let title = format!(
+            "{} {} {}",
+            cur_ch.book().ref_name(),
+            cur_ch.chapter(),
+            if self.picker_open { "▴" } else { "▾" }
+        );
+        let (pick_r, pick_resp) = Button::new(
+            if self.picker_open { Kind::Primary } else { Kind::Secondary },
+            &title,
+        )
+        .small()
+        .show_left(ui, p, header.left() + 12.0, header.center().y, Id::unique("op-book-picker-toggle"));
+        if pick_resp.clicked() {
+            self.picker_open = !self.picker_open;
+            self.picker_book = None;
+            self.picker_filter.clear();
+        }
+
+        // Pin Main Text button right next to book picker
+        let is_pinned = self.main_text == Some(self.verse);
+        let (_, pin_resp) = Button::new(
+            if is_pinned { Kind::Primary } else { Kind::Ghost },
+            if is_pinned { "Pinned" } else { "Pin" },
+        )
+        .small()
+        .show_left(ui, p, pick_r.right() + 6.0, header.center().y, Id::unique("op-pin-main"));
+        if pin_resp.clicked() {
+            if is_pinned {
+                self.main_text = None;
+            } else {
+                self.pin_main_text();
+            }
+        }
+
+        // Prev / Next chapter quick steppers on the right.
         let nav = [
             CapsuleButton {
                 tooltip: "Previous chapter",
@@ -1300,18 +1560,25 @@ impl Presenter {
         if nresp[0].clicked()
             && let Some(prev_ch) = cur_ch.prev()
         {
-            self.set_verse(VerseRef::new(prev_ch.book(), prev_ch.chapter(), 1), now);
+            self.set_verse_dir(VerseRef::new(prev_ch.book(), prev_ch.chapter(), 1), -1.0, now);
+            self.picker_open = false;
         }
         if nresp[1].clicked()
             && let Some(next_ch) = cur_ch.next()
         {
-            self.set_verse(VerseRef::new(next_ch.book(), next_ch.chapter(), 1), now);
+            self.set_verse_dir(VerseRef::new(next_ch.book(), next_ch.chapter(), 1), 1.0, now);
+            self.picker_open = false;
         }
 
         let list_rect = Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max);
         let mut child = ui
             .new_child(egui::UiBuilder::new().max_rect(list_rect).layout(egui::Layout::top_down(Align::Min)));
         child.set_clip_rect(list_rect);
+
+        if self.picker_open {
+            self.show_inline_book_chapter_picker(&mut child, p, now);
+            return;
+        }
 
         match library.chapter(&settings.translation, cur_ch) {
             Chapter::Ready(t) => {
@@ -1327,18 +1594,10 @@ impl Presenter {
                             let is_active = *num == self.verse.verse;
                             let is_next = next_num == Some(*num);
                             let row_w = ui.available_width() - 16.0;
-                            let snippet = if text_str.len() > 120 {
-                                let mut cut = 120;
-                                while cut > 0 && !text_str.is_char_boundary(cut) {
-                                    cut -= 1;
-                                }
-                                format!("{}…", &text_str[..cut])
-                            } else {
-                                text_str.clone()
-                            };
+                            let snippet = truncate_utf8(text_str, 120);
 
                             let mut job = LayoutJob::default();
-                            job.wrap.max_width = (row_w - 56.0).max(120.0);
+                            job.wrap.max_width = (row_w - 60.0).max(120.0);
                             job.append(
                                 &snippet,
                                 0.0,
@@ -1410,6 +1669,542 @@ impl Presenter {
                 });
             }
         }
+    }
+
+    fn show_inline_book_chapter_picker(&mut self, ui: &mut Ui, p: &Palette, now: f64) {
+        if let Some(book_id) = self.picker_book {
+            let info = book_id.info();
+            let (top_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+            let (br, back_resp) = Button::new(Kind::Ghost, "← Books")
+                .small()
+                .show_left(ui, p, top_r.left() + 10.0, top_r.center().y, Id::unique("op-pick-back"));
+            if back_resp.clicked() {
+                self.picker_book = None;
+            }
+            ui.painter().text(
+                pos2(br.right() + 10.0, top_r.center().y),
+                Align2::LEFT_CENTER,
+                format!("{} — choose chapter", info.name),
+                theme::ui_semibold(13.0),
+                p.ink,
+            );
+
+            ScrollArea::vertical().id_salt("op-chapter-grid").auto_shrink([false, false]).show(ui, |ui| {
+                let cols = 6usize;
+                let avail_w = (ui.available_width() - 20.0).max(160.0);
+                let cell_w = ((avail_w - (cols as f32 - 1.0) * 6.0) / cols as f32).max(34.0);
+                let cell_h = 34.0;
+                let total = info.chapters as usize;
+                let rows = total.div_ceil(cols);
+                for row in 0..rows {
+                    let (row_r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), cell_h + 6.0), Sense::hover());
+                    for col in 0..cols {
+                        let ch_num = row * cols + col + 1;
+                        if ch_num > total {
+                            break;
+                        }
+                        let r = Rect::from_min_size(
+                            pos2(row_r.left() + 10.0 + col as f32 * (cell_w + 6.0), row_r.top() + 3.0),
+                            vec2(cell_w, cell_h),
+                        );
+                        let is_cur =
+                            self.verse.book == book_id && self.verse.chapter as usize == ch_num;
+                        let resp =
+                            ui.interact(r, Id::unique(("op-ch-cell", book_id.0, ch_num)), Sense::click());
+                        ui.painter().rect_filled(
+                            r,
+                            7.0,
+                            if is_cur {
+                                p.accent_soft
+                            } else if resp.hovered() {
+                                p.fill
+                            } else {
+                                p.sidebar
+                            },
+                        );
+                        if is_cur {
+                            ui.painter().rect_stroke(
+                                r,
+                                7.0,
+                                Stroke::new(1.0, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            ch_num.to_string(),
+                            if is_cur { theme::ui_bold(13.0) } else { theme::ui_medium(13.0) },
+                            if is_cur { p.accent } else { p.ink },
+                        );
+                        if resp.clicked() {
+                            self.set_verse(VerseRef::new(book_id, ch_num as u8, 1), now);
+                            self.picker_open = false;
+                            self.picker_book = None;
+                        }
+                    }
+                }
+                ui.add_space(12.0);
+            });
+            return;
+        }
+
+        // Book filter input + 2-column OT/NT quick selector.
+        let (f_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let f_rect = f_row.shrink2(vec2(10.0, 5.0));
+        widgets::text_field(
+            ui,
+            p,
+            f_rect,
+            &mut self.picker_filter,
+            "Filter book (e.g. John, Ps, 1 Cor, Rev)…",
+            Some(icons::search),
+            false,
+            false,
+            Id::unique("op-book-filter"),
+        );
+
+        let needle = self.picker_filter.trim().to_lowercase();
+        let matches_book = |info: &bible_core::books::BookInfo| -> bool {
+            if needle.is_empty() {
+                return true;
+            }
+            info.name.to_lowercase().contains(&needle)
+                || info.abbrev.to_lowercase().contains(&needle)
+                || info.aliases.iter().any(|a| a.contains(&needle))
+        };
+
+        ScrollArea::vertical().id_salt("op-book-grid").auto_shrink([false, false]).show(ui, |ui| {
+            let sections: [(&str, std::ops::Range<usize>); 2] = [
+                ("OLD TESTAMENT", 0..FIRST_NT_BOOK.0 as usize),
+                ("NEW TESTAMENT", FIRST_NT_BOOK.0 as usize..BOOKS.len()),
+            ];
+            for (heading, range) in sections {
+                let items: Vec<usize> = range.filter(|&i| matches_book(&BOOKS[i])).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.painter().text(
+                    pos2(hr.left() + 12.0, hr.center().y),
+                    Align2::LEFT_CENTER,
+                    heading,
+                    theme::ui_bold(10.5),
+                    p.ink_3,
+                );
+                let cols = 2usize;
+                let avail_w = (ui.available_width() - 20.0).max(160.0);
+                let cell_w = ((avail_w - 6.0) / 2.0).max(80.0);
+                for pair in items.chunks(cols) {
+                    let (row_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                    for (col, &idx) in pair.iter().enumerate() {
+                        let bid = BookId(idx as u8);
+                        let info = &BOOKS[idx];
+                        let r = Rect::from_min_size(
+                            pos2(row_r.left() + 10.0 + col as f32 * (cell_w + 6.0), row_r.top() + 2.0),
+                            vec2(cell_w, 30.0),
+                        );
+                        let is_cur = self.verse.book == bid;
+                        let resp = ui.interact(r, Id::unique(("op-book-cell", idx)), Sense::click());
+                        ui.painter().rect_filled(
+                            r,
+                            6.0,
+                            if is_cur {
+                                p.accent_soft
+                            } else if resp.hovered() {
+                                p.fill
+                            } else {
+                                p.sidebar
+                            },
+                        );
+                        let label = crate::pages::elide(
+                            ui.painter(),
+                            info.name,
+                            &theme::ui_medium(12.5),
+                            (cell_w - 16.0).max(40.0),
+                        );
+                        ui.painter().text(
+                            pos2(r.left() + 8.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            if is_cur { theme::ui_semibold(12.5) } else { theme::ui_medium(12.5) },
+                            if is_cur { p.accent } else { p.ink },
+                        );
+                        if resp.clicked() {
+                            if info.chapters == 1 {
+                                self.set_verse(VerseRef::new(bid, 1, 1), now);
+                                self.picker_open = false;
+                            } else {
+                                self.picker_book = Some(bid);
+                            }
+                        }
+                    }
+                }
+            }
+            ui.add_space(12.0);
+        });
+    }
+
+    fn show_search_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+        let p = settings.theme.palette();
+
+        // Live search input (works for both references & words/phrases)
+        let (s_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+        let s_rect = s_row.shrink2(vec2(10.0, 7.0));
+        let s_resp = widgets::text_field(
+            ui,
+            p,
+            s_rect,
+            &mut self.search_input,
+            "Search words or ref (e.g. shepherd, peace, Rom 8:28)…",
+            Some(icons::search),
+            false,
+            false,
+            Id::unique("op-desk-search"),
+        );
+
+        let query_str = self.search_input.trim().to_string();
+        let parsed_ref = (!query_str.is_empty()).then(|| bible_core::reference::parse(&query_str)).flatten();
+        if s_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if let Some(r) = parsed_ref {
+                self.set_verse(VerseRef::new(r.book, r.chapter, r.verse.unwrap_or(1)), now);
+            }
+        }
+
+        ScrollArea::vertical().id_salt("op-search-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            // 1. Live Voice Suggestions section (when voice/paraphrase detection found candidates).
+            if !self.voice_suggestions.is_empty() {
+                let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.painter().text(
+                    pos2(hr.left() + 12.0, hr.center().y),
+                    Align2::LEFT_CENTER,
+                    "LIVE VOICE SUGGESTIONS",
+                    theme::ui_bold(10.5),
+                    p.accent,
+                );
+                let suggestions = self.voice_suggestions.clone();
+                for (i, sug) in suggestions.iter().enumerate() {
+                    if let Some(action) = paint_verse_action_card(
+                        ui,
+                        p,
+                        &sug.label,
+                        &format!("{} · {:.0}%", sug.source, (sug.score * 100.0).clamp(0.0, 100.0)),
+                        &sug.snippet,
+                        self.verse == sug.vref,
+                        Id::unique(("op-vsug", i)),
+                    ) {
+                        match action {
+                            CardAction::GoLive => self.set_verse(sug.vref, now),
+                            CardAction::Queue => {
+                                if !self.service_queue.contains(&sug.vref) {
+                                    self.service_queue.push(sug.vref);
+                                }
+                            }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+            }
+
+            // 2. Instant direct reference match card if query parses as a reference.
+            if let Some(r) = parsed_ref {
+                let target = VerseRef::new(r.book, r.chapter, r.verse.unwrap_or(1));
+                let label = format_vref(target);
+                let snippet = local_index_translation(library, &settings.translation)
+                    .and_then(|t| t.find(target).map(|v| truncate_utf8(&v.plain_text(), 110)))
+                    .unwrap_or_else(|| "Click Go Live to project this passage.".into());
+                if let Some(action) = paint_verse_action_card(
+                    ui,
+                    p,
+                    &label,
+                    "Direct Reference",
+                    &snippet,
+                    self.verse == target,
+                    Id::unique("op-search-direct-ref"),
+                ) {
+                    match action {
+                        CardAction::GoLive => self.set_verse(target, now),
+                        CardAction::Queue => {
+                            if !self.service_queue.contains(&target) {
+                                self.service_queue.push(target);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Full-text keyword search across the local Bible index.
+            if query_str.len() >= 2 {
+                if let Some(t) = local_index_translation(library, &settings.translation) {
+                    let q = Query::parse(&query_str, false);
+                    let hits = t.search_index().search(&t, &q, Scope::All);
+                    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                    ui.painter().text(
+                        pos2(hr.left() + 12.0, hr.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("MATCHES IN {} ({})", t.meta.abbrev, hits.len()),
+                        theme::ui_bold(10.5),
+                        p.ink_3,
+                    );
+                    if hits.is_empty() && parsed_ref.is_none() {
+                        let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                        ui.painter().text(
+                            er.center(),
+                            Align2::CENTER_CENTER,
+                            "No exact word matches — try shorter keywords.",
+                            text::SMALL.font(),
+                            p.ink_3,
+                        );
+                    }
+                    for (i, &idx) in hits.iter().take(40).enumerate() {
+                        if let Some(v) = t.verse_view(idx) {
+                            let vref = VerseRef::new(v.chapter.book(), v.chapter.chapter(), v.number);
+                            let label = format_vref(vref);
+                            let snippet = truncate_utf8(&v.plain_text(), 115);
+                            if let Some(action) = paint_verse_action_card(
+                                ui,
+                                p,
+                                &label,
+                                &t.meta.abbrev,
+                                &snippet,
+                                self.verse == vref,
+                                Id::unique(("op-search-hit", i, idx)),
+                            ) {
+                                match action {
+                                    CardAction::GoLive => self.set_verse(vref, now),
+                                    CardAction::Queue => {
+                                        if !self.service_queue.contains(&vref) {
+                                            self.service_queue.push(vref);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if self.voice_suggestions.is_empty() {
+                let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::hover());
+                ui.painter().text(
+                    pos2(er.center().x, er.center().y - 10.0),
+                    Align2::CENTER_CENTER,
+                    "Type any word, phrase, or Bible reference",
+                    theme::ui_medium(12.5),
+                    p.ink_2,
+                );
+                ui.painter().text(
+                    pos2(er.center().x, er.center().y + 12.0),
+                    Align2::CENTER_CENTER,
+                    "Live spoken suggestions also appear here automatically.",
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
+            }
+            ui.add_space(12.0);
+        });
+    }
+
+    fn show_service_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+        let p = settings.theme.palette();
+
+        ScrollArea::vertical().id_salt("op-service-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            // 1. Pinned Main Sermon Text
+            let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            ui.painter().text(
+                pos2(hr.left() + 12.0, hr.center().y),
+                Align2::LEFT_CENTER,
+                "MAIN SERMON TEXT",
+                theme::ui_bold(10.5),
+                p.ink_3,
+            );
+            let (mr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+            let card = mr.shrink2(vec2(10.0, 2.0));
+            ui.painter().rect_filled(card, 8.0, p.sidebar);
+            ui.painter().rect_stroke(card, 8.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            if let Some(main_v) = self.main_text {
+                ui.painter().text(
+                    pos2(card.left() + 12.0, card.center().y),
+                    Align2::LEFT_CENTER,
+                    format_vref(main_v),
+                    theme::ui_semibold(13.0),
+                    p.ink,
+                );
+                let (cr, cresp) = Button::new(Kind::Ghost, "Clear")
+                    .small()
+                    .show_right(ui, p, card.right() - 8.0, card.center().y, Id::unique("op-main-clear"));
+                let (_, rresp) = Button::new(Kind::Primary, "Return")
+                    .small()
+                    .show_right(ui, p, cr.left() - 6.0, card.center().y, Id::unique("op-main-return"));
+                if rresp.clicked() {
+                    self.return_to_main_text(now);
+                } else if cresp.clicked() {
+                    self.main_text = None;
+                }
+            } else {
+                ui.painter().text(
+                    pos2(card.left() + 12.0, card.center().y),
+                    Align2::LEFT_CENTER,
+                    "No main text pinned yet",
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
+                let (_, presp) = Button::new(Kind::Secondary, &format!("Pin {}", format_vref(self.verse)))
+                    .small()
+                    .show_right(ui, p, card.right() - 8.0, card.center().y, Id::unique("op-main-pin-now"));
+                if presp.clicked() {
+                    self.pin_main_text();
+                }
+            }
+
+            // 2. Service Passage Queue & YouVersion Cache Preload
+            ui.add_space(6.0);
+            let (qh, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            ui.painter().text(
+                pos2(qh.left() + 12.0, qh.center().y),
+                Align2::LEFT_CENTER,
+                "SERMON PASSAGES (PRELOAD CACHE)",
+                theme::ui_bold(10.5),
+                p.ink_3,
+            );
+            let (add_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+            let (add_btn_r, add_resp) = Button::new(Kind::Secondary, "Add")
+                .small()
+                .show_right(ui, p, add_row.right() - 10.0, add_row.center().y, Id::unique("op-svc-add"));
+            let input_rect = Rect::from_min_max(
+                pos2(add_row.left() + 10.0, add_row.top() + 4.0),
+                pos2(add_btn_r.left() - 6.0, add_row.bottom() - 4.0),
+            );
+            let inp_resp = widgets::text_field(
+                ui,
+                p,
+                input_rect,
+                &mut self.service_input,
+                "John 3:16, Ps 23:1, Rom 8:28…",
+                None,
+                false,
+                false,
+                Id::unique("op-svc-input"),
+            );
+            if add_resp.clicked() || (inp_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                let raw = std::mem::take(&mut self.service_input);
+                self.add_service_passages(&raw);
+            }
+
+            let (act_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            let (pr_r, pre_resp) = Button::new(Kind::Primary, "Preload Cache")
+                .small()
+                .enabled(!self.service_queue.is_empty() || self.main_text.is_some())
+                .show_left(ui, p, act_row.left() + 10.0, act_row.center().y, Id::unique("op-svc-preload"));
+            if pre_resp.clicked() {
+                self.preload_service_queue(library, &settings.translation);
+            }
+            let (_, qcur_resp) = Button::new(Kind::Ghost, "+ Current Verse")
+                .small()
+                .show_left(ui, p, pr_r.right() + 6.0, act_row.center().y, Id::unique("op-svc-add-cur"));
+            if qcur_resp.clicked() && !self.service_queue.contains(&self.verse) {
+                self.service_queue.push(self.verse);
+            }
+
+            if let Some(notice) = &self.preload_notice {
+                let (nr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                ui.painter().text(
+                    pos2(nr.left() + 12.0, nr.center().y),
+                    Align2::LEFT_CENTER,
+                    notice,
+                    text::SMALL.font(),
+                    p.ink_2,
+                );
+            }
+
+            let mut remove_idx = None;
+            let queue_copy = self.service_queue.clone();
+            for (i, vref) in queue_copy.iter().enumerate() {
+                let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                let card = row_r.shrink2(vec2(10.0, 2.0));
+                let is_live = *vref == self.verse;
+                ui.painter().rect_filled(
+                    card,
+                    7.0,
+                    if is_live {
+                        p.accent_soft
+                    } else if resp.hovered() {
+                        p.fill
+                    } else {
+                        p.sidebar
+                    },
+                );
+                ui.painter().text(
+                    pos2(card.left() + 12.0, card.center().y),
+                    Align2::LEFT_CENTER,
+                    format_vref(*vref),
+                    if is_live { theme::ui_semibold(13.0) } else { theme::ui_medium(13.0) },
+                    if is_live { p.accent } else { p.ink },
+                );
+                let (_, del_resp) = Button::new(Kind::Ghost, "×")
+                    .small()
+                    .show_right(ui, p, card.right() - 4.0, card.center().y, Id::unique(("op-svc-del", i)));
+                if del_resp.clicked() {
+                    remove_idx = Some(i);
+                } else if resp.clicked() {
+                    self.set_verse(*vref, now);
+                }
+            }
+            if let Some(idx) = remove_idx {
+                self.service_queue.remove(idx);
+            }
+
+            // 3. Recent Passage History Stack
+            ui.add_space(10.0);
+            let (hh, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            ui.painter().text(
+                pos2(hh.left() + 12.0, hh.center().y),
+                Align2::LEFT_CENTER,
+                "RECENT PASSAGES (HISTORY)",
+                theme::ui_bold(10.5),
+                p.ink_3,
+            );
+            if !self.verse_history.is_empty() {
+                let (_, b_resp) = Button::new(Kind::Secondary, "◀ Back")
+                    .small()
+                    .show_right(ui, p, hh.right() - 10.0, hh.center().y, Id::unique("op-hist-back"));
+                if b_resp.clicked() {
+                    self.go_back_history(now);
+                }
+            }
+
+            if self.verse_history.is_empty() {
+                let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                ui.painter().text(
+                    pos2(er.left() + 12.0, er.center().y),
+                    Align2::LEFT_CENTER,
+                    "Passages you jump from appear here for 1-click return.",
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
+            } else {
+                let hist: Vec<VerseRef> = self.verse_history.iter().rev().copied().collect();
+                for (i, vref) in hist.iter().enumerate() {
+                    let (row_r, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                    let card = row_r.shrink2(vec2(10.0, 2.0));
+                    if resp.hovered() {
+                        ui.painter().rect_filled(card, 7.0, p.fill);
+                    }
+                    ui.painter().text(
+                        pos2(card.left() + 12.0, card.center().y),
+                        Align2::LEFT_CENTER,
+                        format_vref(*vref),
+                        theme::ui_medium(12.5),
+                        p.ink_2,
+                    );
+                    if resp.clicked() {
+                        self.set_verse(*vref, now);
+                    }
+                    let _ = i;
+                }
+            }
+            ui.add_space(12.0);
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1674,6 +2469,128 @@ fn local_index_translation(library: &Library, active_id: &str) -> Option<Arc<Tra
 
 fn format_vref(vref: VerseRef) -> String {
     format!("{} {}:{}", vref.book.ref_name(), vref.chapter, vref.verse)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &s[..cut])
+}
+
+fn show_translation_popup(
+    resp: &egui::Response,
+    p: &Palette,
+    library: &Library,
+    settings: &mut Settings,
+    actions: &mut Vec<Action>,
+) {
+    crate::menu::popup(resp, p).show(|ui| {
+        ui.set_min_width(230.0);
+        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for entry in library.entries() {
+                let id = &entry.meta.id;
+                let suffix = match entry.kind {
+                    EntryKind::Online(_) => " · Online",
+                    _ => "",
+                };
+                let label = format!("{} ({}){}", entry.meta.name, entry.meta.abbrev, suffix);
+                let selected = *id == settings.translation;
+                if ui.selectable_label(selected, label).clicked() {
+                    settings.translation = id.clone();
+                    actions.push(Action::SetTranslation(id.clone()));
+                }
+            }
+        });
+    });
+}
+
+enum CardAction {
+    GoLive,
+    Queue,
+}
+
+fn paint_verse_action_card(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    meta: &str,
+    snippet: &str,
+    is_live: bool,
+    id: Id,
+) -> Option<CardAction> {
+    let row_w = (ui.available_width() - 20.0).max(160.0);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = (row_w - 24.0).max(100.0);
+    job.append(
+        snippet,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(12.5, theme::family(SERIF)),
+            color: p.ink_2,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let card_h = (galley.size().y + 42.0).max(66.0);
+    let (outer, resp) = ui.allocate_exact_size(vec2(ui.available_width(), card_h + 6.0), Sense::click());
+    let card = outer.shrink2(vec2(10.0, 3.0));
+    ui.painter().rect_filled(
+        card,
+        8.0,
+        if is_live {
+            p.accent_soft
+        } else if resp.hovered() {
+            p.fill
+        } else {
+            p.sidebar
+        },
+    );
+    ui.painter().rect_stroke(
+        card,
+        8.0,
+        Stroke::new(1.0, if is_live { p.accent } else { p.border }),
+        egui::StrokeKind::Inside,
+    );
+
+    let header_y = card.top() + 16.0;
+    ui.painter().text(
+        pos2(card.left() + 10.0, header_y),
+        Align2::LEFT_CENTER,
+        title,
+        theme::ui_semibold(12.5),
+        if is_live { p.accent } else { p.ink },
+    );
+    let (qr, qresp) = Button::new(Kind::Ghost, "+ Queue")
+        .small()
+        .show_right(ui, p, card.right() - 6.0, header_y, id.with("queue"));
+    let (_, lresp) = Button::new(Kind::Primary, "Go Live")
+        .small()
+        .show_right(ui, p, qr.left() - 4.0, header_y, id.with("live"));
+    let meta_x = card.left() + 10.0 + ui.painter().layout_no_wrap(title.into(), theme::ui_semibold(12.5), p.ink).size().x + 8.0;
+    if meta_x + 40.0 < qr.left() - 62.0 {
+        ui.painter().text(
+            pos2(meta_x, header_y),
+            Align2::LEFT_CENTER,
+            meta,
+            text::SMALL.font(),
+            p.ink_3,
+        );
+    }
+
+    ui.painter().galley(pos2(card.left() + 10.0, card.top() + 30.0), galley, p.ink_2);
+
+    if qresp.clicked() {
+        Some(CardAction::Queue)
+    } else if lresp.clicked() || resp.clicked() {
+        Some(CardAction::GoLive)
+    } else {
+        None
+    }
 }
 
 /// Paints the projection stage into `rect` as a centered vertical focus wheel
@@ -2419,5 +3336,39 @@ mod tests {
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
         let pending = p.pending_jump.as_ref().expect("expected confirmation banner");
         assert_eq!(pending.vref, VerseRef::new(BookId(44), 8, 28));
+    }
+
+    #[test]
+    fn operator_main_text_history_and_service_queue_preload() {
+        let lib = test_library();
+        let mut p = Presenter::default();
+
+        // Set initial passage & pin as Main Sermon Text
+        let jn3_16 = VerseRef::new(BookId(42), 3, 16);
+        let rom8_28 = VerseRef::new(BookId(44), 8, 28);
+        let ps23_1 = VerseRef::new(BookId(18), 23, 1);
+
+        p.set_verse(jn3_16, 1.0);
+        p.pin_main_text();
+        assert_eq!(p.main_text, Some(jn3_16));
+
+        // Jump to cross-references -> history records previous passages
+        p.set_verse(rom8_28, 2.0);
+        p.set_verse(ps23_1, 3.0);
+        assert_eq!(p.verse_history, vec![jn3_16, rom8_28]);
+
+        // Go back through history
+        assert!(p.go_back_history(4.0));
+        assert_eq!(p.verse, rom8_28);
+        assert!(p.return_to_main_text(5.0));
+        assert_eq!(p.verse, jn3_16);
+
+        // Parse multi-passage Service Queue and preload into cache
+        let added = p.add_service_passages("John 3:16, Ps 23:1; Rom 8:28, Ps 23:1");
+        assert_eq!(added, 3);
+        let (ready, pending) = p.preload_service_queue(&lib, "kjv");
+        assert_eq!(ready, 3);
+        assert_eq!(pending, 0);
+        assert!(p.preload_notice.as_deref().unwrap_or("").contains("ready offline"));
     }
 }
