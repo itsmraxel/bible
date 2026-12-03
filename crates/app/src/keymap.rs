@@ -170,18 +170,20 @@ pub const GROUPS: [&str; 3] = ["Navigate", "Verses", "View"];
 /// the same Ctrl key there, so ⌃⌘F would be Search's Ctrl+F.
 const FOCUS: Chord = if cfg!(target_os = "macos") { Chord::ctrl_cmd(Key::F) } else { Chord::new(Key::F11) };
 
-pub const ALL: [Shortcut; 19] = [
+pub const ALL: [Shortcut; 23] = [
     bindable("jump", "Navigate", "Jump to a reference", Chord::cmd(Key::K)),
     fixed("chapter", "Navigate", "Previous / next chapter", &["←", "→"]),
     fixed("history", "Navigate", "Back / forward", &["⌘", "[", "⌘", "]"]),
     bindable("search", "Navigate", "Search", Chord::cmd(Key::F)),
     bindable("sidebar", "Navigate", "Books & study sidebar", Chord::cmd(Key::B)),
+    fixed("stage_jump", "Navigate", "Stage: Jump · Back · Main", &["/", "Z", "M"]),
     fixed("verse", "Verses", "Next / previous verse", &["J", "K"]),
     fixed("highlight", "Verses", "Highlight colour · clear", &["1–6", "0"]),
     bindable("note", "Verses", "Note", Chord::new(Key::N)),
     bindable("bookmark", "Verses", "Bookmark", Chord::new(Key::B)),
     bindable("copy", "Verses", "Copy with reference", Chord::shift_cmd(Key::C)),
     bindable("compare", "Verses", "Compare translations", Chord::new(Key::C)),
+    fixed("stage_picks", "Verses", "Stage: Paraphrase picks", &["1", "2", "3"]),
     fixed("translation", "View", "Switch translation", &["⌘", "1…9"]),
     bindable("parallel", "View", "Parallel translations", Chord::shift_cmd(Key::P)),
     fixed("size", "View", "Text size", &["⌘", "+", "⌘", "−"]),
@@ -190,6 +192,8 @@ pub const ALL: [Shortcut; 19] = [
     bindable("theme", "View", "Theme", Chord::shift_cmd(Key::L)),
     bindable("focus", "View", "Focus mode", FOCUS),
     bindable("present", "View", "Presentation mode", Chord::new(Key::F5)),
+    fixed("stage_audio", "View", "Stage: Listen · Record", &["L", "R"]),
+    fixed("stage_screen", "View", "Stage: Blank · Wheel", &["B", "P"]),
 ];
 
 /// What a changeable row does.

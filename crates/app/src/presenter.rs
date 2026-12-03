@@ -163,6 +163,16 @@ pub struct VoiceSuggestion {
     pub source: &'static str,
 }
 
+/// 6-second recovery banner shown right after a Tier-1 automatic paraphrase projection so an
+/// operator (or solo preacher) can press `Z` to undo or `2` / `3` to switch to an alternate pick.
+#[derive(Debug, Clone)]
+pub struct AutoRecovery {
+    pub previous_verse: VerseRef,
+    pub projected_label: String,
+    pub alternates: Vec<VoiceSuggestion>,
+    pub expires_at: f64,
+}
+
 /// Active tab in the Operator Console right-hand desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum OperatorTab {
@@ -324,6 +334,17 @@ pub struct Presenter {
     quick_picks_at: f64,
     /// Cooldown for Tier-1 automatic paraphrase projections so stage never ping-pongs.
     last_paraphrase_jump: Option<(VerseRef, f64)>,
+    /// 6-second undo + alternate pick recovery state after a Tier-1 auto-paraphrase projection.
+    pub auto_recovery: Option<AutoRecovery>,
+    /// Chapter currently being browsed/previewed in the Operator Chapter tab without changing
+    /// the live projected verse on stage (Browse-before-Live).
+    pub browse_chapter: Option<ChapterIdx>,
+    /// Last active verse we auto-scrolled the Operator Chapter cue list to.
+    last_scrolled_verse: Option<VerseRef>,
+    /// One-shot focus request for the Operator Console Quick Jump field (`/` shortcut).
+    focus_jump_requested: bool,
+    /// Confirmation modal open before exiting an active recording or live dual-screen projector.
+    pub confirm_exit_open: bool,
 }
 
 impl Default for Presenter {
@@ -370,6 +391,11 @@ impl Default for Presenter {
             quick_picks: Vec::new(),
             quick_picks_at: 0.0,
             last_paraphrase_jump: None,
+            auto_recovery: None,
+            browse_chapter: None,
+            last_scrolled_verse: None,
+            focus_jump_requested: false,
+            confirm_exit_open: false,
         }
     }
 }
@@ -391,6 +417,10 @@ impl Presenter {
         self.active = false;
         self.projector_window = false;
         self.projector_fullscreen = false;
+        self.confirm_exit_open = false;
+        self.browse_chapter = None;
+        self.picker_open = false;
+        self.picker_book = None;
         if self.entered_fullscreen && !crate::offscreen() {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.entered_fullscreen = false;
@@ -452,6 +482,7 @@ impl Presenter {
             self.anim_since = now;
             self.roll_dir = dir;
             self.verse_anim = Spring::new(0.0);
+            self.browse_chapter = None;
         }
     }
 
@@ -512,6 +543,68 @@ impl Presenter {
             return true;
         }
         self.step_prev(library, translation_id, now)
+    }
+
+    /// Returns the verse that `← Back` / `Z` will return to (newest history entry or correlation swap).
+    pub fn back_target(&self) -> Option<VerseRef> {
+        if let Some(&prev) = self.verse_history.iter().rev().find(|&&v| v != self.verse) {
+            return Some(prev);
+        }
+        self.correlation_swap.filter(|&v| v != self.verse)
+    }
+
+    /// Undoes a recent Tier-1 automatic paraphrase projection (restoring the verse that was on stage).
+    pub fn undo_auto_paraphrase(&mut self, now: f64) -> bool {
+        if let Some(rec) = self.auto_recovery.take() {
+            self.set_verse_internal(rec.previous_verse, -0.8, now, false);
+            self.live_status = Some(format!("Undid auto-jump → {}", format_vref(rec.previous_verse)));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Switches from a recent Tier-1 auto-paraphrase projection to alternate pick `alt_idx`
+    /// (`0` = `[2]` alternate, `1` = `[3]` alternate).
+    pub fn select_recovery_alternate(&mut self, alt_idx: usize, now: f64) -> bool {
+        let Some(pick) = self.auto_recovery.as_ref().and_then(|r| r.alternates.get(alt_idx)).cloned() else {
+            return false;
+        };
+        self.auto_recovery = None;
+        self.set_verse_internal(pick.vref, 0.45, now, false);
+        self.last_spoken_jump = Some((pick.vref, now));
+        self.last_paraphrase_jump = Some((pick.vref, now));
+        self.live_status = Some(format!("Switched → {}", pick.label));
+        true
+    }
+
+    /// Layered `Esc` handler: dismisses transient overlays before ever asking to exit a live
+    /// projector session or active sermon recording. Returns `true` only when safe to exit immediately.
+    pub fn handle_escape_layer(&mut self, is_recording: bool) -> bool {
+        if self.confirm_exit_open {
+            self.confirm_exit_open = false;
+            return false;
+        }
+        if self.picker_open {
+            self.picker_open = false;
+            self.picker_book = None;
+            return false;
+        }
+        if self.browse_chapter.is_some() {
+            self.browse_chapter = None;
+            return false;
+        }
+        if !self.quick_picks.is_empty() || self.pending_jump.is_some() || self.auto_recovery.is_some() {
+            self.quick_picks.clear();
+            self.pending_jump = None;
+            self.auto_recovery = None;
+            return false;
+        }
+        if is_recording || self.projector_window {
+            self.confirm_exit_open = true;
+            return false;
+        }
+        true
     }
 
     /// Deduplicates voice navigation/control commands across interim + final transcripts so a
@@ -1107,13 +1200,21 @@ impl Presenter {
                                 .is_some_and(|(v, ts)| v == top.vref && (now - ts).abs() < 6.0);
 
                         if tier1_auto && top.vref != self.verse && !cooldown_active {
-                            // Tier 1: Clear winner -> project immediately!
+                            // Tier 1: Clear winner -> project immediately + arm 6.5s Undo/Alternate bar!
+                            let prev_v = self.verse;
+                            let alternates: Vec<VoiceSuggestion> = fused.iter().skip(1).take(2).cloned().collect();
                             self.set_verse(top.vref, now);
                             self.last_spoken_jump = Some((top.vref, now));
                             self.last_paraphrase_jump = Some((top.vref, now));
                             self.quick_picks.clear();
                             self.pending_jump = None;
                             self.rolling_words.clear();
+                            self.auto_recovery = Some(AutoRecovery {
+                                previous_verse: prev_v,
+                                projected_label: top.label.clone(),
+                                alternates,
+                                expires_at: now + 6.5,
+                            });
                             self.live_status = Some(format!(
                                 "Paraphrase → {} ({:.0}%)",
                                 top.label,
@@ -1148,6 +1249,14 @@ impl Presenter {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         let translation_id = settings.translation.clone();
+
+        // Expire 6.5s auto-paraphrase recovery banner cleanly.
+        if self.auto_recovery.as_ref().is_some_and(|r| now >= r.expires_at) {
+            self.auto_recovery = None;
+        }
+        if self.auto_recovery.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
 
         // Advance transition spring.
         let transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
@@ -1291,6 +1400,11 @@ impl Presenter {
             // Auto-hiding minimal controls near the top edge.
             self.single_screen_controls(ui, full, library, settings, stt, now, actions);
         }
+
+        // Safe exit confirmation modal when stopping an active recording or live dual-screen stage.
+        if self.confirm_exit_open {
+            self.show_exit_confirm_modal(ui, settings, stt);
+        }
     }
 
     fn handle_keys(
@@ -1301,17 +1415,27 @@ impl Presenter {
         stt: &mut SttController,
         now: f64,
     ) {
-        let mut exit = false;
+        let mut esc = false;
         let mut next = false;
         let mut prev = false;
         let mut toggle_blackout = false;
         let mut toggle_preview = false;
         let mut toggle_listen = false;
+        let mut toggle_record = false;
+        let mut go_back = false;
+        let mut go_main = false;
+        let mut focus_jump = false;
         let mut pick_idx: Option<usize> = None;
+        let mut recovery_alt_idx: Option<usize> = None;
         let has_picks = !self.quick_picks.is_empty();
+        let has_recovery = self.auto_recovery.is_some();
+        let modal_open = self.confirm_exit_open;
         ctx.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::Escape) {
-                exit = true;
+                esc = true;
+            }
+            if modal_open {
+                return;
             }
             if i.consume_key(Modifiers::NONE, Key::Space)
                 || i.consume_key(Modifiers::NONE, Key::ArrowRight)
@@ -1337,6 +1461,18 @@ impl Presenter {
             if i.consume_key(Modifiers::NONE, Key::L) {
                 toggle_listen = true;
             }
+            if i.consume_key(Modifiers::NONE, Key::R) {
+                toggle_record = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::Z) {
+                go_back = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::M) {
+                go_main = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::Slash) {
+                focus_jump = true;
+            }
             if has_picks {
                 if i.consume_key(Modifiers::NONE, Key::Num1) {
                     pick_idx = Some(0);
@@ -1345,12 +1481,20 @@ impl Presenter {
                 } else if i.consume_key(Modifiers::NONE, Key::Num3) {
                     pick_idx = Some(2);
                 }
+            } else if has_recovery {
+                if i.consume_key(Modifiers::NONE, Key::Num2) {
+                    recovery_alt_idx = Some(0);
+                } else if i.consume_key(Modifiers::NONE, Key::Num3) {
+                    recovery_alt_idx = Some(1);
+                }
             }
         });
-        if exit {
-            let _ = stt.stop_recording();
-            stt.stop();
-            self.exit(ctx);
+        if esc {
+            if self.handle_escape_layer(stt.is_recording()) {
+                let _ = stt.stop_recording();
+                stt.stop();
+                self.exit(ctx);
+            }
         } else {
             if next {
                 self.step_next(library, &settings.translation, now);
@@ -1367,10 +1511,99 @@ impl Presenter {
             if toggle_listen {
                 self.toggle_listening(ctx, library, settings, stt);
             }
+            if toggle_record {
+                self.toggle_recording(ctx, library, settings, stt);
+            }
+            if go_back {
+                if !self.undo_auto_paraphrase(now) {
+                    self.smart_go_back(library, &settings.translation, now);
+                }
+            }
+            if go_main {
+                self.return_to_main_text(now);
+            }
+            if focus_jump {
+                self.focus_jump_requested = true;
+            }
             if let Some(idx) = pick_idx {
                 self.select_quick_pick(idx, now);
+            } else if let Some(alt_idx) = recovery_alt_idx {
+                self.select_recovery_alternate(alt_idx, now);
             }
         }
+    }
+
+    fn show_exit_confirm_modal(&mut self, ui: &mut Ui, settings: &Settings, stt: &mut SttController) {
+        let ctx = ui.ctx().clone();
+        let p = settings.theme.palette();
+        let screen = ui.max_rect();
+        egui::Area::new(Id::unique("presenter-exit-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(&ctx, |ui| {
+                let (r, scrim_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(135));
+                if scrim_resp.clicked() {
+                    self.confirm_exit_open = false;
+                }
+                let card_w = (screen.width() - 48.0).min(420.0);
+                let card_h = 168.0;
+                let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+                ui.painter().rect_filled(card, 14.0, p.surface);
+                ui.painter().rect_stroke(card, 14.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+
+                let title = if stt.is_recording() {
+                    "Stop sermon recording & exit?"
+                } else {
+                    "Exit live presentation?"
+                };
+                let body = if stt.is_recording() {
+                    format!(
+                        "A sermon recording ({}) is still active. Exiting will save and close the recording and close the live stage.",
+                        sermon::format_hms(stt.recording_elapsed_secs())
+                    )
+                } else {
+                    "The live Projector Window is currently open. Exiting will close the projector output and return to the Bible reader.".into()
+                };
+                ui.painter().text(
+                    pos2(card.left() + 20.0, card.top() + 26.0),
+                    Align2::LEFT_CENTER,
+                    title,
+                    theme::ui_semibold(15.0),
+                    p.ink,
+                );
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = card_w - 40.0;
+                job.append(
+                    &body,
+                    0.0,
+                    TextFormat {
+                        font_id: theme::ui_font(13.0),
+                        color: p.ink_2,
+                        ..Default::default()
+                    },
+                );
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(card.left() + 20.0, card.top() + 48.0), g, p.ink_2);
+
+                let btn_y = card.bottom() - 28.0;
+                let (stop_r, stop_resp) = Button::new(
+                    Kind::Primary,
+                    if stt.is_recording() { "Stop & Exit" } else { "Exit Presentation" },
+                )
+                .small()
+                .show_right(ui, p, card.right() - 20.0, btn_y, Id::unique("pres-confirm-exit"));
+                let (_, keep_resp) = Button::new(Kind::Secondary, "Keep Presenting")
+                    .small()
+                    .show_right(ui, p, stop_r.left() - 8.0, btn_y, Id::unique("pres-confirm-cancel"));
+                if keep_resp.clicked() {
+                    self.confirm_exit_open = false;
+                } else if stop_resp.clicked() {
+                    let _ = stt.stop_recording();
+                    stt.stop();
+                    self.exit(&ctx);
+                }
+            });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1527,11 +1760,105 @@ impl Presenter {
             }
         }
 
-        // Subtle bottom-left live mic indicator when actively listening and top bar is hidden.
+        // Single-screen Solo HUD: floating Tier-2 [1][2][3] Quick-Pick Bar OR 6s Auto-Recovery Bar.
+        if let Some(rec) = self.auto_recovery.clone() {
+            let pill_w = (full.width() - 48.0).min(680.0);
+            let pill_rect =
+                Rect::from_center_size(pos2(full.center().x, full.bottom() - 56.0), vec2(pill_w, 40.0));
+            ui.painter().rect_filled(pill_rect, 20.0, p.surface);
+            ui.painter().rect_stroke(pill_rect, 20.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            let mut x = pill_rect.left() + 14.0;
+            let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
+                ui,
+                p,
+                pill_rect.right() - 8.0,
+                pill_rect.center().y,
+                Id::unique("single-rec-dismiss"),
+            );
+            let lbl = format!("Auto: {}", rec.projected_label);
+            let lg = ui.painter().layout_no_wrap(lbl, theme::ui_semibold(12.0), p.ink);
+            ui.painter().galley(pos2(x, pill_rect.center().y - lg.size().y * 0.5), lg.clone(), p.ink);
+            x += lg.size().x + 10.0;
+            let (ur, uresp) = Button::new(Kind::Secondary, "Undo (Z)").small().show_left(
+                ui,
+                p,
+                x,
+                pill_rect.center().y,
+                Id::unique("single-rec-undo"),
+            );
+            x = ur.right() + 6.0;
+            let mut alt_pick = None;
+            for (i, alt) in rec.alternates.iter().take(2).enumerate() {
+                let albl = format!("[{}] {}", i + 2, alt.label);
+                let (ar, aresp) = Button::new(Kind::Ghost, &albl).small().show_left(
+                    ui,
+                    p,
+                    x,
+                    pill_rect.center().y,
+                    Id::unique(("single-rec-alt", i)),
+                );
+                if aresp.clicked() {
+                    alt_pick = Some(i);
+                }
+                x = ar.right() + 4.0;
+                if x + 80.0 > dis_r.left() {
+                    break;
+                }
+            }
+            if dis_resp.clicked() {
+                self.auto_recovery = None;
+            } else if uresp.clicked() {
+                self.undo_auto_paraphrase(now);
+            } else if let Some(ai) = alt_pick {
+                self.select_recovery_alternate(ai, now);
+            }
+        } else if !self.quick_picks.is_empty() {
+            let pill_w = (full.width() - 48.0).min(720.0);
+            let pill_rect =
+                Rect::from_center_size(pos2(full.center().x, full.bottom() - 56.0), vec2(pill_w, 40.0));
+            ui.painter().rect_filled(pill_rect, 20.0, p.surface);
+            ui.painter().rect_stroke(pill_rect, 20.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
+                ui,
+                p,
+                pill_rect.right() - 8.0,
+                pill_rect.center().y,
+                Id::unique("single-qp-dismiss"),
+            );
+            let picks = self.quick_picks.clone();
+            let mut x = pill_rect.left() + 10.0;
+            let mut chosen = None;
+            for (idx, sug) in picks.iter().take(3).enumerate() {
+                let pct = (sug.score * 100.0).round().clamp(0.0, 100.0) as u32;
+                let label = format!("[{}] {} ({pct}%)", idx + 1, sug.label);
+                let kind = if idx == 0 { Kind::Primary } else { Kind::Secondary };
+                let (br, resp) = Button::new(kind, &label).small().show_left(
+                    ui,
+                    p,
+                    x,
+                    pill_rect.center().y,
+                    Id::unique(("single-qp", idx)),
+                );
+                if resp.clicked() {
+                    chosen = Some(idx);
+                }
+                x = br.right() + 6.0;
+                if x + 90.0 > dis_r.left() {
+                    break;
+                }
+            }
+            if dis_resp.clicked() {
+                self.quick_picks.clear();
+            } else if let Some(idx) = chosen {
+                self.select_quick_pick(idx, now);
+            }
+        }
+
+        // Subtle bottom-left live mic / recording indicator + compact "Heard:" caption when top bar is hidden.
         let near = ctx.input(|i| i.pointer.hover_pos().is_some_and(|q| q.y < full.top() + 84.0))
             || matches!(stt.status, SttStatus::Error(_))
             || stt.download.is_some();
-        if !near && stt.is_active() {
+        if !near && (stt.is_active() || stt.is_recording()) {
             let dot_pos = pos2(full.left() + 26.0, full.bottom() - 22.0);
             let level = (stt.level() * 3.0).clamp(0.0, 1.0);
             ui.painter().circle_filled(
@@ -1540,12 +1867,24 @@ impl Presenter {
                 Color32::from_rgb(0xE0, 0x52, 0x4C).gamma_multiply(0.35),
             );
             ui.painter().circle_filled(dot_pos, 4.0, Color32::from_rgb(0xE0, 0x52, 0x4C));
+            let caption = if stt.is_recording() && !stt.is_active() {
+                format!("REC {}", sermon::format_hms(stt.recording_elapsed_secs()))
+            } else if !self.last_transcript.is_empty() {
+                let rec = if stt.is_recording() {
+                    format!("REC {} · ", sermon::format_hms(stt.recording_elapsed_secs()))
+                } else {
+                    String::new()
+                };
+                format!("{rec}Heard: \"{}\"", truncate_utf8(&self.last_transcript, 52))
+            } else {
+                "Listening (L)".into()
+            };
             ui.painter().text(
                 pos2(dot_pos.x + 12.0, dot_pos.y),
                 Align2::LEFT_CENTER,
-                "Listening (L)",
+                caption,
                 theme::ui_medium(11.0),
-                Color32::from_rgba_unmultiplied(0xF5, 0xF3, 0xEE, 140),
+                Color32::from_rgba_unmultiplied(0xF5, 0xF3, 0xEE, 150),
             );
         }
 
@@ -1645,7 +1984,7 @@ impl Presenter {
             _ => "Listen (L)",
         };
         let listen_kind = if stt.is_active() { Kind::Primary } else { Kind::Secondary };
-        let (_, lresp) = Button::new(listen_kind, listen_label).small().show_left(
+        let (lr, lresp) = Button::new(listen_kind, listen_label).small().show_left(
             &mut bar,
             p,
             x,
@@ -1654,6 +1993,46 @@ impl Presenter {
         );
         if lresp.clicked() {
             self.toggle_listening(&ctx, library, settings, stt);
+        }
+        x = lr.right() + 6.0;
+
+        let (sr_r, sr_resp) = Button::new(Kind::Secondary, &format!("{} ›", settings.stt_source_mode.short_label()))
+            .small()
+            .show_left(&mut bar, p, x, cy, Id::unique("pres-audio-src"));
+        crate::menu::popup(&sr_resp, p).show(|ui| {
+            ui.set_min_width(250.0);
+            for mode in AudioSourceMode::ALL {
+                let selected = settings.stt_source_mode == mode;
+                if ui.selectable_label(selected, mode.label()).clicked() && !selected {
+                    settings.stt_source_mode = mode;
+                    if stt.is_active() {
+                        let wake_ctx = ctx.clone();
+                        stt.start(
+                            library.data_dir(),
+                            settings.stt_model,
+                            settings.stt_source_mode,
+                            settings.stt_device.as_deref(),
+                            move || wake_ctx.request_repaint(),
+                        );
+                    }
+                }
+            }
+        });
+        x = sr_r.right() + 6.0;
+
+        let rec_lbl = if stt.is_recording() {
+            format!("Stop {}", sermon::format_hms(stt.recording_elapsed_secs()))
+        } else {
+            "• Record".into()
+        };
+        let (_, rec_resp) = Button::new(
+            if stt.is_recording() { Kind::Primary } else { Kind::Secondary },
+            &rec_lbl,
+        )
+        .small()
+        .show_left(&mut bar, p, x, cy, Id::unique("pres-rec"));
+        if rec_resp.clicked() {
+            self.toggle_recording(&ctx, library, settings, stt);
         }
 
         // Right-aligned: Exit + Dual Window
@@ -1666,9 +2045,13 @@ impl Presenter {
             Id::unique("pres-exit"),
         );
         if eresp.clicked() {
-            let _ = stt.stop_recording();
-            stt.stop();
-            self.exit(&ctx);
+            if stt.is_recording() {
+                self.confirm_exit_open = true;
+            } else {
+                let _ = stt.stop_recording();
+                stt.stop();
+                self.exit(&ctx);
+            }
         }
 
         let (_, dresp) = Button::new(Kind::Secondary, "Projector Window").small().show_right(
@@ -1831,9 +2214,13 @@ impl Presenter {
         let (er, eresp) =
             Button::new(Kind::Secondary, "Exit").small().show_right(ui, p, rx, cy, Id::unique("op-exit"));
         if eresp.clicked() {
-            let _ = stt.stop_recording();
-            stt.stop();
-            self.exit(&ctx);
+            if stt.is_recording() {
+                self.confirm_exit_open = true;
+            } else {
+                let _ = stt.stop_recording();
+                stt.stop();
+                self.exit(&ctx);
+            }
         }
         rx = er.left() - 8.0;
 
@@ -1945,12 +2332,16 @@ impl Presenter {
             p,
             jump_rect,
             &mut self.jump_input,
-            "Jump live to reference (e.g. John 3:16, Ps 23:1, Rom 8:28) and press Enter…",
+            "Jump live to reference (/ · e.g. John 3:16, Ps 23:1, Rom 8:28) and press Enter…",
             Some(icons::search),
             false,
             false,
             Id::unique("op-jump-field"),
         );
+        if self.focus_jump_requested {
+            resp.request_focus();
+            self.focus_jump_requested = false;
+        }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             if let Some(parsed) = bible_core::reference::parse(&self.jump_input) {
                 let target = VerseRef::new(parsed.book, parsed.chapter, parsed.verse.unwrap_or(1));
@@ -2026,7 +2417,49 @@ impl Presenter {
             }
         }
 
-        let body_rect = Rect::from_min_max(pos2(rect.left(), tabs_rect.bottom()), rect.max);
+        // Persistent quick-return strip visible across all 3 desk tabs whenever a Back/Swap
+        // target or pinned Main Sermon Text is available.
+        let back_target = self.back_target();
+        let has_quick_nav = back_target.is_some() || self.main_text.is_some();
+        let nav_bottom = if has_quick_nav {
+            let nav_rect = Rect::from_min_size(pos2(rect.left(), tabs_rect.bottom()), vec2(rect.width(), 34.0));
+            ui.painter().rect_filled(nav_rect, 0.0, p.sidebar);
+            ui.painter().hline(nav_rect.x_range(), nav_rect.bottom() - 0.5, Stroke::new(1.0, p.separator));
+            let mut nx = nav_rect.left() + 10.0;
+            if let Some(bt) = back_target {
+                let lbl = format!("← Back: {} (Z)", format_vref(bt));
+                let (br, bresp) = Button::new(Kind::Secondary, &lbl).small().show_left(
+                    ui,
+                    p,
+                    nx,
+                    nav_rect.center().y,
+                    Id::unique("op-desk-quick-back"),
+                );
+                if bresp.clicked() {
+                    self.go_back_history(now);
+                }
+                nx = br.right() + 6.0;
+            }
+            if let Some(mt) = self.main_text {
+                let lbl = format!("Main: {} (M)", format_vref(mt));
+                let kind = if mt == self.verse { Kind::Ghost } else { Kind::Secondary };
+                let (_, mresp) = Button::new(kind, &lbl).small().show_left(
+                    ui,
+                    p,
+                    nx,
+                    nav_rect.center().y,
+                    Id::unique("op-desk-quick-main"),
+                );
+                if mresp.clicked() {
+                    self.return_to_main_text(now);
+                }
+            }
+            nav_rect.bottom()
+        } else {
+            tabs_rect.bottom()
+        };
+
+        let body_rect = Rect::from_min_max(pos2(rect.left(), nav_bottom), rect.max);
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new().max_rect(body_rect).layout(egui::Layout::top_down(Align::Min)),
         );
@@ -2042,7 +2475,9 @@ impl Presenter {
     fn show_chapter_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
         let p = settings.theme.palette();
         let rect = ui.max_rect();
-        let cur_ch = self.verse.chapter_idx();
+        let live_ch = self.verse.chapter_idx();
+        let cur_ch = self.browse_chapter.unwrap_or(live_ch);
+        let is_browsing = cur_ch != live_ch;
 
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), 44.0));
         ui.painter().hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, p.separator));
@@ -2109,23 +2544,56 @@ impl Presenter {
         if nresp[0].clicked()
             && let Some(prev_ch) = cur_ch.prev()
         {
-            self.set_verse_dir(VerseRef::new(prev_ch.book(), prev_ch.chapter(), 1), -1.0, now);
+            // Browse adjacent chapter without prematurely flashing verse 1 live!
+            self.browse_chapter = if prev_ch == live_ch { None } else { Some(prev_ch) };
             self.picker_open = false;
         }
         if nresp[1].clicked()
             && let Some(next_ch) = cur_ch.next()
         {
-            self.set_verse_dir(VerseRef::new(next_ch.book(), next_ch.chapter(), 1), 1.0, now);
+            self.browse_chapter = if next_ch == live_ch { None } else { Some(next_ch) };
             self.picker_open = false;
         }
 
-        let list_rect = Rect::from_min_max(pos2(rect.left(), header.bottom()), rect.max);
+        let list_top = if is_browsing && !self.picker_open {
+            let banner = Rect::from_min_size(pos2(rect.left(), header.bottom()), vec2(rect.width(), 34.0));
+            ui.painter().rect_filled(banner, 0.0, p.accent_soft);
+            ui.painter().hline(banner.x_range(), banner.bottom() - 0.5, Stroke::new(1.0, p.accent));
+            let (ret_r, ret_resp) = Button::new(Kind::Ghost, "Back to Live").small().show_right(
+                ui,
+                p,
+                banner.right() - 8.0,
+                banner.center().y,
+                Id::unique("op-browse-return-live"),
+            );
+            let txt = crate::pages::elide(
+                ui.painter(),
+                &format!("Previewing {} {} · Live: {}", cur_ch.book().ref_name(), cur_ch.chapter(), format_vref(self.verse)),
+                &theme::ui_semibold(11.5),
+                (ret_r.left() - banner.left() - 18.0).max(40.0),
+            );
+            ui.painter().text(
+                pos2(banner.left() + 12.0, banner.center().y),
+                Align2::LEFT_CENTER,
+                txt,
+                theme::ui_semibold(11.5),
+                p.accent,
+            );
+            if ret_resp.clicked() {
+                self.browse_chapter = None;
+            }
+            banner.bottom()
+        } else {
+            header.bottom()
+        };
+
+        let list_rect = Rect::from_min_max(pos2(rect.left(), list_top), rect.max);
         let mut child = ui
             .new_child(egui::UiBuilder::new().max_rect(list_rect).layout(egui::Layout::top_down(Align::Min)));
         child.set_clip_rect(list_rect);
 
         if self.picker_open {
-            self.show_inline_book_chapter_picker(&mut child, p, now);
+            self.show_inline_book_chapter_picker(&mut child, p);
             return;
         }
 
@@ -2140,8 +2608,8 @@ impl Presenter {
                     |ui| {
                         ui.add_space(6.0);
                         for (num, text_str) in &verses {
-                            let is_active = *num == self.verse.verse;
-                            let is_next = next_num == Some(*num);
+                            let is_active = !is_browsing && *num == self.verse.verse;
+                            let is_next = !is_browsing && next_num == Some(*num);
                             let row_w = ui.available_width() - 16.0;
                             let snippet = truncate_utf8(text_str, 120);
 
@@ -2192,10 +2660,15 @@ impl Presenter {
                             }
                             ui.painter().galley(pos2(card.left() + 44.0, card.top() + 8.0), galley, p.ink);
 
+                            if is_active && self.last_scrolled_verse != Some(self.verse) {
+                                resp.scroll_to_me(Some(Align::Center));
+                                self.last_scrolled_verse = Some(self.verse);
+                            }
                             if resp.clicked() {
                                 let target = VerseRef::new(cur_ch.book(), cur_ch.chapter(), *num);
                                 let dir = if *num >= self.verse.verse { 1.0 } else { -1.0 };
                                 self.set_verse_dir(target, dir, now);
+                                self.browse_chapter = None;
                             }
                         }
                         ui.add_space(12.0);
@@ -2220,7 +2693,7 @@ impl Presenter {
         }
     }
 
-    fn show_inline_book_chapter_picker(&mut self, ui: &mut Ui, p: &Palette, now: f64) {
+    fn show_inline_book_chapter_picker(&mut self, ui: &mut Ui, p: &Palette) {
         if let Some(book_id) = self.picker_book {
             let info = book_id.info();
             let (top_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -2288,7 +2761,10 @@ impl Presenter {
                             if is_cur { p.accent } else { p.ink },
                         );
                         if resp.clicked() {
-                            self.set_verse(VerseRef::new(book_id, ch_num as u8, 1), now);
+                            if let Some(chosen_ch) = ChapterIdx::new(book_id, ch_num as u8) {
+                                self.browse_chapter =
+                                    if chosen_ch == self.verse.chapter_idx() { None } else { Some(chosen_ch) };
+                            }
                             self.picker_open = false;
                             self.picker_book = None;
                         }
@@ -2382,7 +2858,10 @@ impl Presenter {
                         );
                         if resp.clicked() {
                             if info.chapters == 1 {
-                                self.set_verse(VerseRef::new(bid, 1, 1), now);
+                                if let Some(chosen_ch) = ChapterIdx::new(bid, 1) {
+                                    self.browse_chapter =
+                                        if chosen_ch == self.verse.chapter_idx() { None } else { Some(chosen_ch) };
+                                }
                                 self.picker_open = false;
                             } else {
                                 self.picker_book = Some(bid);
@@ -3135,7 +3614,73 @@ impl Presenter {
             return;
         }
 
-        // Tier-2 Instant Top-3 Paraphrase Quick-Pick Bar ([1] [2] [3] + Dismiss).
+        // 6-second Auto-Paraphrase Recovery Bar ([Undo (Z)] + [2] / [3] alternate picks).
+        if let Some(rec) = self.auto_recovery.clone() {
+            let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
+            ui.painter().rect_filled(bar, 8.0, p.accent_soft);
+            ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
+                ui,
+                p,
+                bar.right() - 6.0,
+                bar.center().y,
+                Id::unique("op-rec-dismiss"),
+            );
+            let mut x = bar.left() + 10.0;
+            let lbl = format!("Auto-projected {}", rec.projected_label);
+            let lg = ui.painter().layout_no_wrap(lbl, theme::ui_semibold(12.0), p.ink);
+            ui.painter().galley(pos2(x, bar.center().y - lg.size().y * 0.5), lg.clone(), p.ink);
+            x += lg.size().x + 10.0;
+
+            let (ur, uresp) = Button::new(Kind::Secondary, "Undo (Z)").small().show_left(
+                ui,
+                p,
+                x,
+                bar.center().y,
+                Id::unique("op-rec-undo"),
+            );
+            x = ur.right() + 6.0;
+            let mut chosen_alt = None;
+            for (ai, alt) in rec.alternates.iter().take(2).enumerate() {
+                let albl = format!("[{}] {}", ai + 2, alt.label);
+                let (ar, aresp) = Button::new(Kind::Ghost, &albl).small().show_left(
+                    ui,
+                    p,
+                    x,
+                    bar.center().y,
+                    Id::unique(("op-rec-alt", ai)),
+                );
+                if aresp.clicked() {
+                    chosen_alt = Some(ai);
+                }
+                x = ar.right() + 4.0;
+                if x + 80.0 > dis_r.left() {
+                    break;
+                }
+            }
+            if dis_resp.clicked() {
+                self.auto_recovery = None;
+            } else if uresp.clicked() {
+                self.undo_auto_paraphrase(now);
+            } else if let Some(ai) = chosen_alt {
+                self.select_recovery_alternate(ai, now);
+            }
+            let secs_left = (rec.expires_at - now).max(0.0).ceil() as u32;
+            let sub = format!(
+                "Press Z to restore {} · or 2–3 for alternates ({secs_left}s)",
+                format_vref(rec.previous_verse)
+            );
+            let sub_elided = crate::pages::elide(
+                ui.painter(),
+                &sub,
+                &text::SMALL.font(),
+                (right - left).max(80.0),
+            );
+            ui.painter().text(pos2(left, bar.bottom() + 6.0), Align2::LEFT_TOP, sub_elided, text::SMALL.font(), p.ink_3);
+            return;
+        }
+
+        // Tier-2 Instant Top-3 Paraphrase Quick-Pick Bar ([1] [2] [3] + inline verse preview + Dismiss).
         if !self.quick_picks.is_empty() {
             let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
             ui.painter().rect_filled(bar, 8.0, p.accent_soft);
@@ -3150,6 +3695,7 @@ impl Presenter {
             let picks = self.quick_picks.clone();
             let mut x = bar.left() + 8.0;
             let mut chosen = None;
+            let mut hovered_idx: Option<usize> = None;
             for (idx, sug) in picks.iter().take(3).enumerate() {
                 let pct = (sug.score * 100.0).round().clamp(0.0, 100.0) as u32;
                 let label = format!("[{}] {} ({pct}%)", idx + 1, sug.label);
@@ -3161,6 +3707,9 @@ impl Presenter {
                     bar.center().y,
                     Id::unique(("op-quick-pick", idx)),
                 );
+                if resp.hovered() {
+                    hovered_idx = Some(idx);
+                }
                 if resp.clicked() {
                     chosen = Some(idx);
                 }
@@ -3174,14 +3723,17 @@ impl Presenter {
             } else if let Some(idx) = chosen {
                 self.select_quick_pick(idx, now);
             }
-            let transcript_line = if !self.last_transcript.is_empty() {
+            let preview_sug = hovered_idx.and_then(|i| picks.get(i)).or_else(|| picks.first());
+            let preview_line = if let Some(sug) = preview_sug {
+                format!("{} — {}  ·  Press 1–3 to project", sug.label, sug.snippet)
+            } else if !self.last_transcript.is_empty() {
                 format!("Heard: \"{}\" · Press 1–3 to project", self.last_transcript)
             } else {
                 "Press 1, 2, or 3 to project a match immediately".into()
             };
             let line_elided = crate::pages::elide(
                 ui.painter(),
-                &transcript_line,
+                &preview_line,
                 &text::SMALL.font(),
                 (right - left).max(80.0),
             );
@@ -3190,7 +3742,7 @@ impl Presenter {
                 Align2::LEFT_TOP,
                 line_elided,
                 text::SMALL.font(),
-                p.ink_3,
+                p.ink_2,
             );
             return;
         }
@@ -3259,7 +3811,7 @@ impl Presenter {
         } else if let Some(s) = &self.live_status {
             s.clone()
         } else {
-            "Shortcuts: L Listen · Scroll / Space / → Next · ← Prev · B Blank · P Wheel · Esc Exit".into()
+            "Shortcuts: L Listen · R Record · / Jump · Z Back · M Main · Space/→ Next · B Blank · P Wheel".into()
         };
         let line_elided = crate::pages::elide(
             ui.painter(),
@@ -3590,7 +4142,8 @@ fn paint_stage(
 
             // 2. Centered iOS-Clock-Wheel Focus Viewport.
             let wheel_top = rect.top() + h * 0.105;
-            let wheel_bottom = rect.bottom() - h * 0.060;
+            let wheel_bottom =
+                rect.bottom() - h * if !current.copyright.is_empty() && !is_monitor_preview { 0.088 } else { 0.060 };
             let wheel_h = (wheel_bottom - wheel_top).max(80.0);
             let center_y = (wheel_top + wheel_bottom) * 0.50;
             let wheel_rect = Rect::from_min_max(pos2(rect.left(), wheel_top), pos2(rect.right(), wheel_bottom));
@@ -3634,17 +4187,15 @@ fn paint_stage(
                         && let Some(prev_view) = prev_v.translation.verse_view(prev_v.global_index)
                     {
                         let prev_pt = (active_pt * 0.64).clamp(10.5 * scale, 32.0 * scale);
-                        let prev_colors = StageColors {
-                            ink: blend_color(colors.bg, colors.ink, 0.28),
-                            red_letter: blend_color(colors.bg, colors.red_letter, 0.28),
-                            ..colors
-                        };
+                        // Neutral soft ink (no dimmed red-letter) keeps adjacent verses cleanly legible on projectors.
+                        let prev_ink = blend_color(colors.bg, colors.ink, 0.34);
+                        let prev_colors = StageColors { ink: prev_ink, red_letter: prev_ink, ..colors };
                         let prev_job = build_verse_job(
                             &prev_view,
                             prev_pt,
                             content_w * 0.84,
                             prev_colors,
-                            red_letters,
+                            false,
                             1.0,
                             None,
                         );
@@ -3658,17 +4209,14 @@ fn paint_stage(
                         && let Some(next_view) = next_v.translation.verse_view(next_v.global_index)
                     {
                         let next_pt = (active_pt * 0.68).clamp(10.5 * scale, 34.0 * scale);
-                        let next_colors = StageColors {
-                            ink: blend_color(colors.bg, colors.ink, 0.38),
-                            red_letter: blend_color(colors.bg, colors.red_letter, 0.38),
-                            ..colors
-                        };
+                        let next_ink = blend_color(colors.bg, colors.ink, 0.46);
+                        let next_colors = StageColors { ink: next_ink, red_letter: next_ink, ..colors };
                         let next_job = build_verse_job(
                             &next_view,
                             next_pt,
                             content_w * 0.86,
                             next_colors,
-                            red_letters,
+                            false,
                             1.0,
                             None,
                         );
@@ -4521,5 +5069,65 @@ mod tests {
         p2.set_verse(luke_12_39, 1.0);
         p2.process_transcript(&lib, &mut settings, "and ye therefore", false, 3.0, &mut actions);
         assert_eq!(p2.verse, luke_12_40, "unarmed 'and ye therefore' must auto-advance to Luke 12:40");
+    }
+
+    #[test]
+    fn p0_safe_layered_esc_browse_before_live_and_auto_recovery() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        settings.stt_auto_advance = true;
+        settings.stt_paraphrase_mode = ParaphraseMode::AutoSmart;
+
+        let mut p = Presenter::default();
+        let mut actions = Vec::new();
+        let john3_16 = VerseRef::new(BookId(42), 3, 16);
+        let rom8 = ChapterIdx::new(BookId(44), 8).unwrap();
+        p.set_verse(john3_16, 1.0);
+        p.projector_window = true;
+
+        // 1. Browse-before-Live: previewing Romans 8 must NOT change live stage verse (John 3:16)!
+        p.browse_chapter = Some(rom8);
+        assert_eq!(p.verse, john3_16);
+        // Pressing Esc exits browse preview first without triggering exit modal!
+        assert!(!p.handle_escape_layer(false));
+        assert_eq!(p.browse_chapter, None);
+        assert!(!p.confirm_exit_open);
+
+        // 2. Tier-1 Auto-Paraphrase populates 6.5s AutoRecovery; Esc dismisses recovery, or Z undoes!
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "jesus says do not worry about tomorrow because tomorrow has trouble",
+            true,
+            10.0,
+            &mut actions,
+        );
+        let matt6_34 = VerseRef::new(BookId(39), 6, 34);
+        assert_eq!(p.verse, matt6_34);
+        assert!(p.auto_recovery.is_some(), "expected 6.5s auto_recovery banner");
+        assert_eq!(p.back_target(), Some(john3_16));
+
+        // Undo restores John 3:16 cleanly!
+        assert!(p.undo_auto_paraphrase(11.0));
+        assert_eq!(p.verse, john3_16);
+        assert!(p.auto_recovery.is_none());
+
+        // 3. Layered Esc when live projector window or active recording is open asks for confirmation!
+        p.picker_open = true;
+        assert!(!p.handle_escape_layer(true), "Esc closes picker first");
+        assert!(!p.picker_open);
+        assert!(!p.confirm_exit_open);
+
+        assert!(!p.handle_escape_layer(true), "Esc opens confirm modal when recording/projector active");
+        assert!(p.confirm_exit_open);
+
+        assert!(!p.handle_escape_layer(true), "Second Esc cancels confirm modal safely");
+        assert!(!p.confirm_exit_open);
+
+        // Single-screen with no recording exits immediately on Esc!
+        p.projector_window = false;
+        assert!(p.handle_escape_layer(false));
     }
 }
