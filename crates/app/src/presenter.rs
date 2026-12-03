@@ -30,6 +30,7 @@ use crate::actions::Action;
 use crate::app::Settings;
 use crate::icons;
 use crate::motion::Spring;
+use crate::semantic::{self, SemanticController};
 use crate::sermon;
 use crate::stt::SttController;
 use crate::stt::audio::AudioSourceMode;
@@ -558,6 +559,20 @@ impl Presenter {
         now: f64,
         actions: &mut Vec<Action>,
     ) {
+        self.process_transcript_with_semantic(library, settings, None, text, is_final, now, actions);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_transcript_with_semantic(
+        &mut self,
+        library: &Library,
+        settings: &mut Settings,
+        mut semantic: Option<&mut SemanticController>,
+        text: &str,
+        is_final: bool,
+        now: f64,
+        actions: &mut Vec<Action>,
+    ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -777,23 +792,19 @@ impl Presenter {
                 }
             }
 
-            // Always compute Top-3 paraphrase suggestions for the Operator Console Search tab
-            // (never auto-jumping blindly on paraphrases — 1-click Go Live for the operator!).
+            // Always compute Top-3 hybrid (lexical + local ONNX semantic) paraphrase suggestions
+            // for the Operator Console Search tab (never auto-jumping blindly on paraphrases!).
             let locals = local_paraphrase_translations(library, &settings.translation);
             if !locals.is_empty() {
                 let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
-                let sugs = speech_match::suggest_verses(&refs, &window, Some(self.verse), 3);
-                if !sugs.is_empty() {
-                    self.voice_suggestions = sugs
-                        .into_iter()
-                        .map(|s| VoiceSuggestion {
-                            vref: s.verse,
-                            label: format_vref(s.verse),
-                            snippet: truncate_utf8(&s.snippet, 125),
-                            score: s.score,
-                            source: if matched_exact { "Quote" } else { "Paraphrase" },
-                        })
-                        .collect();
+                let lex_sugs = speech_match::suggest_verses(&refs, &window, Some(self.verse), 6);
+                let sem_hits = semantic
+                    .as_mut()
+                    .map(|s| s.search(&window, 8))
+                    .unwrap_or_default();
+                let fused = build_hybrid_suggestions(&refs, &lex_sugs, &sem_hits, matched_exact, 3);
+                if !fused.is_empty() {
+                    self.voice_suggestions = fused;
                 }
             }
         }
@@ -845,7 +856,7 @@ impl Presenter {
         let before = self.verse;
         let mut trans_before = settings.translation.clone();
         for (text, is_final) in transcripts {
-            self.process_transcript(library, settings, &text, is_final, now, actions);
+            self.process_transcript_with_semantic(library, settings, Some(&mut stt.semantic), &text, is_final, now, actions);
             if self.verse != before || settings.translation != trans_before {
                 verse_changed = true;
                 trans_before = settings.translation.clone();
@@ -872,9 +883,15 @@ impl Presenter {
         if verse_changed {
             ctx.request_repaint();
         }
+        // Lazily load cached local ONNX semantic index on background thread when installed.
+        if !stt.semantic.is_ready() && !stt.semantic.is_busy() && semantic::is_model_installed(library.data_dir()) {
+            let wake_ctx = ctx.clone();
+            stt.semantic.ensure_loaded(library.data_dir(), move || wake_ctx.request_repaint());
+        }
         if stt.is_active()
             || stt.is_recording()
             || stt.batch_progress().is_some()
+            || stt.semantic.is_busy()
             || stt.download.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
@@ -1682,7 +1699,7 @@ impl Presenter {
 
         match self.operator_tab {
             OperatorTab::Chapter => self.show_chapter_tab(&mut body_ui, library, settings, now),
-            OperatorTab::Search => self.show_search_tab(&mut body_ui, library, settings, now),
+            OperatorTab::Search => self.show_search_tab(&mut body_ui, library, settings, stt, now),
             OperatorTab::Service => self.show_service_tab(&mut body_ui, library, settings, stt, now),
         }
     }
@@ -2043,7 +2060,7 @@ impl Presenter {
         });
     }
 
-    fn show_search_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, now: f64) {
+    fn show_search_tab(&mut self, ui: &mut Ui, library: &Library, settings: &Settings, stt: &mut SttController, now: f64) {
         let p = settings.theme.palette();
 
         // Live search input (works for both references & words/phrases)
@@ -2147,7 +2164,9 @@ impl Presenter {
                     if hits.is_empty() && parsed_ref.is_none() {
                         let locals = local_paraphrase_translations(library, &settings.translation);
                         let refs: Vec<&Translation> = locals.iter().map(|tr| tr.as_ref()).collect();
-                        let para = speech_match::suggest_verses(&refs, &query_str, Some(self.verse), 5);
+                        let lex_sugs = speech_match::suggest_verses(&refs, &query_str, Some(self.verse), 6);
+                        let sem_hits = stt.semantic.search(&query_str, 8);
+                        let para = build_hybrid_suggestions(&refs, &lex_sugs, &sem_hits, false, 5);
                         if para.is_empty() {
                             let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
                             ui.painter().text(
@@ -2162,27 +2181,29 @@ impl Presenter {
                             ui.painter().text(
                                 pos2(ph.left() + 12.0, ph.center().y),
                                 Align2::LEFT_CENTER,
-                                "PARAPHRASE / CONCEPT MATCHES",
+                                if stt.semantic.is_ready() {
+                                    "SEMANTIC & PARAPHRASE MATCHES"
+                                } else {
+                                    "PARAPHRASE / CONCEPT MATCHES"
+                                },
                                 theme::ui_bold(10.5),
                                 p.accent,
                             );
                             for (i, sug) in para.iter().enumerate() {
-                                let label = format_vref(sug.verse);
-                                let snippet = truncate_utf8(&sug.snippet, 120);
                                 if let Some(action) = paint_verse_action_card(
                                     ui,
                                     p,
-                                    &label,
-                                    &format!("{} · {:.0}%", sug.translation_abbrev, sug.score * 100.0),
-                                    &snippet,
-                                    self.verse == sug.verse,
+                                    &sug.label,
+                                    &format!("{} · {:.0}%", sug.source, sug.score * 100.0),
+                                    &sug.snippet,
+                                    self.verse == sug.vref,
                                     Id::unique(("op-para-hit", i)),
                                 ) {
                                     match action {
-                                        CardAction::GoLive => self.set_verse(sug.verse, now),
+                                        CardAction::GoLive => self.set_verse(sug.vref, now),
                                         CardAction::Queue => {
-                                            if !self.service_queue.contains(&sug.verse) {
-                                                self.service_queue.push(sug.verse);
+                                            if !self.service_queue.contains(&sug.vref) {
+                                                self.service_queue.push(sug.vref);
                                             }
                                         }
                                     }
@@ -2872,6 +2893,53 @@ fn local_index_translation(library: &Library, active_id: &str) -> Option<Arc<Tra
         }
     }
     None
+}
+
+fn build_hybrid_suggestions(
+    translations: &[&Translation],
+    lex_sugs: &[speech_match::VerseSuggestion],
+    sem_hits: &[(VerseRef, f32)],
+    matched_exact: bool,
+    limit: usize,
+) -> Vec<VoiceSuggestion> {
+    if sem_hits.is_empty() {
+        return lex_sugs
+            .iter()
+            .take(limit)
+            .map(|s| VoiceSuggestion {
+                vref: s.verse,
+                label: format_vref(s.verse),
+                snippet: truncate_utf8(&s.snippet, 125),
+                score: s.score,
+                source: if matched_exact { "Quote" } else { "Paraphrase" },
+            })
+            .collect();
+    }
+
+    let lex_pairs: Vec<(VerseRef, f32)> = lex_sugs.iter().map(|s| (s.verse, s.score)).collect();
+    let fused = semantic::fuse_hybrid_scores(&lex_pairs, sem_hits, limit);
+    fused
+        .into_iter()
+        .map(|(vref, score, label_src)| {
+            let snippet = lex_sugs
+                .iter()
+                .find(|s| s.verse == vref)
+                .map(|s| s.snippet.clone())
+                .or_else(|| {
+                    translations
+                        .iter()
+                        .find_map(|t| t.find(vref).map(|v| v.plain_text()))
+                })
+                .unwrap_or_default();
+            VoiceSuggestion {
+                vref,
+                label: format_vref(vref),
+                snippet: truncate_utf8(&snippet, 125),
+                score,
+                source: if matched_exact && label_src == "Paraphrase" { "Quote" } else { label_src },
+            }
+        })
+        .collect()
 }
 
 fn local_paraphrase_translations(library: &Library, active_id: &str) -> Vec<Arc<Translation>> {

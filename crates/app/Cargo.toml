@@ -41,6 +41,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Lightweight local speech-to-text (cpal audio capture + ONNX Parakeet TDT / Moonshine + Silero VAD).
 cpal = "0.18"
 transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero"] }
+ort = { version = "=2.0.0-rc.12", default-features = false }
 flate2 = "1"
 tar = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls"] }

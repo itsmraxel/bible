@@ -19,6 +19,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::semantic::SemanticController;
 use crate::sermon::{self, BatchProgress, BatchTranscriber, SermonRecorder, SermonSummary};
 use crate::stt::audio::{AudioCapture, AudioSourceMode, RecorderSink};
 use crate::stt::engine::{SttEvent, SttStatus};
@@ -78,6 +79,8 @@ pub struct SttController {
     pub last_download_notice: Option<String>,
     /// Cached list of OS audio input devices (refreshed on demand so we don't query CoreAudio every frame).
     devices_cache: Option<Vec<String>>,
+    /// Optional local ONNX semantic paraphrase engine (`all-MiniLM-L6-v2` INT8 + verse vector index).
+    pub semantic: SemanticController,
 }
 
 impl Default for SttController {
@@ -103,6 +106,7 @@ impl Default for SttController {
             download_wake: None,
             last_download_notice: None,
             devices_cache: None,
+            semantic: SemanticController::default(),
         }
     }
 }
@@ -506,6 +510,9 @@ impl SttController {
                 self.status = SttStatus::Idle;
             }
         }
+
+        // Poll local ONNX semantic paraphrase download / indexing / loading.
+        self.semantic.poll();
 
         // Poll offline staged batch transcription job.
         if let Some(job) = self.batch.as_mut() {

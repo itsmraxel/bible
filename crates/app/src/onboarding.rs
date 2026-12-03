@@ -46,13 +46,14 @@ pub struct Onboarding {
     rx: Option<Receiver<Samples>>,
     /// Speech models checked for download on Step 3 (defaults to Parakeet v3 INT8).
     pub selected_models: Vec<SttModelId>,
+    pub include_semantic: bool,
 }
 
 impl Onboarding {
     pub fn new(ctx: &egui::Context) -> Self {
         let selected_models = vec![SttModelId::ParakeetV3Int8];
         if crate::offscreen() {
-            return Self { step: 0, samples: Some(samples()), rx: None, selected_models };
+            return Self { step: 0, samples: Some(samples()), rx: None, selected_models, include_semantic: true };
         }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -60,7 +61,7 @@ impl Onboarding {
             let _ = tx.send(samples());
             ctx.request_repaint();
         });
-        Self { step: 0, samples: None, rx: Some(rx), selected_models }
+        Self { step: 0, samples: None, rx: Some(rx), selected_models, include_semantic: true }
     }
 
     pub fn toggle_model(&mut self, model: SttModelId) {
@@ -598,7 +599,19 @@ impl Onboarding {
             .copied()
             .filter(|&m| !stt_models::is_installed(&data_dir, m) && !stt.is_downloading(m) && !stt.is_queued(m))
             .collect();
-        let action_y = card_top + card_h + 36.0;
+        // Optional ~23 MB Semantic Paraphrase Engine toggle right below the speech model cards
+        let sem_y = card_top + card_h + 18.0;
+        let sem_label = "Also install Semantic Paraphrase Engine (~23 MB · matches verses paraphrased in everyday words)";
+        let sem_installed = crate::semantic::is_model_installed(&data_dir);
+        let sem_g = line(&painter, sem_label, text::SMALL.font(), p.ink_2, 0.0);
+        let sem_w = 16.0 + 8.0 + sem_g.size().x;
+        let sem_x = cx - sem_w / 2.0;
+        let sem_box = Rect::from_min_size(pos2(sem_x, sem_y - 8.0), vec2(16.0, 16.0));
+        if widgets::checkbox(ui, p, sem_box, self.include_semantic || sem_installed, sem_label).clicked() && !sem_installed {
+            self.include_semantic = !self.include_semantic;
+        }
+
+        let action_y = card_top + card_h + 54.0;
         if !to_download.is_empty() {
             let total_mb: u64 = to_download.iter().map(|m| m.approx_size_mb()).sum();
             let label = if to_download.len() == 1 {
@@ -618,6 +631,10 @@ impl Onboarding {
                     &to_download,
                     Arc::new(move || wake_ctx.request_repaint()),
                 );
+                if self.include_semantic && !crate::semantic::is_model_installed(&data_dir) && !stt.semantic.is_busy() {
+                    let wake_sem = ctx.clone();
+                    stt.semantic.start_install(data_dir.clone(), move || wake_sem.request_repaint());
+                }
             }
         } else if let Some(dl) = &stt.download {
             centered(&painter, cx, action_y - 10.0, 20.0, &dl.summary(), theme::ui_medium(13.0), p.ink_2, 0.0);
@@ -848,6 +865,7 @@ mod tests {
             samples: None,
             rx: None,
             selected_models: vec![SttModelId::ParakeetV3Int8],
+            include_semantic: true,
         };
         assert_eq!(o.selected_models, vec![SttModelId::ParakeetV3Int8]);
         o.toggle_model(SttModelId::MoonshineTiny);

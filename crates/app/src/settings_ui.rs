@@ -1988,7 +1988,7 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
     let ctx = ui.ctx().clone();
     let data_dir = library.data_dir().to_path_buf();
 
-    if stt.download.is_some() {
+    if stt.download.is_some() || stt.semantic.is_busy() {
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
 
@@ -2213,6 +2213,105 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
         }
         let _ = stt_models::remove_model(&data_dir, m);
         stt.last_download_notice = Some(format!("Removed {} from local cache.", m.label()));
+    }
+
+    ui.add_space(16.0);
+    group_title(ui, p, "Semantic Paraphrase Engine (Offline ONNX)");
+    let mut install_semantic = false;
+    let mut remove_semantic = false;
+    rows_card(ui, p, &[64.0], |ui, _, r| {
+        let right = r.right() - 16.0;
+        let cy = r.center().y;
+        row_label(
+            ui,
+            p,
+            r,
+            "all-MiniLM-L6-v2 (INT8)",
+            Some("~23 MB · Matches paraphrased verses with zero exact keywords, 100% offline"),
+        );
+        match &stt.semantic.status {
+            crate::semantic::SemanticStatus::Downloading { stage, fraction } => {
+                let bar_w = 190.0;
+                let bar = Rect::from_min_size(pos2(right - bar_w, cy + 4.0), vec2(bar_w, 6.0));
+                ui.painter().rect_filled(bar, 3.0, p.fill);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * fraction.clamp(0.0, 1.0), 6.0)),
+                    3.0,
+                    p.accent,
+                );
+                ui.painter().text(pos2(right, cy - 8.0), Align2::RIGHT_CENTER, stage, text::SMALL.font(), p.ink_2);
+            }
+            crate::semantic::SemanticStatus::Indexing { done, total } => {
+                let frac = (*done as f32 / (*total).max(1) as f32).clamp(0.0, 1.0);
+                let bar_w = 190.0;
+                let bar = Rect::from_min_size(pos2(right - bar_w, cy + 4.0), vec2(bar_w, 6.0));
+                ui.painter().rect_filled(bar, 3.0, p.fill);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * frac, 6.0)),
+                    3.0,
+                    p.accent,
+                );
+                ui.painter().text(
+                    pos2(right, cy - 8.0),
+                    Align2::RIGHT_CENTER,
+                    format!("Indexing verses {done} / {total} ({:.0}%)", frac * 100.0),
+                    text::SMALL.font(),
+                    p.ink_2,
+                );
+            }
+            crate::semantic::SemanticStatus::Loading => {
+                let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Accent, "Loading…");
+                widgets::badge(ui.painter(), p, right - w, cy, widgets::BadgeKind::Accent, "Loading…");
+            }
+            crate::semantic::SemanticStatus::Ready { verse_count } => {
+                let (rm_r, rm_resp) = Button::new(Kind::Plain, "Remove").small().show_right(
+                    ui,
+                    p,
+                    right,
+                    cy,
+                    ui.scope_id().with("sem-remove"),
+                );
+                if rm_resp.clicked() {
+                    remove_semantic = true;
+                }
+                let badge_txt = format!("Ready · {verse_count} verses");
+                let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, &badge_txt);
+                widgets::badge(ui.painter(), p, rm_r.left() - 10.0 - w, cy, widgets::BadgeKind::Success, &badge_txt);
+            }
+            crate::semantic::SemanticStatus::NotInstalled | crate::semantic::SemanticStatus::Error(_) => {
+                if crate::semantic::is_model_installed(&data_dir) && crate::semantic::is_index_ready(&data_dir) {
+                    let (rm_r, rm_resp) = Button::new(Kind::Plain, "Remove").small().show_right(
+                        ui,
+                        p,
+                        right,
+                        cy,
+                        ui.scope_id().with("sem-remove-cached"),
+                    );
+                    if rm_resp.clicked() {
+                        remove_semantic = true;
+                    }
+                    let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Installed");
+                    widgets::badge(ui.painter(), p, rm_r.left() - 10.0 - w, cy, widgets::BadgeKind::Success, "Installed");
+                } else {
+                    let (_, dl_resp) = Button::new(
+                        Kind::Secondary,
+                        &format!("Download (~{} MB)", crate::semantic::SEMANTIC_MODEL_SIZE_MB),
+                    )
+                    .small()
+                    .show_right(ui, p, right, cy, ui.scope_id().with("sem-install"));
+                    if dl_resp.clicked() {
+                        install_semantic = true;
+                    }
+                }
+            }
+        }
+    });
+    if install_semantic {
+        let wake_ctx = ctx.clone();
+        stt.semantic.start_install(data_dir.clone(), move || wake_ctx.request_repaint());
+    }
+    if remove_semantic {
+        stt.semantic.remove(&data_dir);
     }
 
     ui.add_space(8.0);
