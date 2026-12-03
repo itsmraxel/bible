@@ -36,10 +36,11 @@ const MARGIN: f32 = 32.0;
 
 type IconFn = fn(&Painter, Rect, Color32);
 
-const TABS: [(SettingsTab, &str, IconFn); 6] = [
+const TABS: [(SettingsTab, &str, IconFn); 7] = [
     (SettingsTab::Reading, "Reading", icons::text_size),
     (SettingsTab::Appearance, "Appearance", icons::sun),
     (SettingsTab::Translations, "Translations", icons::book),
+    (SettingsTab::Presentation, "Present", icons::expand),
     (SettingsTab::Shortcuts, "Shortcuts", icons::keyboard),
     (SettingsTab::Data, "Data", icons::tray),
     (SettingsTab::About, "About", icons::info),
@@ -712,6 +713,9 @@ impl SettingsUi {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             self.window(&mut child, library, settings, study, stt, actions, tx, import);
         });
+        if !open {
+            stt.stop_audio_test();
+        }
         open
     }
 
@@ -770,6 +774,9 @@ impl SettingsUi {
                 color,
             );
             if resp.clicked() {
+                if self.tab == SettingsTab::Presentation && tab != SettingsTab::Presentation {
+                    stt.stop_audio_test();
+                }
                 self.tab = tab;
             }
             x += 76.0 + 4.0;
@@ -798,11 +805,12 @@ impl SettingsUi {
                         ui.set_width(body.width() - 2.0 * MARGIN);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         match self.tab {
-                            SettingsTab::Reading => reading(ui, library, settings, stt, actions),
+                            SettingsTab::Reading => reading(ui, library, settings, actions),
                             SettingsTab::Appearance => appearance(ui, settings, actions),
                             SettingsTab::Translations => {
                                 self.translations(ui, library, settings, actions, tx, import)
                             }
+                            SettingsTab::Presentation => presentation(ui, library, settings, stt),
                             SettingsTab::Shortcuts => self.shortcuts(ui, settings),
                             SettingsTab::Data => self.data(ui, library, settings, study, actions),
                             SettingsTab::About => about(ui, p),
@@ -1731,7 +1739,7 @@ fn row_label(ui: &Ui, p: &Palette, r: Rect, label: &str, detail: Option<&str>) {
 /// Line length shown in characters; stored as the measure in ems (66 characters ≈ 32 em).
 const CHARS_PER_EM: f32 = 66.0 / 32.0;
 
-fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut SttController, actions: &mut Vec<Action>) {
+fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mut Vec<Action>) {
     let p = settings.theme.palette();
 
     // Preview: John 1:1–2 as the reader would set it.
@@ -1961,9 +1969,7 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut St
     typo.red_letters = red;
     ui.add_space(24.0);
 
-    // Local Speech-to-Text & Presentation Tracking.
-    speech_settings(ui, library, settings, stt);
-    ui.add_space(24.0);
+
 
     // Footer: the fonts' licence, and a reset.
     let (r, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
@@ -1983,21 +1989,64 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut St
 }
 
 
-/// Local Speech-to-Text & Presentation Tracking controls inside Settings › Reading.
-fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut SttController) {
+/// Dedicated Settings › Present tab: audio source, pre-flight mic/system check, live speech
+/// projection controls, local ONNX speech models, and semantic paraphrase engine.
+fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut SttController) {
     let p = settings.theme.palette();
     let ctx = ui.ctx().clone();
     let data_dir = library.data_dir().to_path_buf();
 
-    if stt.download.is_some() || stt.semantic.is_busy() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    if stt.download.is_some() || stt.semantic.is_busy() || stt.is_testing_audio() || stt.is_active() || stt.is_recording() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
+
+    // Actionable OS Permission / Audio Error Banner (when mic or system-audio capture failed).
+    if let crate::stt::engine::SttStatus::Error(msg) = stt.status.clone() {
+        let width = ui.available_width();
+        let (card, _) = ui.allocate_exact_size(vec2(width, 64.0), Sense::hover());
+        ui.painter().rect_filled(card, 12.0, p.accent_soft);
+        ui.painter().rect_stroke(card, 12.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        let right = card.right() - 14.0;
+        let cy = card.center().y;
+        let (dis_r, dis_resp) = Button::new(Kind::Ghost, "Dismiss")
+            .small()
+            .show_right(ui, p, right, cy, ui.scope_id().with("stt-err-dismiss"));
+        let (sys_r, sys_resp) = Button::new(Kind::Primary, "Open System Settings")
+            .small()
+            .show_right(ui, p, dis_r.left() - 6.0, cy, ui.scope_id().with("stt-err-privacy"));
+        let text_w = (sys_r.left() - card.left() - 28.0).max(80.0);
+        ui.painter().text(
+            pos2(card.left() + 16.0, cy - 10.0),
+            Align2::LEFT_CENTER,
+            "Audio input permission or device issue",
+            theme::ui_semibold(13.0),
+            p.ink,
+        );
+        let err_line = crate::pages::elide(ui.painter(), &msg, &text::SMALL.font(), text_w);
+        ui.painter().text(
+            pos2(card.left() + 16.0, cy + 10.0),
+            Align2::LEFT_CENTER,
+            err_line,
+            text::SMALL.font(),
+            p.ink_2,
+        );
+        if sys_resp.clicked() {
+            crate::stt::open_os_audio_privacy_settings(settings.stt_source_mode, &msg);
+        } else if dis_resp.clicked() {
+            stt.status = crate::stt::engine::SttStatus::Idle;
+        }
+        ui.add_space(16.0);
     }
 
     group_title(ui, p, "Presentation & Live Speech");
     let devices: Vec<String> = stt.input_devices().to_vec();
     let mut refresh_devices = false;
+    let mut toggle_audio_test = false;
+    let is_testing = stt.is_testing_audio();
+    let is_live = stt.is_active() || stt.is_recording();
+    let level = (stt.level() * 3.5).clamp(0.0, 1.0);
 
-    rows_card(ui, p, &[56.0, 48.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
+    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
         let right = r.right() - 16.0;
         let cy = r.center().y;
         match i {
@@ -2070,6 +2119,52 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     ui,
                     p,
                     r,
+                    "Audio level check",
+                    Some(if is_live {
+                        "Live audio stream active"
+                    } else if is_testing {
+                        "Speak or play audio to verify your input level before going live"
+                    } else {
+                        "Verify microphone or system audio permissions before a service"
+                    }),
+                );
+                let meter_right = if is_live {
+                    let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Live");
+                    widgets::badge(ui.painter(), p, right - w, cy, widgets::BadgeKind::Success, "Live");
+                    right - w - 12.0
+                } else {
+                    let (btn_r, btn_resp) = Button::new(
+                        if is_testing { Kind::Primary } else { Kind::Secondary },
+                        if is_testing { "Stop Test" } else { "Test Audio" },
+                    )
+                    .small()
+                    .show_right(ui, p, right, cy, ui.scope_id().with("stt-audio-test"));
+                    if btn_resp.clicked() {
+                        toggle_audio_test = true;
+                    }
+                    btn_r.left() - 12.0
+                };
+                let bar_w = 110.0;
+                let bar = Rect::from_min_size(pos2(meter_right - bar_w, cy - 4.0), vec2(bar_w, 8.0));
+                ui.painter().rect_filled(bar, 4.0, p.fill);
+                if level > 0.01 {
+                    let fill_color = if level > 0.85 {
+                        Color32::from_rgb(0xD9, 0x4E, 0x43)
+                    } else {
+                        p.accent
+                    };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar.min, vec2(bar.width() * level, 8.0)),
+                        4.0,
+                        fill_color,
+                    );
+                }
+            }
+            3 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
                     "Auto-jump on spoken reference",
                     Some("Jump immediately when a verse is announced; off shows 1-click confirmation"),
                 );
@@ -2081,7 +2176,7 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     &mut settings.stt_auto_jump,
                 );
             }
-            3 => {
+            4 => {
                 row_label(
                     ui,
                     p,
@@ -2097,7 +2192,7 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
                     &mut settings.stt_auto_advance,
                 );
             }
-            4 => {
+            5 => {
                 row_label(
                     ui,
                     p,
@@ -2146,6 +2241,13 @@ fn speech_settings(ui: &mut Ui, library: &Library, settings: &mut Settings, stt:
     });
     if refresh_devices {
         stt.refresh_devices();
+    }
+    if toggle_audio_test {
+        if stt.is_testing_audio() {
+            stt.stop_audio_test();
+        } else {
+            stt.start_audio_test(settings.stt_source_mode, settings.stt_device.as_deref());
+        }
     }
     ui.add_space(16.0);
 

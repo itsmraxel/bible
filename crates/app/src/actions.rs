@@ -143,6 +143,7 @@ pub enum SettingsTab {
     Reading,
     Appearance,
     Translations,
+    Presentation,
     Shortcuts,
     Data,
     About,

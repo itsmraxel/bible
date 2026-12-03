@@ -401,15 +401,69 @@ impl Default for Presenter {
 }
 
 impl Presenter {
-    /// Enters presentation mode starting at `verse`.
+    /// Hydrates Presentation Mode's persisted Main Sermon Text and Service Playlist from `settings`.
+    pub fn from_settings(settings: &Settings) -> Self {
+        let mut me = Self::default();
+        me.main_text = settings.presenter_main_text.and_then(|v| v.to_verse_ref());
+        me.service_queue = settings
+            .presenter_service_queue
+            .iter()
+            .filter_map(|v| v.to_verse_ref())
+            .collect();
+        me
+    }
+
+    /// Syncs mutable Main Sermon Text and Service Playlist back into `settings` for persistence.
+    pub fn sync_to_settings(&self, settings: &mut Settings) {
+        let saved_main = self.main_text.map(crate::app::SavedVerse::from);
+        if settings.presenter_main_text != saved_main {
+            settings.presenter_main_text = saved_main;
+        }
+        let saved_queue: Vec<crate::app::SavedVerse> =
+            self.service_queue.iter().copied().map(crate::app::SavedVerse::from).collect();
+        if settings.presenter_service_queue != saved_queue {
+            settings.presenter_service_queue = saved_queue;
+        }
+    }
+
+    /// Enters presentation mode starting at `verse` (single-screen mode).
     pub fn enter(&mut self, ctx: &egui::Context, verse: VerseRef) {
+        self.enter_mode(ctx, verse, false);
+    }
+
+    /// Enters presentation mode in either Dual-Screen Operator + Projector (`projector_window = true`)
+    /// or Single-Screen Stage mode (`projector_window = false`).
+    pub fn enter_mode(&mut self, ctx: &egui::Context, verse: VerseRef, projector_window: bool) {
         self.active = true;
+        self.projector_window = projector_window;
         self.blackout = false;
         self.set_verse(verse, ctx.input(|i| i.time));
         if !self.projector_window && !crate::offscreen() {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
             self.entered_fullscreen = true;
         }
+    }
+
+    /// Handles submitting the Operator Console Quick Jump field:
+    /// - Valid Scripture reference -> jumps live immediately and returns `true`.
+    /// - Non-reference text (keywords, paraphrase, or typo) -> smoothly falls back to the
+    ///   Operator Search tab populated with the query so Enter is never a silent dead-end.
+    pub fn submit_jump_input(&mut self, now: f64) -> bool {
+        let trimmed = self.jump_input.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(parsed) = bible_core::reference::parse(&trimmed) {
+            let target = VerseRef::new(parsed.book, parsed.chapter, parsed.verse.unwrap_or(1));
+            self.set_verse(target, now);
+            self.jump_input.clear();
+            return true;
+        }
+        self.search_input = trimmed.clone();
+        self.operator_tab = OperatorTab::Search;
+        self.jump_input.clear();
+        self.live_status = Some(format!("Searching \"{trimmed}\"…"));
+        false
     }
 
     /// Exits presentation mode and restores windowed state if we entered fullscreen.
@@ -2020,17 +2074,15 @@ impl Presenter {
         });
         x = sr_r.right() + 6.0;
 
-        let rec_lbl = if stt.is_recording() {
-            format!("Stop {}", sermon::format_hms(stt.recording_elapsed_secs()))
+        let rec_resp = if stt.is_recording() {
+            let rec_lbl = format!("• REC {}", sermon::format_hms(stt.recording_elapsed_secs()));
+            show_recording_pill_left(&mut bar, x, cy, &rec_lbl, Id::unique("pres-rec")).1
         } else {
-            "• Record".into()
+            Button::new(Kind::Secondary, "• Record")
+                .small()
+                .show_left(&mut bar, p, x, cy, Id::unique("pres-rec"))
+                .1
         };
-        let (_, rec_resp) = Button::new(
-            if stt.is_recording() { Kind::Primary } else { Kind::Secondary },
-            &rec_lbl,
-        )
-        .small()
-        .show_left(&mut bar, p, x, cy, Id::unique("pres-rec"));
         if rec_resp.clicked() {
             self.toggle_recording(&ctx, library, settings, stt);
         }
@@ -2140,17 +2192,6 @@ impl Presenter {
         }
         x = br.right() + 6.0;
 
-        let (npr, prev_resp) = Button::new(
-            if self.show_next_preview { Kind::Secondary } else { Kind::Ghost },
-            if self.show_next_preview { "Wheel: On" } else { "Wheel: Off" },
-        )
-        .small()
-        .show_left(ui, p, x, cy, Id::unique("op-next-preview"));
-        if prev_resp.clicked() {
-            self.show_next_preview = !self.show_next_preview;
-        }
-        x = npr.right() + 6.0;
-
         let listen_label = match &stt.status {
             SttStatus::LoadingModel(_) => "Loading…",
             SttStatus::Listening { .. } => "• Listening (L)",
@@ -2193,23 +2234,21 @@ impl Presenter {
         });
         x = src_r.right() + 6.0;
 
-        // Crash-safe 6h+ Sermon Recorder button.
-        let rec_label = if stt.is_recording() {
-            format!("Stop {}", sermon::format_hms(stt.recording_elapsed_secs()))
+        // Crash-safe 6h+ Sermon Recorder button (distinct red pill while recording).
+        let rec_resp = if stt.is_recording() {
+            let rec_label = format!("• REC {}", sermon::format_hms(stt.recording_elapsed_secs()));
+            show_recording_pill_left(ui, x, cy, &rec_label, Id::unique("op-sermon-rec")).1
         } else {
-            "• Record".into()
+            Button::new(Kind::Secondary, "• Record")
+                .small()
+                .show_left(ui, p, x, cy, Id::unique("op-sermon-rec"))
+                .1
         };
-        let (_, rec_resp) = Button::new(
-            if stt.is_recording() { Kind::Primary } else { Kind::Secondary },
-            &rec_label,
-        )
-        .small()
-        .show_left(ui, p, x, cy, Id::unique("op-sermon-rec"));
         if rec_resp.clicked() {
             self.toggle_recording(&ctx, library, settings, stt);
         }
 
-        // Right-aligned operator controls.
+        // Right-aligned operator controls: KJV › · Stage › · Single Screen · Exit
         let mut rx = top_rect.right() - 16.0;
         let (er, eresp) =
             Button::new(Kind::Secondary, "Exit").small().show_right(ui, p, rx, cy, Id::unique("op-exit"));
@@ -2222,7 +2261,7 @@ impl Presenter {
                 self.exit(&ctx);
             }
         }
-        rx = er.left() - 8.0;
+        rx = er.left() - 6.0;
 
         let (sr, sresp) = Button::new(Kind::Secondary, "Single Screen").small().show_right(
             ui,
@@ -2234,19 +2273,35 @@ impl Presenter {
         if sresp.clicked() {
             actions.push(Action::ToggleProjectorWindow);
         }
-        rx = sr.left() - 8.0;
+        rx = sr.left() - 6.0;
 
-        let (tr, tresp) = Button::new(Kind::Secondary, self.stage_theme.label()).small().show_right(
+        // Compact Stage › menu grouping Stage Theme + Previous/Next Wheel toggle.
+        let (tr, tresp) = Button::new(Kind::Secondary, "Stage ›").small().show_right(
             ui,
             p,
             rx,
             cy,
-            Id::unique("op-theme"),
+            Id::unique("op-stage-menu"),
         );
-        if tresp.clicked() {
-            self.stage_theme = self.stage_theme.next();
-        }
-        rx = tr.left() - 8.0;
+        crate::menu::popup(&tresp, p).show(|ui| {
+            ui.set_min_width(196.0);
+            ui.label(egui::RichText::new("STAGE THEME").size(10.0).strong().color(p.ink_3));
+            for theme in StageTheme::ALL {
+                if ui.selectable_label(self.stage_theme == theme, theme.label()).clicked() {
+                    self.stage_theme = theme;
+                }
+            }
+            ui.separator();
+            let wheel_lbl = if self.show_next_preview {
+                "Wheel Context: On (P)"
+            } else {
+                "Wheel Context: Off (P)"
+            };
+            if ui.selectable_label(self.show_next_preview, wheel_lbl).clicked() {
+                self.show_next_preview = !self.show_next_preview;
+            }
+        });
+        rx = tr.left() - 6.0;
 
         let active_abbrev = library
             .get(&settings.translation)
@@ -2332,7 +2387,7 @@ impl Presenter {
             p,
             jump_rect,
             &mut self.jump_input,
-            "Jump live to reference (/ · e.g. John 3:16, Ps 23:1, Rom 8:28) and press Enter…",
+            "Jump to reference or search words (/ · e.g. John 3:16, shepherd)…",
             Some(icons::search),
             false,
             false,
@@ -2343,11 +2398,7 @@ impl Presenter {
             self.focus_jump_requested = false;
         }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(parsed) = bible_core::reference::parse(&self.jump_input) {
-                let target = VerseRef::new(parsed.book, parsed.chapter, parsed.verse.unwrap_or(1));
-                self.set_verse(target, now);
-                self.jump_input.clear();
-            }
+            self.submit_jump_input(now);
         }
 
         // Live Speech-to-Text & Auto-Advance Console Card.
@@ -3131,13 +3182,20 @@ impl Presenter {
                 }
             }
 
-            // 2. Service Passage Queue & YouVersion Cache Preload
+            // 2. Persisted Service Playlist (& contextual online cache preload)
+            let is_online = library
+                .get(&settings.translation)
+                .is_some_and(|e| matches!(e.kind, EntryKind::Online(_)));
             ui.add_space(6.0);
             let (qh, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
             ui.painter().text(
                 pos2(qh.left() + 12.0, qh.center().y),
                 Align2::LEFT_CENTER,
-                "SERMON PASSAGES (PRELOAD CACHE)",
+                if is_online {
+                    "SERVICE PLAYLIST (PRELOAD CACHE)"
+                } else {
+                    "SERVICE PLAYLIST"
+                },
                 theme::ui_bold(10.5),
                 p.ink_3,
             );
@@ -3166,18 +3224,31 @@ impl Presenter {
             }
 
             let (act_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-            let (pr_r, pre_resp) = Button::new(Kind::Primary, "Preload Cache")
-                .small()
-                .enabled(!self.service_queue.is_empty() || self.main_text.is_some())
-                .show_left(ui, p, act_row.left() + 10.0, act_row.center().y, Id::unique("op-svc-preload"));
-            if pre_resp.clicked() {
-                self.preload_service_queue(library, &settings.translation);
+            let mut ax = act_row.left() + 10.0;
+            if is_online {
+                let (pr_r, pre_resp) = Button::new(Kind::Primary, "Preload Cache")
+                    .small()
+                    .enabled(!self.service_queue.is_empty() || self.main_text.is_some())
+                    .show_left(ui, p, ax, act_row.center().y, Id::unique("op-svc-preload"));
+                if pre_resp.clicked() {
+                    self.preload_service_queue(library, &settings.translation);
+                }
+                ax = pr_r.right() + 6.0;
             }
-            let (_, qcur_resp) = Button::new(Kind::Ghost, "+ Current Verse")
+            let (_, qcur_resp) = Button::new(Kind::Secondary, "+ Current Verse")
                 .small()
-                .show_left(ui, p, pr_r.right() + 6.0, act_row.center().y, Id::unique("op-svc-add-cur"));
+                .show_left(ui, p, ax, act_row.center().y, Id::unique("op-svc-add-cur"));
             if qcur_resp.clicked() && !self.service_queue.contains(&self.verse) {
                 self.service_queue.push(self.verse);
+            }
+            if !self.service_queue.is_empty() {
+                let (_, clr_resp) = Button::new(Kind::Ghost, "Clear")
+                    .small()
+                    .show_right(ui, p, act_row.right() - 10.0, act_row.center().y, Id::unique("op-svc-clear"));
+                if clr_resp.clicked() {
+                    self.service_queue.clear();
+                    self.preload_notice = None;
+                }
             }
 
             if let Some(notice) = &self.preload_notice {
@@ -3191,10 +3262,14 @@ impl Presenter {
                 );
             }
 
+            let preview_tr = local_index_translation(library, &settings.translation);
             let mut remove_idx = None;
+            let mut move_up_idx = None;
+            let mut move_down_idx = None;
             let queue_copy = self.service_queue.clone();
+            let q_len = queue_copy.len();
             for (i, vref) in queue_copy.iter().enumerate() {
-                let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
                 let card = row_r.shrink2(vec2(10.0, 2.0));
                 let is_live = *vref == self.verse;
                 ui.painter().rect_filled(
@@ -3208,24 +3283,77 @@ impl Presenter {
                         p.sidebar
                     },
                 );
-                ui.painter().text(
-                    pos2(card.left() + 12.0, card.center().y),
-                    Align2::LEFT_CENTER,
-                    format_vref(*vref),
-                    if is_live { theme::ui_semibold(13.0) } else { theme::ui_medium(13.0) },
-                    if is_live { p.accent } else { p.ink },
-                );
-                let (_, del_resp) = Button::new(Kind::Ghost, "×")
+                if is_live {
+                    ui.painter().rect_stroke(card, 7.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                }
+                let (del_r, del_resp) = Button::new(Kind::Ghost, "×")
                     .small()
                     .show_right(ui, p, card.right() - 4.0, card.center().y, Id::unique(("op-svc-del", i)));
+                let dn_rect = Rect::from_center_size(pos2(del_r.left() - 12.0, card.center().y), vec2(20.0, 22.0));
+                let up_rect = Rect::from_center_size(pos2(dn_rect.left() - 12.0, card.center().y), vec2(20.0, 22.0));
+                let can_up = i > 0;
+                let can_dn = i + 1 < q_len;
+                let up_resp = ui.interact(up_rect, Id::unique(("op-svc-up", i)), Sense::click());
+                if can_up && up_resp.hovered() {
+                    ui.painter().rect_filled(up_rect, 5.0, p.fill);
+                }
+                icons::chevron_up(
+                    ui.painter(),
+                    Rect::from_center_size(up_rect.center(), vec2(12.0, 12.0)),
+                    if can_up { p.ink_2 } else { p.ink_3.gamma_multiply(0.35) },
+                );
+                let dn_resp = ui.interact(dn_rect, Id::unique(("op-svc-dn", i)), Sense::click());
+                if can_dn && dn_resp.hovered() {
+                    ui.painter().rect_filled(dn_rect, 5.0, p.fill);
+                }
+                icons::chevron_down(
+                    ui.painter(),
+                    Rect::from_center_size(dn_rect.center(), vec2(12.0, 12.0)),
+                    if can_dn { p.ink_2 } else { p.ink_3.gamma_multiply(0.35) },
+                );
+
+                let text_w = (up_rect.left() - card.left() - 18.0).max(60.0);
+                let ref_lbl = if is_live {
+                    format!("{} · LIVE", format_vref(*vref))
+                } else {
+                    format_vref(*vref)
+                };
+                ui.painter().text(
+                    pos2(card.left() + 12.0, card.top() + 15.0),
+                    Align2::LEFT_CENTER,
+                    ref_lbl,
+                    if is_live { theme::ui_semibold(12.5) } else { theme::ui_medium(12.5) },
+                    if is_live { p.accent } else { p.ink },
+                );
+                let snippet = preview_tr
+                    .as_ref()
+                    .and_then(|t| t.find(*vref).map(|v| v.plain_text()))
+                    .unwrap_or_else(|| "Click to project live".into());
+                let snip_elided = crate::pages::elide(ui.painter(), &snippet, &text::SMALL.font(), text_w);
+                ui.painter().text(
+                    pos2(card.left() + 12.0, card.bottom() - 13.0),
+                    Align2::LEFT_CENTER,
+                    snip_elided,
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
+
                 if del_resp.clicked() {
                     remove_idx = Some(i);
+                } else if can_up && up_resp.clicked() {
+                    move_up_idx = Some(i);
+                } else if can_dn && dn_resp.clicked() {
+                    move_down_idx = Some(i);
                 } else if resp.clicked() {
                     self.set_verse(*vref, now);
                 }
             }
             if let Some(idx) = remove_idx {
                 self.service_queue.remove(idx);
+            } else if let Some(idx) = move_up_idx {
+                self.service_queue.swap(idx - 1, idx);
+            } else if let Some(idx) = move_down_idx {
+                self.service_queue.swap(idx, idx + 1);
             }
 
             // 3. Recent Passage History Stack
@@ -3564,6 +3692,38 @@ impl Presenter {
 
         let row2_y = rect.top() + 46.0;
 
+        // Actionable OS Permission / Audio Error Banner inside Operator Console.
+        if let SttStatus::Error(err_msg) = stt.status.clone() {
+            let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 36.0));
+            ui.painter().rect_filled(bar, 8.0, p.accent_soft);
+            ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×")
+                .small()
+                .show_right(ui, p, bar.right() - 6.0, bar.center().y, Id::unique("op-stt-err-dismiss"));
+            let (sys_r, sys_resp) = Button::new(Kind::Primary, "Open System Settings")
+                .small()
+                .show_right(ui, p, dis_r.left() - 6.0, bar.center().y, Id::unique("op-stt-err-settings"));
+            let msg_elided = crate::pages::elide(
+                ui.painter(),
+                &err_msg,
+                &text::SMALL.font(),
+                (sys_r.left() - bar.left() - 18.0).max(60.0),
+            );
+            ui.painter().text(
+                pos2(bar.left() + 10.0, bar.center().y),
+                Align2::LEFT_CENTER,
+                msg_elided,
+                text::SMALL.font(),
+                p.ink,
+            );
+            if sys_resp.clicked() {
+                crate::stt::open_os_audio_privacy_settings(settings.stt_source_mode, &err_msg);
+            } else if dis_resp.clicked() {
+                stt.status = SttStatus::Idle;
+            }
+            return;
+        }
+
         // Live download progress bar.
         if let Some(dl) = &stt.download {
             let summary = dl.summary();
@@ -3805,6 +3965,22 @@ impl Presenter {
             text::SMALL.font(),
             p.ink_2,
         );
+        // Semantic Paraphrase Engine compact status / 1-click install chip on the right.
+        if stt.semantic.is_ready() {
+            let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Semantic AI");
+            widgets::badge(ui.painter(), p, right - w, row2_y + 8.0, widgets::BadgeKind::Success, "Semantic AI");
+        } else if stt.semantic.is_busy() {
+            let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Accent, "Semantic…");
+            widgets::badge(ui.painter(), p, right - w, row2_y + 8.0, widgets::BadgeKind::Accent, "Semantic…");
+        } else if !semantic::is_model_installed(library.data_dir()) {
+            let (_, sem_resp) = Button::new(Kind::Ghost, "+ Semantic (~23 MB)")
+                .small()
+                .show_right(ui, p, right, row2_y + 8.0, Id::unique("op-stt-sem-install"));
+            if sem_resp.clicked() {
+                let wake_sem = ctx.clone();
+                stt.semantic.start_install(library.data_dir().to_path_buf(), move || wake_sem.request_repaint());
+            }
+        }
 
         let transcript_line = if !self.last_transcript.is_empty() {
             format!("Heard: \"{}\"", self.last_transcript)
@@ -3827,6 +4003,31 @@ impl Presenter {
             p.ink_3,
         );
     }
+}
+
+/// Renders a high-contrast warm-red recording status pill (`• REC HH:MM:SS`) so active sermon
+/// recording is visually unmistakable from LIVE and Listen states.
+fn show_recording_pill_left(
+    ui: &mut Ui,
+    left: f32,
+    cy: f32,
+    label: &str,
+    id: Id,
+) -> (Rect, egui::Response) {
+    let font = theme::ui_semibold(12.0);
+    let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let w = (g.size().x + 20.0).ceil();
+    let h = 26.0;
+    let rect = Rect::from_min_size(pos2(left, cy - h * 0.5), vec2(w, h));
+    let resp = ui.interact(rect, id, Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(0xB3, 0x2F, 0x2A)
+    } else {
+        Color32::from_rgb(0xCC, 0x39, 0x33)
+    };
+    ui.painter().rect_filled(rect, 7.0, bg);
+    ui.painter().galley(pos2(rect.left() + 10.0, rect.center().y - g.size().y * 0.5), g, Color32::WHITE);
+    (rect, resp)
 }
 
 fn plain_verse_text(v: &ResolvedVerse) -> String {
@@ -5129,5 +5330,39 @@ mod tests {
         // Single-screen with no recording exits immediately on Esc!
         p.projector_window = false;
         assert!(p.handle_escape_layer(false));
+    }
+
+    #[test]
+    fn p1_persisted_service_playlist_and_jump_to_search_fallback() {
+        let mut settings = Settings::default();
+        let mut p = Presenter::from_settings(&settings);
+        let john3_16 = VerseRef::new(BookId(42), 3, 16);
+        let rom8_28 = VerseRef::new(BookId(44), 8, 28);
+        let ps23_1 = VerseRef::new(BookId(18), 23, 1);
+
+        // 1. Add passages + pin main text -> sync -> JSON round-trip -> rehydrate!
+        p.set_verse(john3_16, 1.0);
+        p.pin_main_text();
+        p.add_service_passages("Rom 8:28, Ps 23:1");
+        p.sync_to_settings(&mut settings);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let reloaded: Settings = serde_json::from_str(&json).unwrap();
+        let p2 = Presenter::from_settings(&reloaded);
+        assert_eq!(p2.main_text, Some(john3_16));
+        assert_eq!(p2.service_queue, vec![rom8_28, ps23_1]);
+
+        // 2. Unified Quick Jump: valid ref jumps live; keyword/typo falls back to Search tab!
+        p.jump_input = "Romans 8:28".into();
+        assert!(p.submit_jump_input(2.0), "valid reference should jump live");
+        assert_eq!(p.verse, rom8_28);
+        assert!(p.jump_input.is_empty());
+
+        p.operator_tab = OperatorTab::Chapter;
+        p.jump_input = "good shepherd".into();
+        assert!(!p.submit_jump_input(3.0), "keyword should fall back to Search tab");
+        assert_eq!(p.operator_tab, OperatorTab::Search);
+        assert_eq!(p.search_input, "good shepherd");
+        assert!(p.jump_input.is_empty());
     }
 }

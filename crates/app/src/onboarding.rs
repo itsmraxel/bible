@@ -14,7 +14,7 @@ use bible_core::library::Library;
 use bible_core::model::MarkKind;
 use bible_core::{BookId, VerseRef, bundled};
 
-use crate::actions::Action;
+use crate::actions::{Action, SettingsTab};
 use crate::app::Settings;
 use crate::icons;
 use crate::stt::SttController;
@@ -103,17 +103,21 @@ impl Onboarding {
         match self.step {
             0 => {
                 self.welcome(ui, p, full, library, settings, actions);
-                let hint = "Have a YouVersion API key or licensed translation? You can add it anytime in Settings.";
+                let hint = "Have a YouVersion API key or licensed translation?";
                 let cy = footer.center().y;
                 let icon = Rect::from_center_size(pos2(footer.left() + 32.0 + 8.0, cy), vec2(16.0, 16.0));
                 icons::heavy(|| icons::download(ui.painter(), icon, p.ink_2));
-                ui.painter().text(
-                    pos2(icon.right() + 8.0, cy),
-                    Align2::LEFT_CENTER,
-                    hint,
-                    text::SMALL.font(),
-                    p.ink_2,
-                );
+                let hg = ui.painter().layout_no_wrap(hint.into(), text::SMALL.font(), p.ink_2);
+                let hx = icon.right() + 8.0;
+                ui.painter().galley(pos2(hx, cy - hg.size().y * 0.5), hg.clone(), p.ink_2);
+                let (_, yv_resp) = Button::new(Kind::Secondary, "Set up YouVersion…")
+                    .small()
+                    .show_left(ui, p, hx + hg.size().x + 10.0, cy, ui.scope_id().with("onb-youversion"));
+                if yv_resp.clicked() {
+                    self.step = 3;
+                    actions.push(Action::OpenSettings(SettingsTab::Translations));
+                    return true;
+                }
             }
             1 => {
                 self.appearance(ui, p, full, settings, actions);
@@ -448,8 +452,6 @@ impl Onboarding {
         let left = cx - total_w / 2.0;
         let card_top = top + 186.0;
 
-        let mut single_download: Option<SttModelId> = None;
-
         for (i, model) in SttModelId::ALL.into_iter().enumerate() {
             let card = Rect::from_min_size(pos2(left + i as f32 * (card_w + gap), card_top), vec2(card_w, card_h));
             let installed = stt_models::is_installed(&data_dir, model);
@@ -562,17 +564,16 @@ impl Onboarding {
                         p.accent,
                     );
                 }
+            } else if checked {
+                widgets::badge(&painter, p, x, btn_y, widgets::BadgeKind::Accent, "Selected");
             } else {
-                let (_, dl_resp) = Button::new(Kind::Secondary, "Download Now")
-                    .small()
-                    .show_left(ui, p, x, btn_y, ui.scope_id().with(("onb-dl-one", i)));
-                if dl_resp.clicked() {
-                    if !self.selected_models.contains(&model) {
-                        self.selected_models.push(model);
-                    }
-                    settings.stt_model = model;
-                    single_download = Some(model);
-                }
+                painter.text(
+                    pos2(x, btn_y),
+                    Align2::LEFT_CENTER,
+                    "Click to select",
+                    text::SMALL.font(),
+                    p.ink_3,
+                );
             }
 
             if resp.clicked() {
@@ -585,11 +586,6 @@ impl Onboarding {
                     }
                 }
             }
-        }
-
-        if let Some(model) = single_download {
-            let wake_ctx = ctx.clone();
-            stt.start_download(data_dir.clone(), model, move || wake_ctx.request_repaint());
         }
 
         // Batch "Download Selected" button row below the cards
@@ -611,27 +607,32 @@ impl Onboarding {
             self.include_semantic = !self.include_semantic;
         }
 
+        let needs_semantic = self.include_semantic && !sem_installed && !stt.semantic.is_busy();
         let action_y = card_top + card_h + 54.0;
-        if !to_download.is_empty() {
-            let total_mb: u64 = to_download.iter().map(|m| m.approx_size_mb()).sum();
-            let label = if to_download.len() == 1 {
-                format!("Download {} (~{} MB)", to_download[0].short_label(), total_mb)
-            } else {
-                format!("Download {} Selected Models (~{} MB)", to_download.len(), total_mb)
+        if !to_download.is_empty() || needs_semantic {
+            let total_mb = selected_download_mb(&to_download, needs_semantic);
+            let label = match (to_download.len(), needs_semantic) {
+                (0, true) => format!("Download Semantic Engine (~{total_mb} MB)"),
+                (1, true) => format!("Download {} + Semantic (~{total_mb} MB)", to_download[0].short_label()),
+                (1, false) => format!("Download {} (~{total_mb} MB)", to_download[0].short_label()),
+                (n, true) => format!("Download {n} Models + Semantic (~{total_mb} MB)"),
+                (n, false) => format!("Download {n} Selected Models (~{total_mb} MB)"),
             };
             let w = widgets::primary_button_width(ui, &label, false);
             let r = Rect::from_center_size(pos2(cx, action_y), vec2(w, 34.0));
             if widgets::primary_button(ui, p, r, &label, None, ui.scope_id().with("onb-dl-selected")).clicked() {
-                if let Some(&first) = to_download.first() {
-                    settings.stt_model = first;
+                if !to_download.is_empty() {
+                    if let Some(&first) = to_download.first() {
+                        settings.stt_model = first;
+                    }
+                    let wake_ctx = ctx.clone();
+                    stt.enqueue_downloads(
+                        data_dir.clone(),
+                        &to_download,
+                        Arc::new(move || wake_ctx.request_repaint()),
+                    );
                 }
-                let wake_ctx = ctx.clone();
-                stt.enqueue_downloads(
-                    data_dir.clone(),
-                    &to_download,
-                    Arc::new(move || wake_ctx.request_repaint()),
-                );
-                if self.include_semantic && !crate::semantic::is_model_installed(&data_dir) && !stt.semantic.is_busy() {
+                if needs_semantic {
                     let wake_sem = ctx.clone();
                     stt.semantic.start_install(data_dir.clone(), move || wake_sem.request_repaint());
                 }
@@ -872,5 +873,26 @@ mod tests {
         assert_eq!(o.selected_models, vec![SttModelId::ParakeetV3Int8, SttModelId::MoonshineTiny]);
         o.toggle_model(SttModelId::ParakeetV3Int8);
         assert_eq!(o.selected_models, vec![SttModelId::MoonshineTiny]);
+    }
+}
+
+/// Total estimated download size in MB for the selected speech models plus the optional
+/// offline Semantic Paraphrase Engine (~23 MB).
+pub fn selected_download_mb(models: &[SttModelId], include_semantic: bool) -> u64 {
+    let speech_mb: u64 = models.iter().map(|m| m.approx_size_mb()).sum();
+    speech_mb + if include_semantic { crate::semantic::SEMANTIC_MODEL_SIZE_MB } else { 0 }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::selected_download_mb;
+    use crate::stt::models::SttModelId;
+
+    #[test]
+    fn selected_download_mb_includes_semantic_when_checked() {
+        let single = selected_download_mb(&[SttModelId::ParakeetV3Int8], false);
+        let with_sem = selected_download_mb(&[SttModelId::ParakeetV3Int8], true);
+        assert_eq!(with_sem, single + crate::semantic::SEMANTIC_MODEL_SIZE_MB);
+        assert_eq!(selected_download_mb(&[], true), crate::semantic::SEMANTIC_MODEL_SIZE_MB);
     }
 }

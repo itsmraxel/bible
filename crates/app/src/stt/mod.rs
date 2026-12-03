@@ -60,6 +60,8 @@ pub struct SttController {
     capture: Option<AudioCapture>,
     /// True if `capture` was started solely for sermon recording (no live STT worker running).
     capture_only_for_recording: bool,
+    /// True if `capture` was started solely for Settings pre-flight audio level testing.
+    capture_only_for_test: bool,
     recorder_sink: RecorderSink,
     recorder: Option<SermonRecorder>,
     batch: Option<BatchTranscriber>,
@@ -88,6 +90,7 @@ impl Default for SttController {
         Self {
             capture: None,
             capture_only_for_recording: false,
+            capture_only_for_test: false,
             recorder_sink: Arc::new(Mutex::new(None)),
             recorder: None,
             batch: None,
@@ -154,9 +157,55 @@ impl SttController {
         }
     }
 
+    /// True while Settings pre-flight mic / system-audio level check is running.
+    pub fn is_testing_audio(&self) -> bool {
+        self.capture_only_for_test && self.capture.is_some()
+    }
+
+    /// Starts a lightweight pre-flight audio level check (no ONNX model needed) so users can
+    /// verify microphone or system-audio permissions & input levels in Settings before a service.
+    pub fn start_audio_test(
+        &mut self,
+        source_mode: AudioSourceMode,
+        preferred_device: Option<&str>,
+    ) {
+        if self.is_active() || self.is_recording() {
+            return;
+        }
+        self.stop_audio_test();
+        self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        match AudioCapture::start(
+            source_mode,
+            preferred_device,
+            None,
+            self.recorder_sink.clone(),
+            self.rms_bits.clone(),
+        ) {
+            Ok(c) => {
+                self.capture = Some(c);
+                self.capture_only_for_test = true;
+                if matches!(self.status, SttStatus::Error(_)) {
+                    self.status = SttStatus::Idle;
+                }
+            }
+            Err(e) => {
+                self.status = SttStatus::Error(format!("Audio check failed: {e}"));
+            }
+        }
+    }
+
+    /// Stops the pre-flight Settings audio level test stream (leaves live STT/recording untouched).
+    pub fn stop_audio_test(&mut self) {
+        if self.capture_only_for_test {
+            self.capture = None;
+            self.capture_only_for_test = false;
+            self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     /// Smoothed live audio RMS amplitude in `[0.0, 1.0]`.
     pub fn level(&self) -> f32 {
-        if !self.is_active() && !self.is_recording() {
+        if !self.is_active() && !self.is_recording() && !self.capture_only_for_test {
             return 0.0;
         }
         f32::from_bits(self.rms_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
@@ -209,6 +258,7 @@ impl SttController {
         preferred_device: Option<&str>,
         wake: impl Fn() + Send + 'static,
     ) {
+        self.stop_audio_test();
         self.stop_stt_only();
 
         let Some(model) = models::first_installed(data_dir, preferred_model) else {
@@ -274,6 +324,7 @@ impl SttController {
         if self.recorder.is_some() {
             return;
         }
+        self.stop_audio_test();
         match SermonRecorder::start(data_dir, &self.recorder_sink) {
             Ok(rec) => {
                 let dir_name = rec
@@ -400,6 +451,7 @@ impl SttController {
     pub fn stop(&mut self) {
         self.capture = None;
         self.capture_only_for_recording = false;
+        self.capture_only_for_test = false;
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -576,5 +628,37 @@ impl SttController {
         }
 
         transcripts
+    }
+}
+
+/// Opens the operating system's Microphone or Screen & System Audio Recording privacy settings
+/// pane so the user can grant permissions in 1 click when audio capture fails.
+pub fn open_os_audio_privacy_settings(source_mode: AudioSourceMode, error_msg: &str) {
+    let lower = error_msg.to_lowercase();
+    let wants_screen_audio = (source_mode != AudioSourceMode::Microphone
+        || lower.contains("screen")
+        || lower.contains("system audio")
+        || lower.contains("tap")
+        || lower.contains("loopback"))
+        && !lower.contains("microphone");
+
+    #[cfg(target_os = "macos")]
+    {
+        let url = if wants_screen_audio {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        } else {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        };
+        crate::app::open_url(url);
+    }
+    #[cfg(windows)]
+    {
+        let _ = wants_screen_audio;
+        crate::app::open_url("ms-settings:privacy-microphone");
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = wants_screen_audio;
+        let _ = std::process::Command::new("gnome-control-center").arg("sound").spawn();
     }
 }

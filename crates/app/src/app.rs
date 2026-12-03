@@ -80,6 +80,37 @@ pub struct Settings {
     pub stt_auto_advance: bool,
     #[serde(default)]
     pub stt_paraphrase_mode: crate::presenter::ParaphraseMode,
+    /// Remember whether Presentation Mode prefers Dual-Screen Operator + Projector (`true`)
+    /// or Single Screen (`false`).
+    #[serde(default)]
+    pub presenter_projector_mode: bool,
+    /// Persisted pinned Main Sermon Text in Presentation Mode.
+    #[serde(default)]
+    pub presenter_main_text: Option<SavedVerse>,
+    /// Persisted Service Playlist / Sermon Passages queue in Presentation Mode.
+    #[serde(default)]
+    pub presenter_service_queue: Vec<SavedVerse>,
+}
+
+/// Serde-friendly persisted verse reference `(book, chapter, verse)` for Presentation Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVerse {
+    pub book: u8,
+    pub chapter: u8,
+    pub verse: u8,
+}
+
+impl From<VerseRef> for SavedVerse {
+    fn from(v: VerseRef) -> Self {
+        Self { book: v.book.0, chapter: v.chapter, verse: v.verse }
+    }
+}
+
+impl SavedVerse {
+    pub fn to_verse_ref(self) -> Option<VerseRef> {
+        let ch = ChapterIdx::new(BookId(self.book), self.chapter)?;
+        Some(VerseRef::new(ch.book(), ch.chapter(), self.verse.max(1)))
+    }
 }
 
 fn yes() -> bool {
@@ -123,6 +154,9 @@ impl Default for Settings {
             stt_auto_jump: true,
             stt_auto_advance: true,
             stt_paraphrase_mode: crate::presenter::ParaphraseMode::AutoSmart,
+            presenter_projector_mode: false,
+            presenter_main_text: None,
+            presenter_service_queue: Vec::new(),
         }
     }
 }
@@ -501,7 +535,7 @@ impl BibleApp {
             compare: None,
             reminded: None,
             focus: false,
-            presenter: crate::presenter::Presenter::default(),
+            presenter: crate::presenter::Presenter::from_settings(&settings),
             stt: crate::stt::SttController::default(),
             focus_reveal: false,
             backup_checked: None,
@@ -1163,7 +1197,7 @@ impl BibleApp {
                             let (ch, v) = self.here();
                             VerseRef::new(ch.book(), ch.chapter(), v.max(1))
                         });
-                    self.presenter.enter(ctx, target);
+                    self.presenter.enter_mode(ctx, target, self.settings.presenter_projector_mode);
                 }
             }
             Action::ToggleProjectorWindow => {
@@ -1180,9 +1214,10 @@ impl BibleApp {
                     self.presenter.set_verse(target, ctx.input(|i| i.time));
                 }
                 self.presenter.toggle_projector_window(ctx);
+                self.settings.presenter_projector_mode = self.presenter.projector_window;
             }
             Action::PresentVerse(v) => {
-                self.presenter.enter(ctx, v);
+                self.presenter.enter_mode(ctx, v, self.settings.presenter_projector_mode);
             }
             Action::SetAccent(a) => {
                 self.settings.accent = a;
@@ -1373,6 +1408,7 @@ impl BibleApp {
             "update-about" => crate::updater::demo(arg, false),
             "settings" => actions.push(Action::OpenSettings(match arg {
                 "translations" => SettingsTab::Translations,
+                "presentation" | "present" | "speech" => SettingsTab::Presentation,
                 "data" => SettingsTab::Data,
                 "appearance" => SettingsTab::Appearance,
                 "shortcuts" => SettingsTab::Shortcuts,
@@ -1416,6 +1452,13 @@ impl BibleApp {
             }
             "op-tab" => {
                 self.presenter.set_operator_tab(arg);
+            }
+            "service-queue" => {
+                self.presenter.add_service_passages(arg);
+                self.presenter.sync_to_settings(&mut self.settings);
+            }
+            "stt-error" => {
+                self.stt.status = crate::stt::engine::SttStatus::Error(arg.to_string());
             }
             _ => eprintln!("BIBLE_RS_DEMO: unknown step {step:?}"),
         }
@@ -2762,6 +2805,7 @@ impl eframe::App for BibleApp {
             egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 self.presenter.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions);
             });
+            self.presenter.sync_to_settings(&mut self.settings);
             self.end_frame(&ctx, frame, frame_start, actions);
             return;
         }
