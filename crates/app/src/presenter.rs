@@ -521,10 +521,11 @@ impl Presenter {
     pub fn process_transcript(
         &mut self,
         library: &Library,
-        settings: &Settings,
+        settings: &mut Settings,
         text: &str,
         is_final: bool,
         now: f64,
+        actions: &mut Vec<Action>,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -582,6 +583,81 @@ impl Presenter {
                     }
                     return;
                 }
+                SpokenIntent::PreviousPassage => {
+                    if self.go_back_history(now) {
+                        self.rolling_words.clear();
+                        self.pending_jump = None;
+                        self.live_status = Some(format!("Returned → {}", format_vref(self.verse)));
+                    }
+                    return;
+                }
+                SpokenIntent::MainText => {
+                    if self.return_to_main_text(now) {
+                        self.rolling_words.clear();
+                        self.pending_jump = None;
+                        self.live_status = Some(format!("Main text → {}", format_vref(self.verse)));
+                    }
+                    return;
+                }
+                SpokenIntent::ReturnToBook(book) => {
+                    // Prefer the most recent history/main-text verse in that book, otherwise book 1:1.
+                    let target = self
+                        .verse_history
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|v| v.book == book)
+                        .or_else(|| self.main_text.filter(|v| v.book == book))
+                        .unwrap_or_else(|| VerseRef::new(book, 1, 1));
+                    self.set_verse_dir(target, -0.8, now);
+                    self.rolling_words.clear();
+                    self.pending_jump = None;
+                    self.live_status = Some(format!("Back to {}", format_vref(target)));
+                    return;
+                }
+                SpokenIntent::ChapterStart => {
+                    let target = VerseRef::new(self.verse.book, self.verse.chapter, 1);
+                    self.set_verse_dir(target, -1.0, now);
+                    self.rolling_words.clear();
+                    self.pending_jump = None;
+                    self.live_status = Some(format!("From top → {}", format_vref(target)));
+                    return;
+                }
+                SpokenIntent::HoldVerse => {
+                    self.advance_locked = true;
+                    self.rolling_words.clear();
+                    self.live_status = Some(format!("Holding on {} (auto-advance paused)", format_vref(self.verse)));
+                    return;
+                }
+                SpokenIntent::ResumeReading => {
+                    self.advance_locked = false;
+                    self.rolling_words.clear();
+                    self.live_status = Some("Auto-advance resumed".into());
+                    return;
+                }
+                SpokenIntent::BlankScreen(blank) => {
+                    self.blackout = blank;
+                    self.rolling_words.clear();
+                    self.live_status = Some(if blank { "Screen blanked".into() } else { "Screen restored".into() });
+                    return;
+                }
+                SpokenIntent::SwitchTranslation(code) => {
+                    let wanted = code.to_lowercase();
+                    if let Some(entry) = library.entries().iter().find(|e| {
+                        e.meta.id.eq_ignore_ascii_case(&wanted)
+                            || e.meta.abbrev.eq_ignore_ascii_case(&wanted)
+                    }) {
+                        let id = entry.meta.id.clone();
+                        let abbrev = entry.meta.abbrev.clone();
+                        settings.translation = id.clone();
+                        actions.push(Action::SetTranslation(id));
+                        self.rolling_words.clear();
+                        self.live_status = Some(format!("Switched translation → {abbrev}"));
+                    } else {
+                        self.live_status = Some(format!("Translation '{}' not installed yet", wanted.to_uppercase()));
+                    }
+                    return;
+                }
                 SpokenIntent::Reference { reference, confidence, .. } => {
                     let target = VerseRef::new(reference.book, reference.chapter, reference.verse.unwrap_or(1));
                     let duplicate = self
@@ -636,15 +712,17 @@ impl Presenter {
             }
         }
 
-        // 3. Spoken quote matching on finalized utterances when speaker isn't actively reading the
-        //    current verse (uses active local translation or bundled fallback so it works even with
-        //    online YouVersion translations!).
+        // 3. Spoken quote & paraphrase matching on finalized utterances when speaker isn't actively
+        //    reading the current verse (searches multiple local translations so modern paraphrases
+        //    and classic quotes both work even when an online YouVersion translation is on stage!).
         if is_final && self.tracker.progress() < 0.35 {
+            let window = self.rolling_words.join(" ");
+            let mut matched_exact = false;
             if let Some(t) = local_index_translation(library, &settings.translation) {
-                let window = self.rolling_words.join(" ");
                 if let Some(SpokenIntent::Quote { verse, confidence, .. }) =
                     speech_match::match_spoken_quote(&t, &window, Some(self.verse))
                 {
+                    matched_exact = true;
                     let duplicate = self
                         .last_spoken_jump
                         .is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
@@ -665,6 +743,26 @@ impl Presenter {
                             });
                         }
                     }
+                }
+            }
+
+            // Always compute Top-3 paraphrase suggestions for the Operator Console Search tab
+            // (never auto-jumping blindly on paraphrases — 1-click Go Live for the operator!).
+            let locals = local_paraphrase_translations(library, &settings.translation);
+            if !locals.is_empty() {
+                let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
+                let sugs = speech_match::suggest_verses(&refs, &window, Some(self.verse), 3);
+                if !sugs.is_empty() {
+                    self.voice_suggestions = sugs
+                        .into_iter()
+                        .map(|s| VoiceSuggestion {
+                            vref: s.verse,
+                            label: format_vref(s.verse),
+                            snippet: truncate_utf8(&s.snippet, 125),
+                            score: s.score,
+                            source: if matched_exact { "Quote" } else { "Paraphrase" },
+                        })
+                        .collect();
                 }
             }
         }
@@ -713,11 +811,13 @@ impl Presenter {
         let transcripts = stt.poll();
         let mut verse_changed = false;
         let before = self.verse;
+        let mut trans_before = settings.translation.clone();
         for (text, is_final) in transcripts {
-            self.process_transcript(library, settings, &text, is_final, now);
-            if self.verse != before {
+            self.process_transcript(library, settings, &text, is_final, now, actions);
+            if self.verse != before || settings.translation != trans_before {
                 verse_changed = true;
-                let updated = self.resolve(library, &translation_id);
+                trans_before = settings.translation.clone();
+                let updated = self.resolve(library, &settings.translation);
                 sync_tracker(&mut self.tracker, &updated);
                 content = updated;
             }
@@ -1948,14 +2048,50 @@ impl Presenter {
                         p.ink_3,
                     );
                     if hits.is_empty() && parsed_ref.is_none() {
-                        let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
-                        ui.painter().text(
-                            er.center(),
-                            Align2::CENTER_CENTER,
-                            "No exact word matches — try shorter keywords.",
-                            text::SMALL.font(),
-                            p.ink_3,
-                        );
+                        let locals = local_paraphrase_translations(library, &settings.translation);
+                        let refs: Vec<&Translation> = locals.iter().map(|tr| tr.as_ref()).collect();
+                        let para = speech_match::suggest_verses(&refs, &query_str, Some(self.verse), 5);
+                        if para.is_empty() {
+                            let (er, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                            ui.painter().text(
+                                er.center(),
+                                Align2::CENTER_CENTER,
+                                "No matches — try different keywords or a paraphrase.",
+                                text::SMALL.font(),
+                                p.ink_3,
+                            );
+                        } else {
+                            let (ph, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                            ui.painter().text(
+                                pos2(ph.left() + 12.0, ph.center().y),
+                                Align2::LEFT_CENTER,
+                                "PARAPHRASE / CONCEPT MATCHES",
+                                theme::ui_bold(10.5),
+                                p.accent,
+                            );
+                            for (i, sug) in para.iter().enumerate() {
+                                let label = format_vref(sug.verse);
+                                let snippet = truncate_utf8(&sug.snippet, 120);
+                                if let Some(action) = paint_verse_action_card(
+                                    ui,
+                                    p,
+                                    &label,
+                                    &format!("{} · {:.0}%", sug.translation_abbrev, sug.score * 100.0),
+                                    &snippet,
+                                    self.verse == sug.verse,
+                                    Id::unique(("op-para-hit", i)),
+                                ) {
+                                    match action {
+                                        CardAction::GoLive => self.set_verse(sug.verse, now),
+                                        CardAction::Queue => {
+                                            if !self.service_queue.contains(&sug.verse) {
+                                                self.service_queue.push(sug.verse);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     for (i, &idx) in hits.iter().take(40).enumerate() {
                         if let Some(v) = t.verse_view(idx) {
@@ -2465,6 +2601,30 @@ fn local_index_translation(library: &Library, active_id: &str) -> Option<Arc<Tra
         }
     }
     None
+}
+
+fn local_paraphrase_translations(library: &Library, active_id: &str) -> Vec<Arc<Translation>> {
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(entry) = library.get(active_id)
+        && !matches!(entry.kind, EntryKind::Online(_))
+    {
+        ids.push(active_id);
+    }
+    for fallback in ["bsb", "web", "kjv"] {
+        if !ids.contains(&fallback) {
+            ids.push(fallback);
+        }
+    }
+    let mut out = Vec::new();
+    for id in ids {
+        if let Ok(t) = library.load(id) {
+            out.push(t);
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn format_vref(vref: VerseRef) -> String {
@@ -3317,25 +3477,77 @@ mod tests {
         settings.stt_auto_advance = true;
 
         let mut p = Presenter::default();
+        let mut actions = Vec::new();
         // 1. Spoken accented reference jumps immediately when auto-jump is on.
-        p.process_transcript(&lib, &settings, "let us open to salm twenty three verse one", true, 1.0);
+        p.process_transcript(&lib, &mut settings, "let us open to salm twenty three verse one", true, 1.0, &mut actions);
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
 
         // 2. Speaker reads the first half of Psalm 23:1 -> stays on 23:1 while tracking progress.
-        p.process_transcript(&lib, &settings, "the lord is my shepherd", false, 2.0);
+        p.process_transcript(&lib, &mut settings, "the lord is my shepherd", false, 2.0, &mut actions);
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
         assert!(p.tracker.progress() > 0.4);
 
         // Speaker finishes 23:1 and starts reading the faded preview of 23:2 -> seamlessly advances to 23:2!
-        p.process_transcript(&lib, &settings, "i shall not want he maketh me to lie down", false, 3.5);
+        p.process_transcript(&lib, &mut settings, "i shall not want he maketh me to lie down", false, 3.5, &mut actions);
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
 
         // 3. When auto-jump is off (Confirm mode), a spoken reference queues a PendingJump banner instead of jumping.
         settings.stt_auto_jump = false;
-        p.process_transcript(&lib, &settings, "turn to romans chapter eight verse twenty eight", true, 6.0);
+        p.process_transcript(&lib, &mut settings, "turn to romans chapter eight verse twenty eight", true, 6.0, &mut actions);
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
         let pending = p.pending_jump.as_ref().expect("expected confirmation banner");
         assert_eq!(pending.vref, VerseRef::new(BookId(44), 8, 28));
+    }
+
+    #[test]
+    fn presenter_versatile_voice_commands_and_paraphrase_suggestions() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        settings.stt_auto_advance = true;
+
+        let mut p = Presenter::default();
+        let mut actions = Vec::new();
+
+        // Pin John 3:16 as main text, jump to Romans 8:28, then use voice commands to navigate!
+        let jn3_16 = VerseRef::new(BookId(42), 3, 16);
+        p.set_verse(jn3_16, 1.0);
+        p.pin_main_text();
+
+        p.process_transcript(&lib, &mut settings, "turn to romans 8 verse 28", true, 2.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(44), 8, 28));
+
+        // "go back to verse 3" -> Romans 8:3
+        p.process_transcript(&lib, &mut settings, "go back to verse three", true, 3.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(44), 8, 3));
+
+        // "go back to our main text" -> returns to pinned John 3:16
+        p.process_transcript(&lib, &mut settings, "let us go back to our main text", true, 4.0, &mut actions);
+        assert_eq!(p.verse, jn3_16);
+
+        // "hold here" locks auto-advance; "clear the screen" blanks stage; "switch to WEB" switches translation!
+        p.process_transcript(&lib, &mut settings, "hold here", true, 5.0, &mut actions);
+        assert!(p.advance_locked);
+        p.process_transcript(&lib, &mut settings, "clear the screen", true, 6.0, &mut actions);
+        assert!(p.blackout);
+        p.process_transcript(&lib, &mut settings, "switch to web", true, 7.0, &mut actions);
+        assert_eq!(settings.translation, "web");
+
+        // Spoken paraphrase populates Top-3 live suggestions without blindly hijacking the projector
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "jesus says do not worry about tomorrow because tomorrow has trouble",
+            true,
+            10.0,
+            &mut actions,
+        );
+        assert!(
+            p.voice_suggestions.iter().any(|s| s.vref == VerseRef::new(BookId(39), 6, 34)),
+            "expected Matthew 6:34 in live Operator voice_suggestions, got {:?}",
+            p.voice_suggestions.iter().map(|s| s.vref).collect::<Vec<_>>()
+        );
     }
 
     #[test]

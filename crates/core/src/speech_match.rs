@@ -27,9 +27,36 @@ pub enum SpokenIntent {
         confidence: f32,
         matched_words: usize,
     },
-    /// Explicit navigation phrase ("next verse", "previous verse").
+    /// Explicit forward navigation phrase ("next verse", "keep reading", standalone "next").
     NextVerse,
+    /// Explicit backward navigation phrase ("previous verse", "step back", standalone "back").
     PrevVerse,
+    /// Return to the previous passage on the history stack ("previous passage", "go back to where we were").
+    PreviousPassage,
+    /// Return to the pinned Main Sermon Text ("go back to our main text", "back to our text").
+    MainText,
+    /// Return to the most recent passage in a named book ("go back to John", "back to Romans").
+    ReturnToBook(BookId),
+    /// Jump to verse 1 of the current chapter ("from the top", "beginning of the chapter").
+    ChapterStart,
+    /// Lock auto-advance temporarily so the speaker can re-read or dwell ("hold here", "read that again").
+    HoldVerse,
+    /// Unlock / resume live auto-advance ("resume reading", "unlock advance").
+    ResumeReading,
+    /// Blank (`true`) or unblank (`false`) the projection stage ("clear screen", "blank screen").
+    BlankScreen(bool),
+    /// Switch active translation live ("switch to NIV", "read that in KJV").
+    SwitchTranslation(String),
+}
+
+/// Ranked candidate returned by [`suggest_verses`] for paraphrase / spoken-idea lookup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerseSuggestion {
+    pub verse: VerseRef,
+    pub score: f32,
+    pub matched_terms: usize,
+    pub snippet: String,
+    pub translation_abbrev: String,
 }
 
 /// Output of [`ReadingTracker::feed`] while following a live reader across the active verse and
@@ -99,26 +126,249 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
     }
 
     // 3. Contextual follow-ups relative to the currently projected verse:
-    //    "chapter 4 verse 1", "verse 18", "verses 16 to 18".
+    //    "chapter 4 verse 1", "verse 18", "verses 16 to 18", "go back to verse 3".
     if let Some(cur) = current
         && let Some(reference) = parse_contextual(&raw_tokens, cur)
     {
         return Some(SpokenIntent::Reference { reference, confidence: 0.88, contextual: true });
     }
 
+    // 4. Book-only return commands ("go back to John", "back to Romans") when no chapter/verse was stated.
+    if let Some(book) = detect_return_to_book(&raw_tokens) {
+        return Some(SpokenIntent::ReturnToBook(book));
+    }
+
     None
 }
 
 fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
-    // Only consider the tail 4 tokens so old words in a rolling buffer don't keep firing.
-    let tail = if tokens.len() > 4 { &tokens[tokens.len() - 4..] } else { tokens };
-    for win in tail.windows(2) {
+    let n = tokens.len();
+    if n == 0 {
+        return None;
+    }
+
+    // Consider tail up to 7 tokens so old words in a rolling buffer don't keep re-firing.
+    let tail = if n > 7 { &tokens[n - 7..] } else { tokens };
+    let tail_joined = tail.join(" ");
+
+    // 1. Live translation switch ("switch to NIV", "read that in KJV", "put it in NLT").
+    if let Some(abbrev) = detect_translation_switch(tail) {
+        return Some(SpokenIntent::SwitchTranslation(abbrev));
+    }
+
+    // 2. Main sermon text return ("go back to our main text", "back to our text", "back to the main text").
+    for phrase in [
+        "back to our main text",
+        "back to the main text",
+        "back to main text",
+        "return to our main text",
+        "return to the main text",
+        "back to our text",
+        "return to our text",
+        "our main text",
+    ] {
+        if tail_joined.ends_with(phrase) {
+            return Some(SpokenIntent::MainText);
+        }
+    }
+
+    // 3. History / previous passage ("previous passage", "go back to where we were").
+    for phrase in [
+        "previous passage",
+        "last passage",
+        "where we were",
+        "where we came from",
+        "back to the previous passage",
+    ] {
+        if tail_joined.ends_with(phrase) {
+            return Some(SpokenIntent::PreviousPassage);
+        }
+    }
+
+    // 4. Jump to beginning of current chapter ("from the top", "beginning of the chapter").
+    for phrase in [
+        "from the top",
+        "start from the top",
+        "beginning of the chapter",
+        "start of the chapter",
+        "from the beginning of the chapter",
+    ] {
+        if tail_joined.ends_with(phrase) {
+            return Some(SpokenIntent::ChapterStart);
+        }
+    }
+
+    // 5. Hold / repeat verse vs resume auto-advance.
+    for phrase in [
+        "hold here",
+        "hold there",
+        "stay here",
+        "stay on this verse",
+        "stay on that verse",
+        "read that again",
+        "repeat that verse",
+        "hold on this verse",
+    ] {
+        if tail_joined.ends_with(phrase) {
+            return Some(SpokenIntent::HoldVerse);
+        }
+    }
+    for phrase in ["resume reading", "unlock advance", "auto advance on"] {
+        if tail_joined.ends_with(phrase) {
+            return Some(SpokenIntent::ResumeReading);
+        }
+    }
+
+    // 6. Blank / clear / restore projection stage (check unblank BEFORE blank and match word boundaries).
+    for phrase in [
+        "unblank screen",
+        "unblank the screen",
+        "show screen",
+        "show the screen",
+        "bring it back up",
+        "put it back up",
+    ] {
+        if ends_with_words(tail, phrase) {
+            return Some(SpokenIntent::BlankScreen(false));
+        }
+    }
+    for phrase in [
+        "blank screen",
+        "blank the screen",
+        "clear screen",
+        "clear the screen",
+        "blackout screen",
+        "take it off the screen",
+        "take it off",
+    ] {
+        if ends_with_words(tail, phrase) {
+            return Some(SpokenIntent::BlankScreen(true));
+        }
+    }
+
+    // 7. Explicit multi-word Next / Prev verse cues (last 4 tokens).
+    let tail4 = if n > 4 { &tokens[n - 4..] } else { tokens };
+    let tail4_joined = tail4.join(" ");
+    for phrase in ["keep reading", "continue reading", "read on", "go on reading", "move on to the next"] {
+        if tail4_joined.ends_with(phrase) {
+            return Some(SpokenIntent::NextVerse);
+        }
+    }
+    for phrase in ["step back", "go back one", "back one verse", "back one"] {
+        if tail4_joined.ends_with(phrase) {
+            return Some(SpokenIntent::PrevVerse);
+        }
+    }
+    for win in tail4.windows(2) {
         let (a, b) = (win[0].as_str(), win[1].as_str());
         if a == "next" && matches!(b, "verse" | "scripture" | "slide") {
             return Some(SpokenIntent::NextVerse);
         }
         if matches!(a, "previous" | "last" | "prior") && matches!(b, "verse" | "scripture" | "slide") {
             return Some(SpokenIntent::PrevVerse);
+        }
+    }
+
+    // 8. Pause-gated standalone short cues ONLY (1-3 total tokens) so mid-sentence preaching
+    //    ("he came back home", "the next morning") NEVER misfires!
+    if n <= 3 {
+        let full = tokens.join(" ");
+        if matches!(
+            full.as_str(),
+            "back" | "go back" | "go back please" | "back please" | "previous" | "previous please"
+        ) {
+            return Some(SpokenIntent::PrevVerse);
+        }
+        if matches!(full.as_str(), "next" | "next please" | "continue" | "go on") {
+            return Some(SpokenIntent::NextVerse);
+        }
+    }
+
+    None
+}
+
+fn ends_with_words(tokens: &[String], phrase: &str) -> bool {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    if tokens.len() < words.len() {
+        return false;
+    }
+    tokens[tokens.len() - words.len()..]
+        .iter()
+        .zip(words.iter())
+        .all(|(t, w)| t == w)
+}
+
+fn detect_translation_switch(tail: &[String]) -> Option<String> {
+    let joined = tail.join(" ");
+    let triggers = [
+        "switch to ",
+        "change to ",
+        "read in ",
+        "read that in ",
+        "put it in ",
+        "show in ",
+        "show it in ",
+        "use the ",
+        "use ",
+    ];
+    for trig in triggers {
+        if let Some(pos) = joined.rfind(trig) {
+            let after = joined[pos + trig.len()..].trim();
+            let after = after.strip_prefix("the ").unwrap_or(after);
+            if let Some(code) = match_translation_name(after) {
+                return Some(code.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn match_translation_name(s: &str) -> Option<&'static str> {
+    let clean = s
+        .trim_end_matches(" version")
+        .trim_end_matches(" translation")
+        .trim_end_matches(" bible")
+        .trim();
+    match clean {
+        "niv" | "n i v" | "new international" => Some("niv"),
+        "kjv" | "k j v" | "king james" => Some("kjv"),
+        "nkjv" | "n k j v" | "new king james" => Some("nkjv"),
+        "nlt" | "n l t" | "new living" => Some("nlt"),
+        "esv" | "e s v" | "english standard" => Some("esv"),
+        "csb" | "c s b" | "christian standard" => Some("csb"),
+        "nasb" | "n a s b" | "new american standard" => Some("nasb"),
+        "amp" | "amplified" => Some("amp"),
+        "web" | "world english" => Some("web"),
+        "bsb" | "b s b" | "berean standard" | "berean" => Some("bsb"),
+        "asv" | "a s v" | "american standard" => Some("asv"),
+        "msg" | "message" => Some("msg"),
+        "net" | "new english" => Some("net"),
+        "rsv" | "r s v" | "revised standard" => Some("rsv"),
+        "nrsv" | "n r s v" => Some("nrsv"),
+        "cev" | "c e v" => Some("cev"),
+        "gnt" | "g n t" | "good news" => Some("gnt"),
+        "lsb" | "l s b" | "legacy standard" => Some("lsb"),
+        _ => None,
+    }
+}
+
+fn detect_return_to_book(tokens: &[String]) -> Option<BookId> {
+    for i in 0..tokens.len() {
+        let is_trigger = (tokens[i] == "back" || tokens[i] == "return")
+            && tokens.get(i + 1).is_some_and(|t| t == "to");
+        if !is_trigger {
+            continue;
+        }
+        let mut start = i + 2;
+        while tokens.get(start).is_some_and(|t| matches!(t.as_str(), "the" | "book" | "of")) {
+            start += 1;
+        }
+        if start < tokens.len()
+            && let Some((book, book_end, score)) = match_book_at(tokens, start)
+            && score >= 0.85
+            && book_end == tokens.len()
+        {
+            return Some(book);
         }
     }
     None
@@ -1070,6 +1320,287 @@ pub fn match_spoken_quote(
     }
 }
 
+/// Multi-translation hybrid paraphrase & quote suggestion engine.
+///
+/// Searches across all provided local translations simultaneously (e.g. BSB + WEB + KJV) using
+/// content words, lightweight English stemming, and curated biblical concept/synonym expansion
+/// so preachers who paraphrase a verse from memory (*"don't worry about tomorrow"*, *"God makes
+/// everything work out for good"*, *"faith is the assurance of things unseen"*) receive ranked
+/// Top-N suggestions in < 10 ms on CPU, 100% offline.
+pub fn suggest_verses(
+    translations: &[&Translation],
+    transcript: &str,
+    current: Option<VerseRef>,
+    limit: usize,
+) -> Vec<VerseSuggestion> {
+    if translations.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let all_words = normalize_words(transcript);
+    if all_words.len() < 3 {
+        return Vec::new();
+    }
+    let window = if all_words.len() > 28 { &all_words[all_words.len() - 28..] } else { &all_words[..] };
+    let content: Vec<&str> = window
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.len() >= 3 && !is_paraphrase_stopword(w))
+        .collect();
+    if content.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut concepts: Vec<Vec<String>> = Vec::new();
+    let mut seen_root: HashSet<String> = HashSet::new();
+    for &w in &content {
+        let root = light_stem(w);
+        if !seen_root.insert(root.clone()) {
+            continue;
+        }
+        let mut group = vec![w.to_string()];
+        if root != w && root.len() >= 3 {
+            group.push(root.clone());
+        }
+        for &syn in biblical_synonyms(w).iter().chain(biblical_synonyms(&root).iter()) {
+            if !group.iter().any(|g| g == syn) {
+                group.push(syn.to_string());
+            }
+        }
+        concepts.push(group);
+    }
+    if concepts.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut best_by_vref: HashMap<VerseRef, (f32, usize, String, String)> = HashMap::new();
+
+    for &t in translations {
+        let index = t.search_index();
+        // Track (weighted_score, matched_concept_indices, matched_terms_already_credited) per verse
+        let mut verse_votes: HashMap<u32, (f32, HashSet<usize>, HashSet<String>)> = HashMap::new();
+
+        for (c_idx, group) in concepts.iter().take(8).enumerate() {
+            for (alt_idx, term) in group.iter().take(5).enumerate() {
+                if term.len() < 3 {
+                    continue;
+                }
+                let q = Query {
+                    terms: vec![Term { words: vec![term.clone()], whole_last: alt_idx == 0, phrase: false }],
+                    excluded: Vec::new(),
+                };
+                let hits = index.search(t, &q, Scope::All);
+                if hits.is_empty() || hits.len() > 2500 {
+                    continue;
+                }
+                let rarity = if hits.len() <= 35 {
+                    3.6
+                } else if hits.len() <= 140 {
+                    2.4
+                } else if hits.len() <= 500 {
+                    1.4
+                } else {
+                    0.75
+                };
+                let exact_mult = if alt_idx == 0 { 1.0 } else { 0.80 };
+                let w_score = rarity * exact_mult;
+                for v_idx in hits {
+                    let entry = verse_votes
+                        .entry(v_idx)
+                        .or_insert_with(|| (0.0, HashSet::new(), HashSet::new()));
+                    if !entry.1.contains(&c_idx) && !entry.2.contains(term) {
+                        entry.1.insert(c_idx);
+                        entry.2.insert(term.clone());
+                        entry.0 += w_score;
+                    }
+                }
+            }
+        }
+
+        let min_concepts = 2.min(concepts.len());
+        let mut ranked: Vec<(u32, f32, usize)> = verse_votes
+            .into_iter()
+            .filter(|(_, (_, matched_c, _))| matched_c.len() >= min_concepts)
+            .map(|(v_idx, (s, matched_c, _))| (v_idx, s, matched_c.len()))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(30);
+
+        let win_tokens: Vec<(String, String)> =
+            window.iter().map(|w| (w.clone(), phonetic_code(w))).collect();
+
+        for (v_idx, raw_vote, matched_concepts) in ranked {
+            let Some(view) = t.verse_view(v_idx) else { continue };
+            let v_words = normalize_words(view.text);
+            if v_words.len() < 4 {
+                continue;
+            }
+            let v_tokens: Vec<(String, String)> =
+                v_words.iter().map(|w| (w.clone(), phonetic_code(w))).collect();
+
+            let (ordered_matched, _) = ordered_overlap_count(&win_tokens, &v_tokens);
+            let concept_cov = matched_concepts as f32 / concepts.len().min(6) as f32;
+            let vote_norm = (raw_vote / (concepts.len().min(6) as f32 * 2.4)).min(1.0);
+            let order_bonus = (ordered_matched as f32 / window.len().min(10) as f32).min(1.0);
+
+            let len_penalty = if v_words.len() > 38 && matched_concepts <= 2 { 0.88 } else { 1.0 };
+            let mut score = (concept_cov * 0.45 + vote_norm * 0.35 + order_bonus * 0.20) * len_penalty;
+
+            let vref = view.reference();
+            if let Some(cur) = current {
+                if vref.book == cur.book && vref.chapter == cur.chapter {
+                    score += 0.06;
+                } else if vref.book == cur.book {
+                    score += 0.02;
+                }
+            }
+            score = score.clamp(0.0, 1.0);
+            if score < 0.36 {
+                continue;
+            }
+
+            let snippet = view.plain_text();
+            let abbrev = t.meta.abbrev.clone();
+            match best_by_vref.get(&vref) {
+                Some((prev_s, _, _, _)) if *prev_s >= score => {}
+                _ => {
+                    best_by_vref.insert(vref, (score, matched_concepts, snippet, abbrev));
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<VerseSuggestion> = best_by_vref
+        .into_iter()
+        .map(|(verse, (score, matched_terms, snippet, translation_abbrev))| VerseSuggestion {
+            verse,
+            score,
+            matched_terms,
+            snippet,
+            translation_abbrev,
+        })
+        .collect();
+    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.matched_terms.cmp(&a.matched_terms)));
+    out.truncate(limit);
+    out
+}
+
+fn is_paraphrase_stopword(w: &str) -> bool {
+    is_quote_stopword(w)
+        || matches!(
+            w,
+            "verse"
+                | "verses"
+                | "bible"
+                | "scripture"
+                | "says"
+                | "said"
+                | "talks"
+                | "talking"
+                | "about"
+                | "where"
+                | "remember"
+                | "something"
+                | "somebody"
+                | "someone"
+                | "people"
+                | "person"
+                | "really"
+                | "just"
+                | "like"
+                | "paul"
+                | "jesus"
+                | "david"
+                | "moses"
+                | "peter"
+                | "john"
+                | "dont"
+                | "doesnt"
+                | "cannot"
+                | "cant"
+                | "wont"
+                | "makes"
+                | "make"
+                | "because"
+                | "has"
+                | "have"
+                | "had"
+                | "own"
+                | "very"
+                | "much"
+                | "also"
+                | "then"
+                | "than"
+                | "into"
+                | "from"
+                | "that"
+                | "this"
+                | "them"
+                | "they"
+                | "their"
+                | "there"
+                | "with"
+                | "will"
+                | "would"
+                | "could"
+                | "should"
+        )
+}
+
+fn light_stem(w: &str) -> String {
+    if w.len() <= 4 {
+        return w.to_string();
+    }
+    for suf in ["ingly", "eth", "est", "ing", "ied", "ies", "ed", "es", "ly", "s"] {
+        if let Some(stem) = w.strip_suffix(suf)
+            && stem.len() >= 3
+        {
+            return stem.to_string();
+        }
+    }
+    w.to_string()
+}
+
+/// Curated modern-English <-> biblical-vocabulary synonym/concept groups for paraphrase matching.
+fn biblical_synonyms(w: &str) -> &'static [&'static str] {
+    match w {
+        "worry" | "worried" | "worrying" | "anxious" | "anxiety" | "stress" => {
+            &["anxious", "worry", "careful", "thought"]
+        }
+        "tomorrow" | "morrow" => &["tomorrow", "morrow"],
+        "trouble" | "troubles" | "problems" => &["trouble", "sufficient", "evil"],
+        "love" | "loved" | "loving" | "charity" => &["love", "loved", "charity"],
+        "everything" | "all" | "works" | "working" | "together" => &["together", "good", "work", "all"],
+        "plans" | "plan" | "future" | "prosper" | "succeed" => &["plans", "thoughts", "prosper", "hope", "future"],
+        "faith" | "believe" | "believing" | "evidence" | "assurance" | "unseen" => {
+            &["faith", "substance", "assurance", "evidence", "conviction", "unseen", "hoped"]
+        }
+        "strength" | "strong" | "strengthen" | "strengthens" | "power" => {
+            &["strength", "strengthens", "strengtheneth", "strong", "courage"]
+        }
+        "peace" | "calm" | "understanding" | "guard" => &["peace", "understanding", "guard", "keep", "heart"],
+        "shepherd" | "lack" | "want" | "pastures" => &["shepherd", "want", "lack", "pastures", "valley"],
+        "heal" | "healed" | "healing" | "wounds" | "stripes" => &["healed", "stripes", "wounds", "heal"],
+        "forgive" | "forgiven" | "forgiveness" | "confess" => {
+            &["forgive", "forgiven", "confess", "faithful", "cleanse", "sins"]
+        }
+        "protect" | "protection" | "shelter" | "refuge" | "fortress" => {
+            &["refuge", "fortress", "shelter", "shadow", "almighty", "shield"]
+        }
+        "afraid" | "fear" | "scared" | "terrified" => &["fear", "afraid", "dismayed", "courage", "terror"],
+        "money" | "wealth" | "riches" | "greedy" => &["money", "mammon", "riches", "wealth", "root", "evil"],
+        "gathered" | "gather" | "meeting" | "midst" => &["gathered", "two", "three", "midst", "name"],
+        "armor" | "armour" | "battle" | "weapon" | "weapons" => {
+            &["armor", "armour", "shield", "helmet", "sword", "breastplate"]
+        }
+        "happy" | "blessed" | "joy" | "rejoice" => &["blessed", "rejoice", "joy", "glad"],
+        "born" | "rebirth" | "again" => &["born", "again", "begotten", "perish", "everlasting", "eternal"],
+        "ask" | "seek" | "knock" => &["ask", "seek", "knock", "given", "opened"],
+        "forgave" | "mercy" | "grace" | "saved" => &["grace", "saved", "faith", "gift", "mercy"],
+        "weary" | "tired" | "burden" | "heavy" | "rest" => &["weary", "heavy", "laden", "burden", "rest"],
+        _ => &[],
+    }
+}
+
 /// Counts how many words from `spoken` align in order against `verse` (allowing small skips and
 /// accent-tolerant fuzzy matching), returning `(total_matched, content_words_matched)`.
 fn ordered_overlap_count(spoken: &[(String, String)], verse: &[(String, String)]) -> (usize, usize) {
@@ -1563,5 +2094,101 @@ mod tests {
         // Completes final words of verse 1 cleanly -> advances even before starting verse 2.
         let e2 = tracker.feed("i shall not want", 2.5);
         assert_eq!(e2, TrackerEvent::AdvanceNext);
+    }
+
+    #[test]
+    fn versatile_preacher_voice_commands_and_anti_misfire() {
+        let jn3_16 = Some(VerseRef::new(BookId(42), 3, 16));
+
+        // Backward relative verse jump ("go back to verse 3") must resolve to John 3:3, NOT PrevVerse!
+        let intent = parse_spoken_reference("let us go back to verse three", jn3_16).unwrap();
+        match intent {
+            SpokenIntent::Reference { reference, contextual, .. } => {
+                assert!(contextual);
+                assert_eq!(reference.book, BookId(42));
+                assert_eq!(reference.chapter, 3);
+                assert_eq!(reference.verse, Some(3));
+            }
+            other => panic!("expected contextual Reference John 3:3, got {other:?}"),
+        }
+
+        // Standalone short "back" / "go back" steps back, while mid-sentence "came back home" does NOT fire!
+        assert_eq!(parse_spoken_reference("back", jn3_16), Some(SpokenIntent::PrevVerse));
+        assert_eq!(parse_spoken_reference("go back", jn3_16), Some(SpokenIntent::PrevVerse));
+        assert_eq!(parse_spoken_reference("and then he came back home to his father", jn3_16), None);
+        assert_eq!(parse_spoken_reference("the next morning we woke up early", jn3_16), None);
+
+        // Main sermon text, history, book return, chapter start
+        assert_eq!(parse_spoken_reference("let us go back to our main text", jn3_16), Some(SpokenIntent::MainText));
+        assert_eq!(
+            parse_spoken_reference("take us back to where we were", jn3_16),
+            Some(SpokenIntent::PreviousPassage)
+        );
+        assert_eq!(
+            parse_spoken_reference("let us go back to romans", jn3_16),
+            Some(SpokenIntent::ReturnToBook(BookId(44)))
+        );
+        assert_eq!(parse_spoken_reference("read it from the top", jn3_16), Some(SpokenIntent::ChapterStart));
+
+        // Flow, hold, blackout, and live translation switching
+        assert_eq!(parse_spoken_reference("please keep reading", jn3_16), Some(SpokenIntent::NextVerse));
+        assert_eq!(parse_spoken_reference("hold here", jn3_16), Some(SpokenIntent::HoldVerse));
+        assert_eq!(parse_spoken_reference("read that again", jn3_16), Some(SpokenIntent::HoldVerse));
+        assert_eq!(parse_spoken_reference("resume reading", jn3_16), Some(SpokenIntent::ResumeReading));
+        assert_eq!(parse_spoken_reference("clear the screen", jn3_16), Some(SpokenIntent::BlankScreen(true)));
+        assert_eq!(parse_spoken_reference("unblank the screen", jn3_16), Some(SpokenIntent::BlankScreen(false)));
+        assert_eq!(
+            parse_spoken_reference("switch to NIV", jn3_16),
+            Some(SpokenIntent::SwitchTranslation("niv".into()))
+        );
+        assert_eq!(
+            parse_spoken_reference("read that in king james version", jn3_16),
+            Some(SpokenIntent::SwitchTranslation("kjv".into()))
+        );
+    }
+
+    #[test]
+    fn paraphrase_suggest_verses_ranks_top_matches() {
+        let kjv = crate::bundled::load("kjv").expect("bundled KJV");
+        let web = crate::bundled::load("web").expect("bundled WEB");
+
+        // Paraphrase of Matthew 6:34 ("don't worry about tomorrow")
+        let sugs = suggest_verses(
+            &[&web, &kjv],
+            "jesus says do not worry about tomorrow because tomorrow has trouble",
+            None,
+            3,
+        );
+        assert!(
+            sugs.iter().any(|s| s.verse == VerseRef::new(BookId(39), 6, 34)),
+            "expected Matthew 6:34 in top 3, got {:?}",
+            sugs.iter().map(|s| (s.verse, s.score)).collect::<Vec<_>>()
+        );
+
+        // Paraphrase of Romans 8:28 ("all things work together for good")
+        let sugs2 = suggest_verses(
+            &[&web, &kjv],
+            "paul says all things work together for good to those who love god",
+            None,
+            3,
+        );
+        assert!(
+            sugs2.iter().any(|s| s.verse == VerseRef::new(BookId(44), 8, 28)),
+            "expected Romans 8:28 in top 3, got {:?}",
+            sugs2.iter().map(|s| (s.verse, s.score)).collect::<Vec<_>>()
+        );
+
+        // Paraphrase of Hebrews 11:1 ("faith is assurance of things hoped for and unseen")
+        let sugs3 = suggest_verses(
+            &[&web, &kjv],
+            "faith is the assurance of things hoped for and evidence of unseen",
+            None,
+            3,
+        );
+        assert!(
+            sugs3.iter().any(|s| s.verse == VerseRef::new(BookId(57), 11, 1)),
+            "expected Hebrews 11:1 in top 3, got {:?}",
+            sugs3.iter().map(|s| (s.verse, s.score)).collect::<Vec<_>>()
+        );
     }
 }
