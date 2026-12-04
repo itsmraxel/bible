@@ -764,6 +764,8 @@ impl Presenter {
             || stt.batch_progress().is_some()
             || stt.semantic.is_busy()
             || stt.semantic.is_searching()
+            || stt.semantic.is_voice_searching()
+            || self.pending_voice_paraphrase.is_some()
             || stt.download.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
