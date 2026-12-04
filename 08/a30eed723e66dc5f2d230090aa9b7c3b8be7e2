@@ -1,0 +1,14 @@
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 767-768
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "08a30eed723e66dc5f2d230090aa9b7c3b8be7e2",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
