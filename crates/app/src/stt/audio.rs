@@ -379,9 +379,12 @@ impl AudioCapture {
         rms_bits: Arc<AtomicU32>,
     ) -> Result<Self> {
         // Bounded 48 kHz queues for each conditioned source (~500 ms max cushion so latency stays tiny).
+        // Pre-allocated to MAX_RING_SAMPLES so audio callbacks never reallocate on real-time threads.
         const MAX_RING_SAMPLES: usize = RECORDING_SAMPLE_RATE as usize / 2;
-        let mic_ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
-        let sys_ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
+        let mic_ring: Arc<Mutex<VecDeque<f32>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RING_SAMPLES)));
+        let sys_ring: Arc<Mutex<VecDeque<f32>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RING_SAMPLES)));
 
         // 1. Start Microphone stream -> 48 kHz conditioned -> mic_ring.
         let (mic_dev, mic_name) = resolve_mic_device(preferred_device)?;
@@ -392,33 +395,43 @@ impl AudioCapture {
         let mic_cfg: StreamConfig = mic_supported.into();
         let mut mic_cond = AudioConditioner::new(mic_cfg.sample_rate);
         let mut mic_resamp = LinearResampler::new(mic_cfg.sample_rate, RECORDING_SAMPLE_RATE);
+        let mut mic_clean = Vec::with_capacity(2048);
+        let mut mic_at48 = Vec::with_capacity(2048);
         let mic_ring_cb = mic_ring.clone();
         let mic_stream = build_cpal_input_stream(&mic_dev, mic_cfg, mic_fmt, move |mono| {
-            let mut clean = mono.to_vec();
-            mic_cond.process_in_place(&mut clean);
-            let at48 = mic_resamp.process(&clean);
-            push_ring(&mic_ring_cb, &at48, MAX_RING_SAMPLES);
+            mic_clean.clear();
+            mic_clean.extend_from_slice(mono);
+            mic_cond.process_in_place(&mut mic_clean);
+            mic_resamp.process_into(&mic_clean, &mut mic_at48);
+            push_ring(&mic_ring_cb, &mic_at48, MAX_RING_SAMPLES);
         })?;
         mic_stream.play().with_context(|| format!("Could not start microphone {mic_name}"))?;
 
         // 2. Start System Audio stream -> 48 kHz conditioned -> sys_ring.
         #[cfg(target_os = "macos")]
         let (sys_backend, sys_label) = {
-            let state: Arc<Mutex<Option<(AudioConditioner, LinearResampler)>>> = Arc::new(Mutex::new(None));
+            struct SysTapState {
+                cond: AudioConditioner,
+                resamp: LinearResampler,
+                clean: Vec<f32>,
+                at48: Vec<f32>,
+            }
+            let state: Arc<Mutex<Option<SysTapState>>> = Arc::new(Mutex::new(None));
             let state_cb = state.clone();
             let sys_ring_cb = sys_ring.clone();
             let tap = MacOsSystemTap::start(move |mono, sample_rate| {
-                if let Ok(mut guard) = state_cb.lock() {
-                    let (cond, resamp) = guard.get_or_insert_with(|| {
-                        (
-                            AudioConditioner::new(sample_rate),
-                            LinearResampler::new(sample_rate, RECORDING_SAMPLE_RATE),
-                        )
+                if let Ok(mut guard) = state_cb.try_lock() {
+                    let st = guard.get_or_insert_with(|| SysTapState {
+                        cond: AudioConditioner::new(sample_rate),
+                        resamp: LinearResampler::new(sample_rate, RECORDING_SAMPLE_RATE),
+                        clean: Vec::with_capacity(2048),
+                        at48: Vec::with_capacity(2048),
                     });
-                    let mut clean = mono.to_vec();
-                    cond.process_in_place(&mut clean);
-                    let at48 = resamp.process(&clean);
-                    push_ring(&sys_ring_cb, &at48, MAX_RING_SAMPLES);
+                    st.clean.clear();
+                    st.clean.extend_from_slice(mono);
+                    st.cond.process_in_place(&mut st.clean);
+                    st.resamp.process_into(&st.clean, &mut st.at48);
+                    push_ring(&sys_ring_cb, &st.at48, MAX_RING_SAMPLES);
                 }
             })?;
             (tap, "System Audio".to_string())
@@ -429,12 +442,15 @@ impl AudioCapture {
             let (sys_dev, sys_name, sys_cfg, sys_fmt) = resolve_windows_loopback_device()?;
             let mut sys_cond = AudioConditioner::new(sys_cfg.sample_rate);
             let mut sys_resamp = LinearResampler::new(sys_cfg.sample_rate, RECORDING_SAMPLE_RATE);
+            let mut sys_clean = Vec::with_capacity(2048);
+            let mut sys_at48 = Vec::with_capacity(2048);
             let sys_ring_cb = sys_ring.clone();
             let stream = build_cpal_input_stream(&sys_dev, sys_cfg, sys_fmt, move |mono| {
-                let mut clean = mono.to_vec();
-                sys_cond.process_in_place(&mut clean);
-                let at48 = sys_resamp.process(&clean);
-                push_ring(&sys_ring_cb, &at48, MAX_RING_SAMPLES);
+                sys_clean.clear();
+                sys_clean.extend_from_slice(mono);
+                sys_cond.process_in_place(&mut sys_clean);
+                sys_resamp.process_into(&sys_clean, &mut sys_at48);
+                push_ring(&sys_ring_cb, &sys_at48, MAX_RING_SAMPLES);
             })?;
             stream.play().with_context(|| format!("Could not start WASAPI loopback on {sys_name}"))?;
             (stream, "System Audio".to_string())
@@ -449,12 +465,15 @@ impl AudioCapture {
             let sys_cfg: StreamConfig = supported.into();
             let mut sys_cond = AudioConditioner::new(sys_cfg.sample_rate);
             let mut sys_resamp = LinearResampler::new(sys_cfg.sample_rate, RECORDING_SAMPLE_RATE);
+            let mut sys_clean = Vec::with_capacity(2048);
+            let mut sys_at48 = Vec::with_capacity(2048);
             let sys_ring_cb = sys_ring.clone();
             let stream = build_cpal_input_stream(&sys_dev, sys_cfg, sys_fmt, move |mono| {
-                let mut clean = mono.to_vec();
-                sys_cond.process_in_place(&mut clean);
-                let at48 = sys_resamp.process(&clean);
-                push_ring(&sys_ring_cb, &at48, MAX_RING_SAMPLES);
+                sys_clean.clear();
+                sys_clean.extend_from_slice(mono);
+                sys_cond.process_in_place(&mut sys_clean);
+                sys_resamp.process_into(&sys_clean, &mut sys_at48);
+                push_ring(&sys_ring_cb, &sys_at48, MAX_RING_SAMPLES);
             })?;
             stream.play()?;
             (stream, sys_name)
@@ -466,8 +485,10 @@ impl AudioCapture {
             return Err(anyhow!("Call Mode is not supported on this platform"));
         }
 
-        // 3. Dedicated 20 ms mixer thread combining both 48 kHz rings cleanly (zero stutter even
-        //    when one side is silent/paused).
+        // 3. Dedicated 20 ms mixer thread combining both 48 kHz rings cleanly:
+        //    - Waits for both streams when active (`min_avail >= BLOCK_48K`) to prevent phase-jitter
+        //      zero-padding clicks/dropouts.
+        //    - Falls back cleanly when one side is silent/paused and skew exceeds `MAX_SKEW_SAMPLES`.
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let stop = Arc::new(AtomicBool::new(false));
@@ -476,45 +497,29 @@ impl AudioCapture {
                 .name("audio-call-mixer".into())
                 .spawn(move || {
                     const BLOCK_48K: usize = 960; // 20 ms at 48 kHz
+                    const MAX_SKEW_SAMPLES: usize = BLOCK_48K * 4; // 80 ms fallback threshold
                     let mut to_16k = LinearResampler::new(RECORDING_SAMPLE_RATE, TARGET_SAMPLE_RATE);
+                    let mut mic_chunk = vec![0.0f32; BLOCK_48K];
+                    let mut sys_chunk = vec![0.0f32; BLOCK_48K];
                     let mut mixed = Vec::with_capacity(BLOCK_48K);
 
                     while !stop_bg.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(18));
+                        thread::sleep(Duration::from_millis(12));
 
-                        loop {
-                            let mic_avail = mic_ring.lock().map(|q| q.len()).unwrap_or(0);
-                            let sys_avail = sys_ring.lock().map(|q| q.len()).unwrap_or(0);
-                            let max_avail = mic_avail.max(sys_avail);
-                            if max_avail < BLOCK_48K {
-                                break;
-                            }
-                            let n = BLOCK_48K;
-                            mixed.clear();
-                            let mut mic_chunk = vec![0.0f32; n];
-                            let mut sys_chunk = vec![0.0f32; n];
-                            if let Ok(mut q) = mic_ring.lock() {
-                                let take = q.len().min(n);
-                                for slot in mic_chunk.iter_mut().take(take) {
-                                    *slot = q.pop_front().unwrap_or(0.0);
-                                }
-                            }
-                            if let Ok(mut q) = sys_ring.lock() {
-                                let take = q.len().min(n);
-                                for slot in sys_chunk.iter_mut().take(take) {
-                                    *slot = q.pop_front().unwrap_or(0.0);
-                                }
-                            }
-
-                            for i in 0..n {
-                                mixed.push(soft_limit(mic_chunk[i] + sys_chunk[i]));
-                            }
-
+                        while mix_rings_block(
+                            &mic_ring,
+                            &sys_ring,
+                            BLOCK_48K,
+                            MAX_SKEW_SAMPLES,
+                            &mut mic_chunk,
+                            &mut sys_chunk,
+                            &mut mixed,
+                        ) {
                             publish_rms(&mixed, &rms_bits);
-                            if let Ok(guard) = recorder_sink.try_lock() {
-                                if let Some(rec_tx) = guard.as_ref() {
-                                    let _ = rec_tx.try_send(mixed.clone());
-                                }
+                            if let Ok(guard) = recorder_sink.try_lock()
+                                && let Some(rec_tx) = guard.as_ref()
+                            {
+                                let _ = rec_tx.try_send(mixed.clone());
                             }
                             if let Some(tx) = &stt_tx {
                                 let at16 = to_16k.process(&mixed);
@@ -549,14 +554,80 @@ fn push_ring(ring: &Mutex<VecDeque<f32>>, samples: &[f32], max_len: usize) {
     if samples.is_empty() {
         return;
     }
-    if let Ok(mut q) = ring.lock() {
-        if q.len() + samples.len() > max_len {
-            let drop_n = (q.len() + samples.len()).saturating_sub(max_len);
-            let actual = drop_n.min(q.len());
-            q.drain(..actual);
+    // Real-time audio callbacks must never block on a mutex (priority-inversion hazard). Perform
+    // a tiny bounded `try_lock` spin so transient overlap with the mixer thread's microsecond pop
+    // doesn't drop frames, then drop cleanly only under severe contention.
+    for _ in 0..8 {
+        if let Ok(mut q) = ring.try_lock() {
+            if q.len() + samples.len() > max_len {
+                let drop_n = (q.len() + samples.len()).saturating_sub(max_len);
+                let actual = drop_n.min(q.len());
+                q.drain(..actual);
+            }
+            q.extend(samples.iter().copied());
+            return;
         }
-        q.extend(samples.iter().copied());
+        std::hint::spin_loop();
     }
+}
+
+/// Mixes one `block_len` frame from `mic_ring` and `sys_ring` into `mixed`.
+///
+/// Waits for both rings to have `block_len` samples (eliminating phase-jitter zero-padding
+/// clicks/dropouts), unless one stream has run ahead by at least `max_skew` (e.g. when the other
+/// stream is muted/paused by the OS). Returns `true` if a mixed block was produced.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+fn mix_rings_block(
+    mic_ring: &Mutex<VecDeque<f32>>,
+    sys_ring: &Mutex<VecDeque<f32>>,
+    block_len: usize,
+    max_skew: usize,
+    mic_chunk: &mut [f32],
+    sys_chunk: &mut [f32],
+    mixed: &mut Vec<f32>,
+) -> bool {
+    let mic_avail = mic_ring.lock().map(|q| q.len()).unwrap_or(0);
+    let sys_avail = sys_ring.lock().map(|q| q.len()).unwrap_or(0);
+
+    let both_ready = mic_avail >= block_len && sys_avail >= block_len;
+    let one_stalled = mic_avail.max(sys_avail) >= max_skew.max(block_len);
+    if !both_ready && !one_stalled {
+        return false;
+    }
+
+    mic_chunk[..block_len].fill(0.0);
+    sys_chunk[..block_len].fill(0.0);
+
+    if let Ok(mut q) = mic_ring.lock() {
+        if q.len() >= block_len {
+            for slot in mic_chunk.iter_mut().take(block_len) {
+                *slot = q.pop_front().unwrap_or(0.0);
+            }
+        } else if one_stalled && sys_avail >= max_skew {
+            let take = q.len().min(block_len);
+            for slot in mic_chunk.iter_mut().take(take) {
+                *slot = q.pop_front().unwrap_or(0.0);
+            }
+        }
+    }
+    if let Ok(mut q) = sys_ring.lock() {
+        if q.len() >= block_len {
+            for slot in sys_chunk.iter_mut().take(block_len) {
+                *slot = q.pop_front().unwrap_or(0.0);
+            }
+        } else if one_stalled && mic_avail >= max_skew {
+            let take = q.len().min(block_len);
+            for slot in sys_chunk.iter_mut().take(take) {
+                *slot = q.pop_front().unwrap_or(0.0);
+            }
+        }
+    }
+
+    mixed.clear();
+    for i in 0..block_len {
+        mixed.push(soft_limit(mic_chunk[i] + sys_chunk[i]));
+    }
+    true
 }
 
 /// Conditioning + dual-rate fan-out pipeline for a single capture source.
@@ -599,12 +670,12 @@ impl SingleSourcePipeline {
         publish_rms(&self.scratch, &self.rms_bits);
 
         // Fan-out 48 kHz clean audio to live Sermon Recorder if currently recording.
-        if let Ok(guard) = self.recorder_sink.try_lock() {
-            if let Some(rec_tx) = guard.as_ref() {
-                let at48 = self.to_48k.process(&self.scratch);
-                if !at48.is_empty() {
-                    let _ = rec_tx.try_send(at48);
-                }
+        if let Ok(guard) = self.recorder_sink.try_lock()
+            && let Some(rec_tx) = guard.as_ref()
+        {
+            let at48 = self.to_48k.process(&self.scratch);
+            if !at48.is_empty() {
+                let _ = rec_tx.try_send(at48);
             }
         }
 
@@ -793,18 +864,26 @@ impl LinearResampler {
     }
 
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.process_into(input, &mut out);
+        out
+    }
+
+    pub fn process_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        out.clear();
         if input.is_empty() {
-            return Vec::new();
+            return;
         }
         if self.in_rate == self.out_rate {
             self.prev = *input.last().unwrap_or(&0.0);
             self.has_prev = true;
-            return input.to_vec();
+            out.extend_from_slice(input);
+            return;
         }
 
         let step = self.in_rate as f64 / self.out_rate as f64;
         let est = ((input.len() as f64 / step).ceil() as usize).saturating_add(2);
-        let mut out = Vec::with_capacity(est);
+        out.reserve(est);
         let n = input.len() as f64;
 
         while self.pos < n {
@@ -828,7 +907,6 @@ impl LinearResampler {
         self.pos -= n;
         self.prev = *input.last().unwrap_or(&0.0);
         self.has_prev = true;
-        out
     }
 }
 
@@ -901,5 +979,29 @@ mod tests {
         cond.process_in_place(&mut speech);
         let speech_rms = compute_rms(&speech[8_000..]);
         assert!(speech_rms > 0.05 && speech_rms < 0.4, "speech_rms={speech_rms}");
+    }
+
+    #[test]
+    fn call_mix_waits_for_both_streams_to_avoid_zero_padding_dropouts() {
+        let mic = Mutex::new(VecDeque::from(vec![0.25f32; 960]));
+        let sys = Mutex::new(VecDeque::from(vec![0.25f32; 480])); // slightly behind (10 ms jitter)
+        let mut mc = vec![0.0f32; 960];
+        let mut sc = vec![0.0f32; 960];
+        let mut mixed = Vec::new();
+
+        // Should wait instead of emitting a half-zero-padded block.
+        assert!(!mix_rings_block(&mic, &sys, 960, 960 * 4, &mut mc, &mut sc, &mut mixed));
+
+        // Once sys arrives with the remaining 480 samples, both mix cleanly with zero dropouts.
+        sys.lock().unwrap().extend(std::iter::repeat_n(0.25f32, 480));
+        assert!(mix_rings_block(&mic, &sys, 960, 960 * 4, &mut mc, &mut sc, &mut mixed));
+        assert_eq!(mixed.len(), 960);
+        assert!(mixed.iter().all(|&s| (s - 0.5).abs() < 0.05));
+
+        // If sys truly pauses and mic runs past max_skew, mixer drains mic without stalling.
+        mic.lock().unwrap().extend(std::iter::repeat_n(0.2f32, 960 * 4));
+        assert!(mix_rings_block(&mic, &sys, 960, 960 * 4, &mut mc, &mut sc, &mut mixed));
+        assert_eq!(mixed.len(), 960);
+        assert!(mixed.iter().all(|&s| (s - 0.2).abs() < 0.05));
     }
 }

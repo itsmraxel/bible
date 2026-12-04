@@ -1,13 +1,15 @@
 //! Local ONNX speech-to-text inference thread with Silero VAD / Energy VAD speech segmentation.
 //!
 //! Runs 100% offline on CPU via `transcribe-rs` (`ParakeetModel` INT8 or `StreamingModel` for
-//! Moonshine). Emits both fast interim transcripts (~1.2s cadence during active speech) and
-//! finalized utterance transcripts on pause/hangover so live verse tracking feels instantaneous.
+//! Moonshine). Audio ingest + VAD runs decoupled from ONNX inference so CPU transcription spikes
+//! never stall `audio_rx` or drop live speech frames, and interim snapshots are bounded to a
+//! sliding window (O(N) rather than O(N²)) with single-slot coalescing.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -26,12 +28,18 @@ pub const VAD_FRAME_SAMPLES: usize = 480;
 const MIN_SEGMENT_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 35) / 100;
 /// Minimum length before first interim transcript (1.0 s).
 const INTERIM_MIN_SAMPLES: usize = TARGET_SAMPLE_RATE as usize;
-/// Cadence between interim transcripts while speaker continues talking (1.2 s).
-const INTERIM_STEP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 12) / 10;
-/// Maximum continuous speech chunk before flushing a finalized segment (10 s).
-const MAX_SEGMENT_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 10;
+/// Cadence between interim transcripts while speaker continues talking (1.6 s).
+const INTERIM_STEP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 16) / 10;
+/// Bounded sliding window for interim transcripts (6.0 s) to avoid O(N²) CPU re-transcription
+/// while retaining spoken book names through full reference utterances.
+const INTERIM_WINDOW_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 6;
+/// Maximum continuous speech chunk before flushing a finalized segment (8 s).
+const MAX_SEGMENT_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
 /// Tail kept when splitting a long continuous monologue so boundary words aren't clipped (0.8 s).
 const SPLIT_OVERLAP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 8) / 10;
+/// Cap on queued finalized segments waiting for ONNX inference so memory stays bounded while
+/// absorbing brief CPU inference spikes without dropping utterances.
+const MAX_PENDING_FINALS: usize = 16;
 
 /// Lifecycle state reported by the STT worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +82,7 @@ pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result
     let dir = models::model_dir(data_dir, model);
     if !models::is_installed(data_dir, model) {
         anyhow::bail!(
-            "{} is not downloaded yet. Open Settings › Reading (or click Download) to install it.",
+            "{} is not downloaded yet. Open Settings › Present (or click Download) to install it.",
             model.label()
         );
     }
@@ -97,16 +105,16 @@ pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result
 /// Creates a smoothed VAD (Silero ONNX when present, else built-in EnergyVad).
 pub fn build_vad(data_dir: &std::path::Path) -> (SmoothedVad, bool) {
     let vad_path = models::silero_vad_path(data_dir);
-    if vad_path.is_file() {
-        if let Ok(silero) = SileroVad::new(&vad_path, 0.3) {
-            return (SmoothedVad::new(Box::new(silero), 15, 16, 2), true);
-        }
+    if vad_path.is_file()
+        && let Ok(silero) = SileroVad::new(&vad_path, 0.3)
+    {
+        return (SmoothedVad::new(Box::new(silero), 15, 16, 2), true);
     }
     let energy = EnergyVad::new(VAD_FRAME_SAMPLES, 0.015);
     (SmoothedVad::new(Box::new(energy), 15, 16, 2), false)
 }
 
-/// Stateful VAD-driven speech segmenter that emits interim and final audio segments.
+/// Stateful VAD-driven speech segmenter that emits bounded interim and final audio segments.
 pub struct SpeechSegmenter {
     vad: SmoothedVad,
     frame_size: usize,
@@ -131,6 +139,9 @@ impl SpeechSegmenter {
 
     /// Feeds 16 kHz mono samples and invokes `on_segment(samples, is_final)` whenever an interim
     /// or finalized speech chunk is ready for transcription.
+    ///
+    /// Interim emissions are bounded to the latest `INTERIM_WINDOW_SAMPLES` (6 s) so continuous
+    /// speech does not trigger quadratic CPU re-transcription.
     pub fn push_samples(&mut self, samples: &[f32], mut on_segment: impl FnMut(&[f32], bool)) {
         self.pending.extend_from_slice(samples);
         let mut cursor = 0;
@@ -158,7 +169,8 @@ impl SpeechSegmenter {
                     && self.segment.len().saturating_sub(self.last_interim_len) >= INTERIM_STEP_SAMPLES
                 {
                     self.last_interim_len = self.segment.len();
-                    on_segment(&self.segment, false);
+                    let start = self.segment.len().saturating_sub(INTERIM_WINDOW_SAMPLES);
+                    on_segment(&self.segment[start..], false);
                 }
             } else if self.in_speech {
                 self.in_speech = false;
@@ -187,7 +199,41 @@ impl SpeechSegmenter {
     }
 }
 
-/// Spawns the background STT inference worker thread.
+/// Bounded handoff queue between the fast VAD ingest thread and the ONNX inference worker.
+///
+/// Finalized segments take priority in a capped FIFO; interim snapshots occupy a single
+/// overwrite slot so slow CPU inference never backs up or drops incoming audio.
+#[derive(Default)]
+struct InferenceQueue {
+    finals: VecDeque<Vec<f32>>,
+    latest_interim: Option<Vec<f32>>,
+    closed: bool,
+}
+
+impl InferenceQueue {
+    fn push(&mut self, samples: Vec<f32>, is_final: bool) {
+        if is_final {
+            if self.finals.len() >= MAX_PENDING_FINALS {
+                self.finals.pop_front();
+            }
+            self.finals.push_back(samples);
+            // Any earlier interim snapshot is superseded by this finalized utterance.
+            self.latest_interim = None;
+        } else if self.finals.is_empty() {
+            // Single overwrite slot: drop stale interim if inference is still busy.
+            self.latest_interim = Some(samples);
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<(Vec<f32>, bool)> {
+        if let Some(fin) = self.finals.pop_front() {
+            return Some((fin, true));
+        }
+        self.latest_interim.take().map(|s| (s, false))
+    }
+}
+
+/// Spawns the background STT inference worker thread (and a paired non-blocking VAD ingest thread).
 pub fn spawn_worker(
     data_dir: PathBuf,
     model: SttModelId,
@@ -213,7 +259,54 @@ pub fn spawn_worker(
             };
 
             let (vad, using_silero) = build_vad(&data_dir);
-            let mut segmenter = SpeechSegmenter::new(vad);
+
+            let queue = Arc::new((Mutex::new(InferenceQueue::default()), Condvar::new()));
+            let queue_ingest = queue.clone();
+            let stop_ingest = stop_flag.clone();
+
+            // Dedicated fast VAD ingest thread: drains `audio_rx` continuously so live audio
+            // frames are never dropped while ONNX runs on CPU. Spawn BEFORE reporting Listening
+            // so a thread-creation failure surfaces as an Error rather than hanging silently.
+            let ingest_handle = match std::thread::Builder::new()
+                .name("stt-vad-ingest".into())
+                .spawn(move || {
+                    let mut segmenter = SpeechSegmenter::new(vad);
+                    let enqueue = |samples: &[f32], is_final: bool| {
+                        let (lock, cvar) = &*queue_ingest;
+                        if let Ok(mut q) = lock.lock() {
+                            q.push(samples.to_vec(), is_final);
+                            cvar.notify_one();
+                        }
+                    };
+
+                    while !stop_ingest.load(Ordering::Relaxed) {
+                        match audio_rx.recv_timeout(Duration::from_millis(60)) {
+                            Ok(chunk) => segmenter.push_samples(&chunk, enqueue),
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+
+                    // Only flush trailing speech on natural stream disconnect; when explicitly
+                    // stopped, the controller has already detached `event_rx`.
+                    if !stop_ingest.load(Ordering::Relaxed) {
+                        segmenter.flush(enqueue);
+                    }
+                    let (lock, cvar) = &*queue_ingest;
+                    if let Ok(mut q) = lock.lock() {
+                        q.closed = true;
+                        cvar.notify_all();
+                    }
+                }) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = event_tx.send(SttEvent::Status(SttStatus::Error(format!(
+                        "Could not start audio ingest thread: {e}"
+                    ))));
+                    wake();
+                    return;
+                }
+            };
 
             let _ = event_tx.send(SttEvent::Status(SttStatus::Listening {
                 model,
@@ -222,30 +315,49 @@ pub fn spawn_worker(
             }));
             wake();
 
-            let mut emit = |samples: &[f32], is_final: bool| {
+            let (lock, cvar) = &*queue;
+            loop {
                 if stop_flag.load(Ordering::Relaxed) {
-                    return;
+                    break;
                 }
-                if let Ok(text) = transcriber.transcribe_16k(samples) {
+                let job = {
+                    let Ok(mut q) = lock.lock() else {
+                        break;
+                    };
+                    loop {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break None;
+                        }
+                        if let Some(next) = q.pop_next() {
+                            break Some(next);
+                        }
+                        if q.closed {
+                            break None;
+                        }
+                        let (guard, _) = match cvar.wait_timeout(q, Duration::from_millis(80)) {
+                            Ok(pair) => pair,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        q = guard;
+                    }
+                };
+
+                let Some((samples, is_final)) = job else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(text) = transcriber.transcribe_16k(&samples) {
                     let cleaned = text.trim();
                     if !cleaned.is_empty() {
                         let _ = event_tx.send(SttEvent::Transcript { text: cleaned.to_string(), is_final });
                         wake();
                     }
                 }
-            };
-
-            while !stop_flag.load(Ordering::Relaxed) {
-                match audio_rx.recv_timeout(Duration::from_millis(80)) {
-                    Ok(chunk) => {
-                        segmenter.push_samples(&chunk, &mut emit);
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
             }
 
-            segmenter.flush(&mut emit);
+            let _ = ingest_handle.join();
             let _ = event_tx.send(SttEvent::Status(SttStatus::Idle));
             wake();
         })
@@ -257,13 +369,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn segmenter_emits_interim_and_final_on_speech_burst() {
+    fn segmenter_emits_bounded_interim_and_final_on_speech_burst() {
         let vad = SmoothedVad::new(Box::new(EnergyVad::new(VAD_FRAME_SAMPLES, 0.05)), 2, 3, 2);
         let mut seg = SpeechSegmenter::new(vad);
 
         let mut events: Vec<(usize, bool)> = Vec::new();
-        // 1.5s of loud sine wave (speech), followed by 0.4s of silence (hangover flush).
-        let loud: Vec<f32> = (0..24_000)
+        // 6.0s of loud sine wave (speech), followed by 0.4s of silence (hangover flush).
+        let loud: Vec<f32> = (0..96_000)
             .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * 0.5)
             .collect();
         let silence = vec![0.0f32; 8_000];
@@ -271,13 +383,35 @@ mod tests {
         seg.push_samples(&loud, |s, fin| events.push((s.len(), fin)));
         seg.push_samples(&silence, |s, fin| events.push((s.len(), fin)));
 
+        let interims: Vec<usize> = events.iter().filter(|&&(_, fin)| !fin).map(|&(len, _)| len).collect();
         assert!(
-            events.iter().any(|&(_, fin)| !fin),
-            "expected at least one interim emission during 1.5s speech, got {events:?}"
+            !interims.is_empty(),
+            "expected at least one interim emission during 6.0s speech, got {events:?}"
+        );
+        assert!(
+            interims.iter().all(|&len| len <= INTERIM_WINDOW_SAMPLES),
+            "all interim chunks must be bounded to <= {INTERIM_WINDOW_SAMPLES}, got {interims:?}"
         );
         assert!(
             events.last().is_some_and(|&(_, fin)| fin),
             "expected finalized emission after silence hangover, got {events:?}"
         );
+    }
+
+    #[test]
+    fn inference_queue_coalesces_interims_and_prioritizes_finals() {
+        let mut q = InferenceQueue::default();
+        q.push(vec![1.0], false);
+        q.push(vec![2.0], false);
+        // Only the newest interim is kept.
+        assert_eq!(q.pop_next(), Some((vec![2.0], false)));
+        assert_eq!(q.pop_next(), None);
+
+        // Final supersedes any pending interim and preserves FIFO order.
+        q.push(vec![3.0], false);
+        q.push(vec![4.0], true);
+        q.push(vec![5.0], false); // ignored while final is waiting
+        assert_eq!(q.pop_next(), Some((vec![4.0], true)));
+        assert_eq!(q.pop_next(), None);
     }
 }

@@ -431,10 +431,10 @@ impl SermonRecorder {
     /// Starts a new crash-safe sermon recording inside `<data_dir>/sermons/<timestamp>/`
     /// and attaches it immediately to `recorder_sink`.
     pub fn start(data_dir: &Path, recorder_sink: &RecorderSink) -> Result<Self> {
-        let stamp = session_timestamp_string();
+        let base_stamp = session_timestamp_string();
+        let root = sermons_root(data_dir);
+        let (stamp, session_dir) = unique_session_dir(&root, &base_stamp)?;
         let title = default_title_for_name(&stamp);
-        let session_dir = sermons_root(data_dir).join(&stamp);
-        fs::create_dir_all(&session_dir)?;
 
         let events_path = session_dir.join("events.jsonl");
         let events_file = OpenOptions::new()
@@ -963,19 +963,25 @@ impl StagedChunkSplitter {
                 }
                 self.chunk.extend_from_slice(frame);
 
-                if self.chunk.len() >= BATCH_MAX_CHUNK_SAMPLES {
+                let frame_rms = crate::stt::audio::compute_rms(frame);
+                let soft_breath_split = self.chunk.len() >= BATCH_SOFT_CHUNK_SAMPLES && frame_rms < 0.015;
+                if self.chunk.len() >= BATCH_MAX_CHUNK_SAMPLES || soft_breath_split {
                     let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
                     on_chunk(SpeechChunk {
                         start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
                         end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
                         samples_16k: self.chunk.clone(),
                     });
-                    let keep_from = self.chunk.len().saturating_sub(BATCH_OVERLAP_SAMPLES);
+                    let keep_from = if soft_breath_split {
+                        self.chunk.len()
+                    } else {
+                        self.chunk.len().saturating_sub(BATCH_OVERLAP_SAMPLES)
+                    };
                     self.chunk.drain(..keep_from);
                     self.chunk_start_sample = end_sample.saturating_sub(self.chunk.len() as u64);
                 }
             } else if self.in_speech {
-                // Natural pause: flush whenever we have meaningful speech (or already past soft target).
+                // Natural pause: flush whenever we have meaningful speech.
                 self.in_speech = false;
                 if self.chunk.len() >= BATCH_MIN_CHUNK_SAMPLES {
                     let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
@@ -987,13 +993,6 @@ impl StagedChunkSplitter {
                 } else {
                     self.chunk.clear();
                 }
-            } else if self.chunk.len() >= BATCH_SOFT_CHUNK_SAMPLES {
-                let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
-                on_chunk(SpeechChunk {
-                    start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
-                    end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
-                    samples_16k: std::mem::take(&mut self.chunk),
-                });
             }
 
             self.total_samples_seen += self.frame_size as u64;
@@ -1222,27 +1221,43 @@ fn run_staged_transcription(
     Ok(chunks_done)
 }
 
-/// Generates a filesystem-safe local timestamp `YYYY-MM-DD_HH-MM-SS` using Unix time.
+/// Generates a filesystem-safe local timestamp `YYYY-MM-DD_HH-MM-SS`.
 fn session_timestamp_string() -> String {
-    let unix =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // Civil date from Unix days (Howard Hinnant algorithm — zero external chrono dependency).
-    let days = (unix / 86_400) as i64;
-    let rem = unix % 86_400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    let s = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let yr = if mo <= 2 { y + 1 } else { y };
-    format!("{yr:04}-{mo:02}-{d:02}_{h:02}-{m:02}-{s:02}")
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = crate::time::local(unix);
+    let sec = unix.rem_euclid(60);
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        local.year, local.month, local.day, local.hour, local.minute, sec
+    )
+}
+
+/// Atomically reserves a non-colliding session folder inside `root` so stopping and restarting
+/// within the same second never overwrites an existing `audio-part-001.wav`.
+///
+/// Collision suffixes are zero-padded (`-0002`, ..., `-0010`) so lexicographic folder ordering
+/// matches chronological order.
+fn unique_session_dir(root: &Path, base_stamp: &str) -> Result<(String, PathBuf)> {
+    fs::create_dir_all(root)?;
+    let candidate = root.join(base_stamp);
+    match fs::create_dir(&candidate) {
+        Ok(()) => return Ok((base_stamp.to_string(), candidate)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    for n in 2..=9999 {
+        let name = format!("{base_stamp}-{n:04}");
+        let dir = root.join(&name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((name, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow!("Could not allocate unique sermon session directory for {base_stamp}"))
 }
 
 #[cfg(test)]
@@ -1420,5 +1435,87 @@ mod tests {
             }
             other => panic!("expected Spoken, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unique_session_dir_avoids_same_second_overwrite() {
+        let root = temp_dir("unique-stamp");
+
+        let (s1, d1) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+        assert_eq!(s1, "2026-04-12_10-30-00");
+        assert_eq!(d1.file_name().unwrap(), "2026-04-12_10-30-00");
+        assert!(d1.is_dir(), "unique_session_dir should atomically reserve the directory");
+
+        let (s2, d2) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+        assert_eq!(s2, "2026-04-12_10-30-00-0002");
+        assert_eq!(d2.file_name().unwrap(), "2026-04-12_10-30-00-0002");
+        assert!(d2.is_dir());
+
+        let (s3, d3) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+        assert_eq!(s3, "2026-04-12_10-30-00-0003");
+        assert_eq!(d3.file_name().unwrap(), "2026-04-12_10-30-00-0003");
+        assert!(d3.is_dir());
+
+        // Zero-padding guarantees chronological lexicographic sorting past 9 collisions.
+        let mut names = Vec::new();
+        for _ in 4..=10 {
+            let (name, dir) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+            assert!(dir.is_dir());
+            names.push(name);
+        }
+        let s9 = &names[5];
+        let s10 = &names[6];
+        assert_eq!(s9, "2026-04-12_10-30-00-0009");
+        assert_eq!(s10, "2026-04-12_10-30-00-0010");
+        assert!(s9 < s10);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_segmenter_splits_on_soft_breath_after_18s() {
+        // Low-threshold EnergyVad stays in speech even across a quiet 0.01-amplitude breath dip,
+        // exercising the soft-breath boundary splitter once chunk length reaches 18s.
+        let vad = SmoothedVad::new(Box::new(EnergyVad::new(VAD_FRAME_SAMPLES, 0.005)), 1, 2, 2);
+        let mut seg = StagedChunkSplitter::new(vad);
+        let mut chunks: Vec<SpeechChunk> = Vec::new();
+
+        // 19 seconds of loud speech, 0.15s soft breath (RMS ~0.008 < 0.015), then 3s loud speech + silence.
+        let loud_19s: Vec<f32> = (0..(TARGET_SAMPLE_RATE as usize * 19))
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.4)
+            .collect();
+        let soft_breath: Vec<f32> = (0..(VAD_FRAME_SAMPLES * 5))
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.011)
+            .collect();
+        let loud_3s: Vec<f32> = (0..(TARGET_SAMPLE_RATE as usize * 3))
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.4)
+            .collect();
+        let silence = vec![0.0f32; TARGET_SAMPLE_RATE as usize];
+
+        seg.push_16k(&loud_19s, |c| chunks.push(c));
+        seg.push_16k(&soft_breath, |c| chunks.push(c));
+        seg.push_16k(&loud_3s, |c| chunks.push(c));
+        seg.push_16k(&silence, |c| chunks.push(c));
+        seg.flush(|c| chunks.push(c));
+
+        assert!(
+            chunks.len() >= 2,
+            "expected soft-breath split after 18s to emit >=2 chunks, got {}",
+            chunks.len()
+        );
+        assert!(
+            chunks[0].samples_16k.len() < BATCH_MAX_CHUNK_SAMPLES,
+            "first chunk should split on soft breath before hitting 28s hard cap, got {} samples",
+            chunks[0].samples_16k.len()
+        );
+        // Soft-breath splits drop overlap cleanly so chunk[1] begins right at chunk[0].end_secs.
+        assert!(
+            (chunks[1].start_secs - chunks[0].end_secs).abs() < 0.05,
+            "expected monotonic non-overlapping soft-breath boundary, got c0={:.3}..{:.3}, c1={:.3}..{:.3}",
+            chunks[0].start_secs,
+            chunks[0].end_secs,
+            chunks[1].start_secs,
+            chunks[1].end_secs
+        );
     }
 }
