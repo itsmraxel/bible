@@ -140,7 +140,7 @@ impl SpeechSegmenter {
     /// Feeds 16 kHz mono samples and invokes `on_segment(samples, is_final)` whenever an interim
     /// or finalized speech chunk is ready for transcription.
     ///
-    /// Interim emissions are bounded to the latest `INTERIM_WINDOW_SAMPLES` (4 s) so continuous
+    /// Interim emissions are bounded to the latest `INTERIM_WINDOW_SAMPLES` (6 s) so continuous
     /// speech does not trigger quadratic CPU re-transcription.
     pub fn push_samples(&mut self, samples: &[f32], mut on_segment: impl FnMut(&[f32], bool)) {
         self.pending.extend_from_slice(samples);

@@ -2065,6 +2065,7 @@ impl ReadingTracker {
         self.recent_spoken.retain(|(_, ts)| now_secs - *ts <= 4.5);
         let cur_words: Vec<String> = spoken.iter().map(|t| t.word.clone()).collect();
         let is_repeated_chunk = cur_words == self.last_chunk_words;
+        let mut is_partial_overlap = is_repeated_chunk;
         let append_from = if is_repeated_chunk {
             cur_words.len()
         } else if !self.last_chunk_words.is_empty() {
@@ -2074,6 +2075,12 @@ impl ReadingTracker {
                 .zip(cur_words.iter())
                 .take_while(|(a, b)| a == b)
                 .count();
+            if lcp >= 1
+                && (lcp == cur_words.len()
+                    || lcp * 2 >= cur_words.len().max(self.last_chunk_words.len()))
+            {
+                is_partial_overlap = true;
+            }
             if lcp == self.last_chunk_words.len() {
                 // Pure extension of previous partial.
                 lcp
@@ -2252,36 +2259,14 @@ impl ReadingTracker {
         // 4. Commentary disengagement: if the speaker utters 2+ consecutive non-matching chunks
         //    without advancing to the next verse, drop cursor/armed back to 0 so quote and
         //    paraphrase matching re-enable while preaching commentary.
-        //    Ignore repeated identical partials or chunks that still match the already-tracked
-        //    prefix of the current verse so steady ASR partial re-emissions don't erase progress.
-        if !matched_current && !is_repeated_chunk {
-            let matches_tracked_prefix = self.cursor > 0 && {
-                let prefix = &self.current_words[..self.cursor.min(len)];
-                let mut prefix_content_hits = 0usize;
-                let mut prefix_any_hits = 0usize;
-                for st in &spoken {
-                    if let Some(cw) = prefix.iter().find(|cw| {
-                        reading_words_equal(&st.word, &st.phon, &cw.word, &cw.phon)
-                    }) {
-                        prefix_any_hits += 1;
-                        if !is_quote_stopword(&cw.word) {
-                            prefix_content_hits += 1;
-                        }
-                    }
-                }
-                prefix_content_hits >= 2
-                    || (prefix_content_hits >= 1 && spoken.len() <= 3)
-                    || (!verse_has_content && prefix_any_hits >= 1)
-            };
-
-            if matches_tracked_prefix {
-                self.non_matching_chunks = 0;
-            } else {
-                self.non_matching_chunks = self.non_matching_chunks.saturating_add(1);
-                if self.non_matching_chunks >= 2 {
-                    self.cursor = 0;
-                    self.armed = false;
-                }
+        //    Ignore repeated identical partials or prefix-overlapping revisions of the previous
+        //    partial so steady ASR re-emissions don't erase progress, while distinct commentary
+        //    sentences (even those reusing words like "God loved") still disengage cleanly.
+        if !matched_current && !is_partial_overlap {
+            self.non_matching_chunks = self.non_matching_chunks.saturating_add(1);
+            if self.non_matching_chunks >= 2 {
+                self.cursor = 0;
+                self.armed = false;
             }
         }
 
@@ -3022,5 +3007,15 @@ mod tests {
         let _ = tracker.feed("for god so loved the world", 4.5);
         let _ = tracker.feed("for god so loved the world", 5.0);
         assert_eq!(tracker.progress(), mid_progress);
+
+        // Distinct commentary sentences that happen to reuse verse words ("God loved") must
+        // still disengage cleanly after 2 chunks so later quote/paraphrase matching works.
+        let _ = tracker.feed("because god loved us we must show mercy to our neighbors today", 7.0);
+        let _ = tracker.feed("remember god loved the whole world whenever you pray this week", 9.0);
+        assert_eq!(
+            tracker.progress(),
+            0.0,
+            "commentary reusing isolated verse words must still disengage ReadingTracker"
+        );
     }
 }

@@ -1457,10 +1457,17 @@ mod tests {
         assert!(d3.is_dir());
 
         // Zero-padding guarantees chronological lexicographic sorting past 9 collisions.
+        let mut names = Vec::new();
         for _ in 4..=10 {
-            let _ = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+            let (name, dir) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+            assert!(dir.is_dir());
+            names.push(name);
         }
-        assert!("2026-04-12_10-30-00-0009" < "2026-04-12_10-30-00-0010");
+        let s9 = &names[5];
+        let s10 = &names[6];
+        assert_eq!(s9, "2026-04-12_10-30-00-0009");
+        assert_eq!(s10, "2026-04-12_10-30-00-0010");
+        assert!(s9 < s10);
 
         let _ = fs::remove_dir_all(&root);
     }
