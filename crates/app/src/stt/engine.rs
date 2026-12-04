@@ -30,14 +30,16 @@ const MIN_SEGMENT_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 35) / 100;
 const INTERIM_MIN_SAMPLES: usize = TARGET_SAMPLE_RATE as usize;
 /// Cadence between interim transcripts while speaker continues talking (1.6 s).
 const INTERIM_STEP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 16) / 10;
-/// Bounded sliding window for interim transcripts (4.0 s) to avoid O(N²) CPU re-transcription.
-const INTERIM_WINDOW_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 4;
+/// Bounded sliding window for interim transcripts (6.0 s) to avoid O(N²) CPU re-transcription
+/// while retaining spoken book names through full reference utterances.
+const INTERIM_WINDOW_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 6;
 /// Maximum continuous speech chunk before flushing a finalized segment (8 s).
 const MAX_SEGMENT_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
 /// Tail kept when splitting a long continuous monologue so boundary words aren't clipped (0.8 s).
 const SPLIT_OVERLAP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 8) / 10;
-/// Cap on queued finalized segments waiting for ONNX inference so memory stays bounded.
-const MAX_PENDING_FINALS: usize = 4;
+/// Cap on queued finalized segments waiting for ONNX inference so memory stays bounded while
+/// absorbing brief CPU inference spikes without dropping utterances.
+const MAX_PENDING_FINALS: usize = 16;
 
 /// Lifecycle state reported by the STT worker thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,20 +260,14 @@ pub fn spawn_worker(
 
             let (vad, using_silero) = build_vad(&data_dir);
 
-            let _ = event_tx.send(SttEvent::Status(SttStatus::Listening {
-                model,
-                device: device_name,
-                using_silero,
-            }));
-            wake();
-
             let queue = Arc::new((Mutex::new(InferenceQueue::default()), Condvar::new()));
             let queue_ingest = queue.clone();
             let stop_ingest = stop_flag.clone();
 
             // Dedicated fast VAD ingest thread: drains `audio_rx` continuously so live audio
-            // frames are never dropped while ONNX runs on CPU.
-            let ingest_handle = std::thread::Builder::new()
+            // frames are never dropped while ONNX runs on CPU. Spawn BEFORE reporting Listening
+            // so a thread-creation failure surfaces as an Error rather than hanging silently.
+            let ingest_handle = match std::thread::Builder::new()
                 .name("stt-vad-ingest".into())
                 .spawn(move || {
                     let mut segmenter = SpeechSegmenter::new(vad);
@@ -291,26 +287,51 @@ pub fn spawn_worker(
                         }
                     }
 
-                    segmenter.flush(enqueue);
+                    // Only flush trailing speech on natural stream disconnect; when explicitly
+                    // stopped, the controller has already detached `event_rx`.
+                    if !stop_ingest.load(Ordering::Relaxed) {
+                        segmenter.flush(enqueue);
+                    }
                     let (lock, cvar) = &*queue_ingest;
                     if let Ok(mut q) = lock.lock() {
                         q.closed = true;
                         cvar.notify_all();
                     }
-                })
-                .ok();
+                }) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = event_tx.send(SttEvent::Status(SttStatus::Error(format!(
+                        "Could not start audio ingest thread: {e}"
+                    ))));
+                    wake();
+                    return;
+                }
+            };
+
+            let _ = event_tx.send(SttEvent::Status(SttStatus::Listening {
+                model,
+                device: device_name,
+                using_silero,
+            }));
+            wake();
 
             let (lock, cvar) = &*queue;
             loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let job = {
                     let Ok(mut q) = lock.lock() else {
                         break;
                     };
                     loop {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break None;
+                        }
                         if let Some(next) = q.pop_next() {
                             break Some(next);
                         }
-                        if q.closed || stop_flag.load(Ordering::Relaxed) {
+                        if q.closed {
                             break None;
                         }
                         let (guard, _) = match cvar.wait_timeout(q, Duration::from_millis(80)) {
@@ -324,8 +345,8 @@ pub fn spawn_worker(
                 let Some((samples, is_final)) = job else {
                     break;
                 };
-                if stop_flag.load(Ordering::Relaxed) && !is_final {
-                    continue;
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
                 }
                 if let Ok(text) = transcriber.transcribe_16k(&samples) {
                     let cleaned = text.trim();
@@ -336,9 +357,7 @@ pub fn spawn_worker(
                 }
             }
 
-            if let Some(handle) = ingest_handle {
-                let _ = handle.join();
-            }
+            let _ = ingest_handle.join();
             let _ = event_tx.send(SttEvent::Status(SttStatus::Idle));
             wake();
         })

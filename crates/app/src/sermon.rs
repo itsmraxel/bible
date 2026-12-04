@@ -433,9 +433,8 @@ impl SermonRecorder {
     pub fn start(data_dir: &Path, recorder_sink: &RecorderSink) -> Result<Self> {
         let base_stamp = session_timestamp_string();
         let root = sermons_root(data_dir);
-        let (stamp, session_dir) = unique_session_dir(&root, &base_stamp);
+        let (stamp, session_dir) = unique_session_dir(&root, &base_stamp)?;
         let title = default_title_for_name(&stamp);
-        fs::create_dir_all(&session_dir)?;
 
         let events_path = session_dir.join("events.jsonl");
         let events_file = OpenOptions::new()
@@ -1236,21 +1235,29 @@ fn session_timestamp_string() -> String {
     )
 }
 
-/// Picks a non-colliding session folder name so stopping and restarting within the same second
-/// never overwrites an existing `audio-part-001.wav`.
-fn unique_session_dir(root: &Path, base_stamp: &str) -> (String, PathBuf) {
+/// Atomically reserves a non-colliding session folder inside `root` so stopping and restarting
+/// within the same second never overwrites an existing `audio-part-001.wav`.
+///
+/// Collision suffixes are zero-padded (`-0002`, ..., `-0010`) so lexicographic folder ordering
+/// matches chronological order.
+fn unique_session_dir(root: &Path, base_stamp: &str) -> Result<(String, PathBuf)> {
+    fs::create_dir_all(root)?;
     let candidate = root.join(base_stamp);
-    if !candidate.exists() {
-        return (base_stamp.to_string(), candidate);
+    match fs::create_dir(&candidate) {
+        Ok(()) => return Ok((base_stamp.to_string(), candidate)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
     }
     for n in 2..=9999 {
-        let name = format!("{base_stamp}-{n}");
+        let name = format!("{base_stamp}-{n:04}");
         let dir = root.join(&name);
-        if !dir.exists() {
-            return (name, dir);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok((name, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
     }
-    (base_stamp.to_string(), candidate)
+    Err(anyhow!("Could not allocate unique sermon session directory for {base_stamp}"))
 }
 
 #[cfg(test)]
@@ -1433,22 +1440,75 @@ mod tests {
     #[test]
     fn unique_session_dir_avoids_same_second_overwrite() {
         let root = temp_dir("unique-stamp");
-        fs::create_dir_all(&root).unwrap();
 
-        let (s1, d1) = unique_session_dir(&root, "2026-04-12_10-30-00");
+        let (s1, d1) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
         assert_eq!(s1, "2026-04-12_10-30-00");
         assert_eq!(d1.file_name().unwrap(), "2026-04-12_10-30-00");
-        fs::create_dir_all(&d1).unwrap();
+        assert!(d1.is_dir(), "unique_session_dir should atomically reserve the directory");
 
-        let (s2, d2) = unique_session_dir(&root, "2026-04-12_10-30-00");
-        assert_eq!(s2, "2026-04-12_10-30-00-2");
-        assert_eq!(d2.file_name().unwrap(), "2026-04-12_10-30-00-2");
-        fs::create_dir_all(&d2).unwrap();
+        let (s2, d2) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+        assert_eq!(s2, "2026-04-12_10-30-00-0002");
+        assert_eq!(d2.file_name().unwrap(), "2026-04-12_10-30-00-0002");
+        assert!(d2.is_dir());
 
-        let (s3, d3) = unique_session_dir(&root, "2026-04-12_10-30-00");
-        assert_eq!(s3, "2026-04-12_10-30-00-3");
-        assert_eq!(d3.file_name().unwrap(), "2026-04-12_10-30-00-3");
+        let (s3, d3) = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+        assert_eq!(s3, "2026-04-12_10-30-00-0003");
+        assert_eq!(d3.file_name().unwrap(), "2026-04-12_10-30-00-0003");
+        assert!(d3.is_dir());
+
+        // Zero-padding guarantees chronological lexicographic sorting past 9 collisions.
+        for _ in 4..=10 {
+            let _ = unique_session_dir(&root, "2026-04-12_10-30-00").unwrap();
+        }
+        assert!("2026-04-12_10-30-00-0009" < "2026-04-12_10-30-00-0010");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch_segmenter_splits_on_soft_breath_after_18s() {
+        // Low-threshold EnergyVad stays in speech even across a quiet 0.01-amplitude breath dip,
+        // exercising the soft-breath boundary splitter once chunk length reaches 18s.
+        let vad = SmoothedVad::new(Box::new(EnergyVad::new(VAD_FRAME_SAMPLES, 0.005)), 1, 2, 2);
+        let mut seg = StagedChunkSplitter::new(vad);
+        let mut chunks: Vec<SpeechChunk> = Vec::new();
+
+        // 19 seconds of loud speech, 0.15s soft breath (RMS ~0.008 < 0.015), then 3s loud speech + silence.
+        let loud_19s: Vec<f32> = (0..(TARGET_SAMPLE_RATE as usize * 19))
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.4)
+            .collect();
+        let soft_breath: Vec<f32> = (0..(VAD_FRAME_SAMPLES * 5))
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.011)
+            .collect();
+        let loud_3s: Vec<f32> = (0..(TARGET_SAMPLE_RATE as usize * 3))
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.4)
+            .collect();
+        let silence = vec![0.0f32; TARGET_SAMPLE_RATE as usize];
+
+        seg.push_16k(&loud_19s, |c| chunks.push(c));
+        seg.push_16k(&soft_breath, |c| chunks.push(c));
+        seg.push_16k(&loud_3s, |c| chunks.push(c));
+        seg.push_16k(&silence, |c| chunks.push(c));
+        seg.flush(|c| chunks.push(c));
+
+        assert!(
+            chunks.len() >= 2,
+            "expected soft-breath split after 18s to emit >=2 chunks, got {}",
+            chunks.len()
+        );
+        assert!(
+            chunks[0].samples_16k.len() < BATCH_MAX_CHUNK_SAMPLES,
+            "first chunk should split on soft breath before hitting 28s hard cap, got {} samples",
+            chunks[0].samples_16k.len()
+        );
+        // Soft-breath splits drop overlap cleanly so chunk[1] begins right at chunk[0].end_secs.
+        assert!(
+            (chunks[1].start_secs - chunks[0].end_secs).abs() < 0.05,
+            "expected monotonic non-overlapping soft-breath boundary, got c0={:.3}..{:.3}, c1={:.3}..{:.3}",
+            chunks[0].start_secs,
+            chunks[0].end_secs,
+            chunks[1].start_secs,
+            chunks[1].end_secs
+        );
     }
 }

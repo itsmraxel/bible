@@ -92,10 +92,16 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
     //    navigation phrases so utterances like "next scripture John 3:16" jump directly to John 3:16
     //    rather than stepping one verse forward. Prefer the LAST reference mentioned ("not John 3,
     //    go to Romans 8:28").
-    let mut best_explicit: Option<(usize, Reference, f32)> = None;
+    let mut best_explicit: Option<(usize, usize, Reference, f32)> = None;
     let n = raw_tokens.len();
 
     for start in 0..n {
+        // Never allow an inner token of an already-matched multi-token book name (e.g. "john"
+        // inside "one john 3:16" or "corinthians" inside "two corinthians 5:17") to overwrite it
+        // with the unnumbered book.
+        if best_explicit.as_ref().is_some_and(|&(_, prev_book_end, _, _)| start < prev_book_end) {
+            continue;
+        }
         if let Some((book, book_end, book_score, ambiguous_alias)) = match_book_at(&raw_tokens, start) {
             let after = &raw_tokens[book_end..];
             if let Some((reference, num_bonus, has_number_cue)) = parse_numbers_for_book(book, after) {
@@ -110,15 +116,15 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
                 // Prefer later references when confidence is similar; require >= 0.72.
                 if conf >= 0.72 {
                     match &best_explicit {
-                        Some((_, _, prev_conf)) if conf + 0.08 < *prev_conf => {}
-                        _ => best_explicit = Some((start, reference, conf)),
+                        Some((_, _, _, prev_conf)) if conf + 0.08 < *prev_conf => {}
+                        _ => best_explicit = Some((start, book_end, reference, conf)),
                     }
                 }
             }
         }
     }
 
-    if let Some((_, reference, confidence)) = best_explicit {
+    if let Some((_, _, reference, confidence)) = best_explicit {
         return Some(SpokenIntent::Reference { reference, confidence, contextual: false });
     }
 
@@ -265,11 +271,15 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
     }
 
     // 7. Explicit multi-word Next / Prev verse cues (word-boundary anchored near utterance end).
-    let tail4 = if n > 4 { &tokens[n - 4..] } else { tokens };
-    let tail4_clean = if tail4.last().is_some_and(|w| matches!(w.as_str(), "please" | "now")) {
-        &tail4[..tail4.len() - 1]
+    let mut clean_end = n;
+    while clean_end > 0 && matches!(tokens[clean_end - 1].as_str(), "please" | "now") {
+        clean_end -= 1;
+    }
+    let clean_tokens = &tokens[..clean_end];
+    let tail4_clean = if clean_tokens.len() > 5 {
+        &clean_tokens[clean_tokens.len() - 5..]
     } else {
-        tail4
+        clean_tokens
     };
     for phrase in ["keep reading", "continue reading", "read on", "go on reading", "move on to the next"] {
         if ends_with_words(tail4_clean, phrase) {
@@ -2054,7 +2064,8 @@ impl ReadingTracker {
         // both exact extensions and revised ASR partials via longest common prefix / suffix overlap).
         self.recent_spoken.retain(|(_, ts)| now_secs - *ts <= 4.5);
         let cur_words: Vec<String> = spoken.iter().map(|t| t.word.clone()).collect();
-        let append_from = if cur_words == self.last_chunk_words {
+        let is_repeated_chunk = cur_words == self.last_chunk_words;
+        let append_from = if is_repeated_chunk {
             cur_words.len()
         } else if !self.last_chunk_words.is_empty() {
             let lcp = self
@@ -2241,11 +2252,36 @@ impl ReadingTracker {
         // 4. Commentary disengagement: if the speaker utters 2+ consecutive non-matching chunks
         //    without advancing to the next verse, drop cursor/armed back to 0 so quote and
         //    paraphrase matching re-enable while preaching commentary.
-        if !matched_current {
-            self.non_matching_chunks = self.non_matching_chunks.saturating_add(1);
-            if self.non_matching_chunks >= 2 {
-                self.cursor = 0;
-                self.armed = false;
+        //    Ignore repeated identical partials or chunks that still match the already-tracked
+        //    prefix of the current verse so steady ASR partial re-emissions don't erase progress.
+        if !matched_current && !is_repeated_chunk {
+            let matches_tracked_prefix = self.cursor > 0 && {
+                let prefix = &self.current_words[..self.cursor.min(len)];
+                let mut prefix_content_hits = 0usize;
+                let mut prefix_any_hits = 0usize;
+                for st in &spoken {
+                    if let Some(cw) = prefix.iter().find(|cw| {
+                        reading_words_equal(&st.word, &st.phon, &cw.word, &cw.phon)
+                    }) {
+                        prefix_any_hits += 1;
+                        if !is_quote_stopword(&cw.word) {
+                            prefix_content_hits += 1;
+                        }
+                    }
+                }
+                prefix_content_hits >= 2
+                    || (prefix_content_hits >= 1 && spoken.len() <= 3)
+                    || (!verse_has_content && prefix_any_hits >= 1)
+            };
+
+            if matches_tracked_prefix {
+                self.non_matching_chunks = 0;
+            } else {
+                self.non_matching_chunks = self.non_matching_chunks.saturating_add(1);
+                if self.non_matching_chunks >= 2 {
+                    self.cursor = 0;
+                    self.armed = false;
+                }
             }
         }
 
@@ -2916,5 +2952,75 @@ mod tests {
         let _ = tracker.feed("remember to greet your neighbor after the benediction this morning", 16.0);
         assert_eq!(tracker.progress(), 0.0, "tracker should disengage after sustained commentary");
         assert!(!tracker.is_armed());
+    }
+
+    #[test]
+    fn spoken_cardinal_numbered_books_are_not_overwritten_by_bare_book() {
+        // "one john three sixteen" must resolve to 1 John 3:16, not John 3:16.
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("one john three sixteen", None)
+        else {
+            panic!("expected 1 John 3:16");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(61), 3, Some(16)));
+
+        // "two corinthians five seventeen" -> 2 Corinthians 5:17.
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("two corinthians five seventeen", None)
+        else {
+            panic!("expected 2 Corinthians 5:17");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(46), 5, Some(17)));
+
+        // Later explicit reference still overrides earlier numbered book: "not 1 John 3, go to John 3:16".
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("not one john three go to john three sixteen", None)
+        else {
+            panic!("expected John 3:16");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(42), 3, Some(16)));
+
+        // Stacked trailing politeness/filler words ("now please") still match nav commands.
+        assert_eq!(
+            parse_spoken_reference("next verse now please", Some(VerseRef::new(BookId(42), 3, 16))),
+            Some(SpokenIntent::NextVerse)
+        );
+        assert_eq!(
+            parse_spoken_reference("go back one verse now please", Some(VerseRef::new(BookId(42), 3, 16))),
+            Some(SpokenIntent::PrevVerse)
+        );
+    }
+
+    #[test]
+    fn reading_tracker_preserves_progress_across_repeated_partials() {
+        let v16_ref = VerseRef::new(BookId(42), 3, 16);
+        let v17_ref = VerseRef::new(BookId(42), 3, 17);
+        let kjv16 = "For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life.";
+        let kjv17 = "For God sent not his Son into the world to condemn the world; but that the world through him might be saved.";
+
+        let mut tracker = ReadingTracker::new();
+        tracker.sync_verses(v16_ref, kjv16, Some(v17_ref), Some(kjv17));
+
+        let _ = tracker.feed("for god so loved the world", 1.0);
+        let initial_progress = tracker.progress();
+        assert!(initial_progress > 0.2);
+
+        // Repeated identical ASR partials must NOT trigger commentary disengagement.
+        for i in 0..4 {
+            let _ = tracker.feed("for god so loved the world", 1.5 + i as f64 * 0.5);
+            assert_eq!(
+                tracker.progress(),
+                initial_progress,
+                "repeated partial #{i} should preserve reading progress"
+            );
+        }
+
+        // Slightly revised partial of the already-tracked prefix also preserves progress.
+        let _ = tracker.feed("for god so loved the world that he gave his only", 4.0);
+        let mid_progress = tracker.progress();
+        assert!(mid_progress > initial_progress);
+        let _ = tracker.feed("for god so loved the world", 4.5);
+        let _ = tracker.feed("for god so loved the world", 5.0);
+        assert_eq!(tracker.progress(), mid_progress);
     }
 }

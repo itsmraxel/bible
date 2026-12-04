@@ -294,6 +294,16 @@ impl SttController {
         self.stop_audio_test();
 
         let Some(model) = models::first_installed(data_dir, preferred_model) else {
+            // Tear down any prior STT worker so a missing-model error never leaves an old
+            // transcription worker running behind `SttStatus::Error`. Preserve audio capture if
+            // a sermon recording is currently active.
+            self.stop_stt_worker();
+            if self.is_recording() {
+                self.capture_only_for_recording = self.capture.is_some();
+            } else {
+                self.capture = None;
+                self.capture_only_for_recording = false;
+            }
             self.status = SttStatus::Error(format!(
                 "No speech model installed yet — download {} (~{} MB) to start listening.",
                 preferred_model.short_label(),

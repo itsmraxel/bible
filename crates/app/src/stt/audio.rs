@@ -554,15 +554,20 @@ fn push_ring(ring: &Mutex<VecDeque<f32>>, samples: &[f32], max_len: usize) {
     if samples.is_empty() {
         return;
     }
-    // Use `try_lock` on real-time audio callbacks to avoid priority-inversion stalls; the mixer
-    // holds each ring lock for only a few microseconds.
-    if let Ok(mut q) = ring.try_lock() {
-        if q.len() + samples.len() > max_len {
-            let drop_n = (q.len() + samples.len()).saturating_sub(max_len);
-            let actual = drop_n.min(q.len());
-            q.drain(..actual);
+    // Real-time audio callbacks must never block on a mutex (priority-inversion hazard). Perform
+    // a tiny bounded `try_lock` spin so transient overlap with the mixer thread's microsecond pop
+    // doesn't drop frames, then drop cleanly only under severe contention.
+    for _ in 0..8 {
+        if let Ok(mut q) = ring.try_lock() {
+            if q.len() + samples.len() > max_len {
+                let drop_n = (q.len() + samples.len()).saturating_sub(max_len);
+                let actual = drop_n.min(q.len());
+                q.drain(..actual);
+            }
+            q.extend(samples.iter().copied());
+            return;
         }
-        q.extend(samples.iter().copied());
+        std::hint::spin_loop();
     }
 }
 

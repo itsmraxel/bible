@@ -111,10 +111,7 @@ pub fn silero_vad_path(data_dir: &Path) -> PathBuf {
 /// Short TTL cache for `is_installed` so UI panels drawing at 60 FPS don't hit disk `stat()`
 /// on every frame while still reacting immediately to installs/removals and within 1.5s to
 /// manual filesystem changes.
-#[cfg(not(test))]
 const INSTALL_CACHE_TTL: Duration = Duration::from_millis(1500);
-#[cfg(test)]
-const INSTALL_CACHE_TTL: Duration = Duration::ZERO;
 
 type InstallCacheMap = HashMap<(PathBuf, SttModelId), (bool, Instant)>;
 
@@ -160,18 +157,25 @@ fn is_installed_uncached(data_dir: &Path, model: SttModelId) -> bool {
 
 /// Returns true if the required model files for `model` exist on disk (TTL-cached for UI frames).
 pub fn is_installed(data_dir: &Path, model: SttModelId) -> bool {
-    if !INSTALL_CACHE_TTL.is_zero() {
+    is_installed_with_ttl(data_dir, model, INSTALL_CACHE_TTL)
+}
+
+fn is_installed_with_ttl(data_dir: &Path, model: SttModelId, ttl: Duration) -> bool {
+    if ttl.is_zero() {
+        return is_installed_uncached(data_dir, model);
+    }
+    // Hold the cache mutex across the fast `stat()` probe so a concurrent `remove_model` or
+    // `spawn_download` invalidation can never be overwritten by a stale probe result.
+    if let Ok(mut map) = install_cache().lock() {
+        let key = (data_dir.to_path_buf(), model);
         let now = Instant::now();
-        if let Ok(map) = install_cache().lock()
-            && let Some(&(val, checked_at)) = map.get(&(data_dir.to_path_buf(), model))
-            && now.duration_since(checked_at) < INSTALL_CACHE_TTL
+        if let Some(&(val, checked_at)) = map.get(&key)
+            && now.duration_since(checked_at) < ttl
         {
             return val;
         }
         let val = is_installed_uncached(data_dir, model);
-        if let Ok(mut map) = install_cache().lock() {
-            map.insert((data_dir.to_path_buf(), model), (val, now));
-        }
+        map.insert(key, (val, now));
         return val;
     }
     is_installed_uncached(data_dir, model)
@@ -386,9 +390,13 @@ mod tests {
         fs::write(pdir.join("nemo128.onnx"), b"stub").unwrap();
         fs::write(pdir.join("encoder-model.int8.onnx"), b"stub").unwrap();
         fs::write(pdir.join("decoder_joint-model.int8.onnx"), b"stub").unwrap();
+        // Manual disk write outside `spawn_download` is cached until invalidated.
+        assert!(!is_installed(&tmp, SttModelId::ParakeetV3Int8));
+        invalidate_install_cache(&tmp, Some(SttModelId::ParakeetV3Int8));
         assert!(is_installed(&tmp, SttModelId::ParakeetV3Int8));
         assert_eq!(first_installed(&tmp, SttModelId::MoonshineTiny), Some(SttModelId::ParakeetV3Int8));
 
+        // `remove_model` invalidates the cache immediately.
         remove_model(&tmp, SttModelId::ParakeetV3Int8).unwrap();
         assert!(!is_installed(&tmp, SttModelId::ParakeetV3Int8));
 
@@ -397,6 +405,7 @@ mod tests {
         fs::write(mdir.join("streaming_config.json"), "{}").unwrap();
         fs::write(mdir.join("encoder.ort"), b"stub").unwrap();
         fs::write(mdir.join("frontend.ort"), b"stub").unwrap();
+        invalidate_install_cache(&tmp, None);
         assert!(is_installed(&tmp, SttModelId::MoonshineTiny));
 
         let _ = fs::remove_dir_all(&tmp);
