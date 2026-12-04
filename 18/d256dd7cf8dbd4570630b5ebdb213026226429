@@ -1,0 +1,24 @@
+crates/app/src/sermon.rs
+  h_f2e9db15305491 436,1238-1244,1246-1249,1252,1254-1257,1260,1444,1447,1449-1452,1454-1463,1467-1513
+crates/app/src/stt/audio.rs
+  h_f2e9db15305491 557-568,570
+crates/app/src/stt/engine.rs
+  h_f2e9db15305491 33-35,40-42,268-270,290-294,300-316,320-322,328-330,334,348-349,360
+crates/app/src/stt/mod.rs
+  h_f2e9db15305491 297-306
+crates/app/src/stt/models.rs
+  h_f2e9db15305491 160-170,172-173,178,393-395,399,408
+crates/core/src/speech_match.rs
+  h_f2e9db15305491 95,99-104,119-120,127,274-280,282,2067-2068,2255-2284,2956-3025
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "18d256dd7cf8dbd4570630b5ebdb213026226429",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
