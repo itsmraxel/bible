@@ -1,0 +1,20 @@
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 1670-1745
+crates/app/src/presenter/stage.rs
+  h_f2e9db15305491 680-689
+crates/core/src/online/mod.rs
+  h_f2e9db15305491 230,331,340-359,365-375,389-390,803-909
+crates/core/tests/online_http.rs
+  h_f2e9db15305491 122-123,135-137
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "25173694d2e879a7d2753c241a73e5fc8d4d2662",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
