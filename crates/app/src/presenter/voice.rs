@@ -27,6 +27,8 @@ pub(super) struct PendingVoiceParaphrase {
     pub window: String,
     pub lex_sugs: Vec<speech_match::VerseSuggestion>,
     pub matched_exact: bool,
+    pub origin_verse: VerseRef,
+    pub nav_gen: u64,
     pub translation_id: String,
     pub queued_at: f64,
 }
@@ -626,7 +628,7 @@ impl Presenter {
                 let sem_hits_opt = match (semantic.as_mut(), wake_ctx) {
                     (Some(sem), Some(ctx)) if sem.is_ready() => {
                         let wake = ctx.clone();
-                        sem.search_async(&window, 8, move || wake.request_repaint())
+                        sem.search_voice_async(&window, 8, move || wake.request_repaint())
                     }
                     (Some(sem), None) if sem.is_ready() => Some(sem.search(&window, 8)),
                     _ => Some(Vec::new()),
@@ -648,6 +650,8 @@ impl Presenter {
                         window,
                         lex_sugs,
                         matched_exact,
+                        origin_verse: self.verse,
+                        nav_gen: self.nav_generation,
                         translation_id: settings.translation.clone(),
                         queued_at: now,
                     });
@@ -657,6 +661,7 @@ impl Presenter {
     }
 
     /// Completes any pending off-UI-thread semantic paraphrase lookup once `semantic` delivers hits.
+    /// Drops stale lookups immediately if navigation, translation, or session state has moved on.
     /// Returns `true` if a pending lookup was finalized this frame.
     pub(super) fn poll_pending_voice_paraphrase(
         &mut self,
@@ -668,8 +673,15 @@ impl Presenter {
         let Some(pend) = self.pending_voice_paraphrase.as_ref() else {
             return false;
         };
-        let ready_hits = semantic.cached_result_for(&pend.window, 8);
-        let timed_out = !semantic.is_searching() && (now - pend.queued_at) > 2.0;
+        if pend.nav_gen != self.nav_generation
+            || pend.origin_verse != self.verse
+            || pend.translation_id != settings.translation
+        {
+            self.pending_voice_paraphrase = None;
+            return false;
+        }
+        let ready_hits = semantic.cached_voice_result_for(&pend.window, 8);
+        let timed_out = !semantic.is_voice_searching() && (now - pend.queued_at) > 2.0;
         if ready_hits.is_none() && !timed_out {
             return false;
         }
@@ -1271,6 +1283,7 @@ impl Presenter {
             if self.tracker_translation_id != current.translation_id {
                 self.tracker = ReadingTracker::new();
                 self.tracker_translation_id = current.translation_id.clone();
+                self.pending_voice_paraphrase = None;
             }
             let cur_text =
                 current.translation.find(current.vref).map(|v| v.plain_text()).unwrap_or_default();

@@ -104,6 +104,8 @@ pub struct Presenter {
     tracker: ReadingTracker,
     /// Translation ID currently synced into `tracker` so live translation switches reset it.
     tracker_translation_id: String,
+    /// Monotonic navigation/session generation so stale async voice lookups are discarded.
+    nav_generation: u64,
     /// Pending off-UI-thread semantic paraphrase lookup for finalized live speech.
     pending_voice_paraphrase: Option<voice::PendingVoiceParaphrase>,
     /// Rolling window of recent finalized words for cross-chunk reference/quote detection.
@@ -181,6 +183,7 @@ impl Default for Presenter {
             live_status: None,
             tracker: ReadingTracker::new(),
             tracker_translation_id: String::new(),
+            nav_generation: 0,
             pending_voice_paraphrase: None,
             rolling_words: Vec::new(),
             last_transcript: String::new(),
@@ -333,6 +336,7 @@ impl Presenter {
         self.picker_book = None;
         self.picker_filter.clear();
         self.voice_banner = VoiceBanner::None;
+        self.nav_generation = self.nav_generation.wrapping_add(1);
         self.pending_voice_paraphrase = None;
         self.tracker_translation_id.clear();
         self.rolling_words.clear();
@@ -387,6 +391,9 @@ impl Presenter {
     }
 
     fn set_verse_internal(&mut self, verse: VerseRef, dir: f32, now: f64, record_history: bool) {
+        // Any explicit navigation supersedes in-flight async voice paraphrase lookups.
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.pending_voice_paraphrase = None;
         if self.anim_verse != Some(verse) {
             let prev = self.verse;
             let had_live_verse = self.anim_verse.is_some();
@@ -2225,5 +2232,46 @@ mod tests {
         let web = p.resolve(&lib, "web");
         p.sync_tracker(&web);
         assert_eq!(p.tracker.progress(), 0.0, "translation switch must reset ReadingTracker progress");
+    }
+
+    #[test]
+    fn navigation_invalidates_pending_voice_paraphrase_so_old_speech_never_overrides() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        let mut sem = semantic::SemanticController::default();
+
+        let mut p = Presenter::default();
+        p.verse = VerseRef::new(BookId(42), 3, 16);
+        p.pending_voice_paraphrase = Some(voice::PendingVoiceParaphrase {
+            window: "all things work together for good to them that love god".into(),
+            lex_sugs: Vec::new(),
+            matched_exact: false,
+            origin_verse: p.verse,
+            nav_gen: p.nav_generation,
+            translation_id: settings.translation.clone(),
+            queued_at: 1.0,
+        });
+
+        // Operator navigates to Psalm 23:1 before async lookup finishes -> clears pending lookup.
+        let ps23 = VerseRef::new(BookId(18), 23, 1);
+        p.set_verse(ps23, 2.0);
+        assert!(p.pending_voice_paraphrase.is_none());
+        assert!(!p.poll_pending_voice_paraphrase(&lib, &settings, &mut sem, 5.0));
+        assert_eq!(p.verse, ps23);
+
+        // Even if a stale pending lookup existed with an old nav_gen or translation, poll drops it.
+        p.pending_voice_paraphrase = Some(voice::PendingVoiceParaphrase {
+            window: "all things work together for good".into(),
+            lex_sugs: Vec::new(),
+            matched_exact: false,
+            origin_verse: ps23,
+            nav_gen: p.nav_generation.wrapping_sub(1),
+            translation_id: settings.translation.clone(),
+            queued_at: 1.0,
+        });
+        assert!(!p.poll_pending_voice_paraphrase(&lib, &settings, &mut sem, 5.0));
+        assert!(p.pending_voice_paraphrase.is_none());
+        assert_eq!(p.verse, ps23);
     }
 }

@@ -813,14 +813,19 @@ pub fn prev_verse_ref(library: &Library, translation_id: &str, cur: VerseRef) ->
             return Some(VerseRef::new(cur_ch.book(), cur_ch.chapter(), p_num));
         }
     }
-    // Step back to last verse of previous chapter. Calling `library.chapter` also triggers
-    // prefetch if an online chapter isn't cached yet; keep the stage at the boundary until the
-    // chapter is ready so we don't jump to verse 1 when the true target is the last verse.
+    // Step back to last verse of previous chapter. When an online previous chapter is still
+    // loading (`Chapter::Pending`), stay at the boundary until its verse count is known so we
+    // don't flash verse 1; for unavailable/error states, still step to verse 1 so the stage
+    // surfaces the chapter error message.
     let prev_ch = cur_ch.prev()?;
-    if let Chapter::Ready(pt) = library.chapter(translation_id, prev_ch)
-        && let Some(pv) = pt.verses_in(prev_ch).last()
-    {
-        return Some(VerseRef::new(prev_ch.book(), prev_ch.chapter(), pv.number));
+    match library.chapter(translation_id, prev_ch) {
+        Chapter::Ready(pt) => {
+            let last_num = pt.verses_in(prev_ch).last().map(|pv| pv.number).unwrap_or(1);
+            Some(VerseRef::new(prev_ch.book(), prev_ch.chapter(), last_num))
+        }
+        Chapter::Pending => None,
+        Chapter::NoKey | Chapter::Missing | Chapter::Failed(_) => {
+            Some(VerseRef::new(prev_ch.book(), prev_ch.chapter(), 1))
+        }
     }
-    None
 }

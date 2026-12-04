@@ -568,8 +568,6 @@ impl State {
         if !cache_valid {
             self.cached = sermon::load_best_transcript(&item.dir).map(|(is_clean, md, txt)| {
                 let items = sermon::parse_transcript_markdown(&md);
-                let row_heights =
-                    items.iter().map(|it| estimate_transcript_row_height(it, READER_MEASURE)).collect();
                 CachedTranscript {
                     dir: item.dir.clone(),
                     has_clean: item.has_clean_transcript,
@@ -579,7 +577,7 @@ impl State {
                     plain_text: txt,
                     items,
                     cached_measure: 0,
-                    row_heights,
+                    row_heights: Vec::new(),
                 }
             });
         }
