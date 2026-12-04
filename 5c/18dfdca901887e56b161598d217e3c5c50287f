@@ -1,0 +1,24 @@
+crates/app/src/pages/sermons.rs
+  h_f2e9db15305491 571-572,890-892,898-902,1107,1110-1112,1116-1118
+crates/app/src/presenter/console.rs
+  h_f2e9db15305491 76,112,1130,1133,1145
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 46,105-108,183-184,311-312,336-337,544,549,558,560-568,688,693,700,708,711,715-723,2174-2228
+crates/app/src/presenter/stage.rs
+  h_f2e9db15305491 74,95,104,116,122,219,225,686,816-818,825
+crates/app/src/presenter/voice.rs
+  h_f2e9db15305491 25-33,324,333,533,555,609,621-622,626-653,655-657,659-695,697-711,713-723,725-733,735-776,779,951-962,964,992,994,998,1042,1044,1046,1064,1101,1103,1129-1149,1266-1282
+crates/app/src/semantic.rs
+  h_f2e9db15305491 16,574,594,609,693,731,734-740,808-809,814-826,830-833,837-846
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5c18dfdca901887e56b161598d217e3c5c50287f",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
