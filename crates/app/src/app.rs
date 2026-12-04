@@ -84,6 +84,12 @@ pub struct Settings {
     /// or Single Screen (`false`).
     #[serde(default)]
     pub presenter_projector_mode: bool,
+    /// Persisted Presentation Mode stage colour theme.
+    #[serde(default)]
+    pub presenter_stage_theme: crate::presenter::StageTheme,
+    /// Persisted Presentation Mode previous/next wheel context toggle.
+    #[serde(default = "yes")]
+    pub presenter_show_next_preview: bool,
     /// Persisted pinned Main Sermon Text in Presentation Mode.
     #[serde(default)]
     pub presenter_main_text: Option<SavedVerse>,
@@ -158,6 +164,8 @@ impl Default for Settings {
             stt_auto_advance: true,
             stt_paraphrase_mode: crate::presenter::ParaphraseMode::AutoSmart,
             presenter_projector_mode: false,
+            presenter_stage_theme: crate::presenter::StageTheme::PureBlack,
+            presenter_show_next_preview: true,
             presenter_main_text: None,
             presenter_service_queue: Vec::new(),
             sermon_auto_clean_transcribe: false,
@@ -623,7 +631,7 @@ impl BibleApp {
     }
 
     fn poll_tasks(&mut self, _ctx: &egui::Context) {
-        if !self.presenter.active {
+        if !self.presenter.active && self.stt.needs_background_poll() {
             let _ = self.stt.poll();
         }
         while let Ok(r) = self.task_rx.try_recv() {
@@ -1043,7 +1051,11 @@ impl BibleApp {
                 let id = self.settings.translation.clone();
                 self.reader.step_selection(&self.library, &id, -1);
             }
-            Action::OpenPalette => self.palette = Some(CommandPalette::default()),
+            Action::OpenPalette => {
+                if !self.presenter.active {
+                    self.palette = Some(CommandPalette::default());
+                }
+            }
             Action::OpenSearch(q) => {
                 self.settings.sidebar_open = true;
                 self.settings.sidebar_tab = SidebarTab::Search;
@@ -1054,7 +1066,11 @@ impl BibleApp {
                 self.settings.sidebar_open = true;
                 self.settings.sidebar_tab = t;
             }
-            Action::OpenSettings(tab) => self.settings_ui = Some(SettingsUi::new(tab, &self.library)),
+            Action::OpenSettings(tab) => {
+                if !self.presenter.active {
+                    self.settings_ui = Some(SettingsUi::new(tab, &self.library));
+                }
+            }
             Action::FontSize(d) => self.settings.typo.size = (self.settings.typo.size + d).clamp(12.0, 34.0),
             Action::FontReset => self.settings.typo.size = Typography::default().size,
             Action::SetTheme(t) => {
@@ -1188,9 +1204,7 @@ impl BibleApp {
             }
             Action::TogglePresenter => {
                 if self.presenter.active {
-                    let _ = self.stt.stop_recording();
-                    self.stt.stop();
-                    self.presenter.exit(ctx);
+                    self.presenter.request_exit(ctx, &self.library, &self.settings, &mut self.stt);
                 } else {
                     let target = self
                         .reader
@@ -1243,7 +1257,11 @@ impl BibleApp {
                     self.toast(ctx, format!("{e:#}"));
                 }
             }
-            Action::ShowShortcuts => self.shortcuts_open = !self.shortcuts_open,
+            Action::ShowShortcuts => {
+                if !self.presenter.active {
+                    self.shortcuts_open = !self.shortcuts_open;
+                }
+            }
             Action::CheckForUpdates => crate::updater::check_for_updates(true),
             Action::ScrollLines(n) => {
                 let lh = self.settings.typo.size * self.settings.typo.line_height;
@@ -2844,7 +2862,6 @@ impl eframe::App for BibleApp {
         // Keep standalone sermon recording, staged batch transcription, model downloads, and
         // Settings audio checks polling smoothly outside Presentation Mode.
         if self.stt.needs_background_poll() {
-            let _ = self.stt.poll();
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         #[cfg(target_os = "macos")]
@@ -3190,6 +3207,8 @@ impl eframe::App for BibleApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.stt.stop_recording();
+        self.stt.stop();
         self.reading.finish(&mut self.study);
         self.settings.chapter = self.reader.location.0.0;
         self.settings.verse = self.reader.location.1;
