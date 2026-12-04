@@ -43,7 +43,7 @@ use crate::widgets::{self, Button, CapsuleButton, Kind};
 
 use console::{ChapterListCache, SearchCache, show_recording_pill_left, show_translation_popup};
 use stage::{StageColors, StageGalleyCache, blend_color, paint_stage, truncate_utf8};
-use voice::{VoiceCommandKey, plain_verse_text, sync_tracker};
+use voice::{VoiceCommandKey, plain_verse_text};
 
 /// Active tab in the Operator Console right-hand desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,6 +102,10 @@ pub struct Presenter {
     pub live_status: Option<String>,
     /// Live 2-verse reading tracker (active verse + faded next-verse preview handoff).
     tracker: ReadingTracker,
+    /// Translation ID currently synced into `tracker` so live translation switches reset it.
+    tracker_translation_id: String,
+    /// Pending off-UI-thread semantic paraphrase lookup for finalized live speech.
+    pending_voice_paraphrase: Option<voice::PendingVoiceParaphrase>,
     /// Rolling window of recent finalized words for cross-chunk reference/quote detection.
     rolling_words: Vec<String>,
     /// Most recent transcript line heard from the local STT engine.
@@ -176,6 +180,8 @@ impl Default for Presenter {
             entered_fullscreen: false,
             live_status: None,
             tracker: ReadingTracker::new(),
+            tracker_translation_id: String::new(),
+            pending_voice_paraphrase: None,
             rolling_words: Vec::new(),
             last_transcript: String::new(),
             voice_banner: VoiceBanner::None,
@@ -302,6 +308,8 @@ impl Presenter {
     ) {
         if stt.is_recording() {
             let wake_ctx = ctx.clone();
+            // `stop_recording_with_handoff` returns `Option<SermonSummary>` and records any save or
+            // handoff warning directly into `stt.last_sermon_notice`.
             let _ = stt.stop_recording_with_handoff(
                 library.data_dir(),
                 settings.stt_model,
@@ -325,6 +333,8 @@ impl Presenter {
         self.picker_book = None;
         self.picker_filter.clear();
         self.voice_banner = VoiceBanner::None;
+        self.pending_voice_paraphrase = None;
+        self.tracker_translation_id.clear();
         self.rolling_words.clear();
         self.last_transcript.clear();
         self.live_status = None;
@@ -531,11 +541,12 @@ impl Presenter {
         }
         let mut ready = 0usize;
         let mut pending = 0usize;
+        let mut unavailable = 0usize;
         for ch in &chapters {
             match library.chapter(translation_id, *ch) {
                 Chapter::Ready(_) => ready += 1,
                 Chapter::Pending => pending += 1,
-                _ => {}
+                Chapter::NoKey | Chapter::Missing | Chapter::Failed(_) => unavailable += 1,
             }
         }
         let abbrev = library
@@ -544,8 +555,17 @@ impl Presenter {
             .unwrap_or_else(|| translation_id.to_uppercase());
         self.preload_notice = Some(if chapters.is_empty() {
             "Add passages above to preload.".into()
-        } else if pending == 0 {
+        } else if pending == 0 && unavailable == 0 {
             format!("All {ready} chapter{} ready offline in {abbrev} cache.", if ready == 1 { "" } else { "s" })
+        } else if pending == 0 {
+            format!(
+                "{ready} ready, {unavailable} unavailable in {abbrev} (check API key or translation coverage)."
+            )
+        } else if unavailable > 0 {
+            format!(
+                "Preloading {pending} chapter{} into {abbrev} ({ready} ready, {unavailable} unavailable)…",
+                if pending == 1 { "" } else { "s" }
+            )
         } else {
             format!(
                 "Preloading {pending} chapter{} into {abbrev} cache ({ready} already ready)…",
@@ -665,18 +685,19 @@ impl Presenter {
 
         // Resolve stage first so ReadingTracker has the exact current + faded next verse text.
         let mut content = self.resolve(library, &settings.translation);
-        sync_tracker(&mut self.tracker, &content);
+        self.sync_tracker(&content);
 
         // Drain live local STT transcripts, staged batch progress, & download updates.
         let transcripts = stt.poll();
         let mut verse_changed = false;
-        let before = self.verse;
+        let mut before = self.verse;
         let mut trans_before = settings.translation.clone();
         for (text, is_final) in transcripts {
             self.process_transcript_with_semantic(
                 library,
                 settings,
                 Some(&mut stt.semantic),
+                Some(&ctx),
                 &text,
                 is_final,
                 now,
@@ -684,11 +705,21 @@ impl Presenter {
             );
             if self.verse != before || settings.translation != trans_before {
                 verse_changed = true;
+                before = self.verse;
                 trans_before = settings.translation.clone();
                 let updated = self.resolve(library, &settings.translation);
-                sync_tracker(&mut self.tracker, &updated);
+                self.sync_tracker(&updated);
                 content = updated;
             }
+        }
+        // Complete any off-UI-thread semantic paraphrase lookup that finished this frame.
+        if self.poll_pending_voice_paraphrase(library, settings, &mut stt.semantic, now)
+            && self.verse != before
+        {
+            verse_changed = true;
+            let updated = self.resolve(library, &settings.translation);
+            self.sync_tracker(&updated);
+            content = updated;
         }
         // Snapshot translation AFTER transcript commands so voice `SwitchTranslation` applies on this frame.
         let translation_id = settings.translation.clone();
@@ -2139,5 +2170,60 @@ mod tests {
         assert!(p.rolling_words.is_empty());
         assert!(p.last_transcript.is_empty());
         assert!(p.live_status.is_none());
+    }
+
+    #[test]
+    fn unexpired_auto_recovery_is_not_overwritten_by_quick_picks_and_pending_clears_rolling_words() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = false;
+        let mut actions = Vec::new();
+
+        // 1. Queuing a PendingJump clears rolling_words so dismissal doesn't re-parse stale words.
+        let mut p = Presenter::default();
+        p.verse = VerseRef::new(BookId(42), 3, 16);
+        p.process_transcript(&lib, &mut settings, "turn to romans chapter eight verse twenty eight", true, 1.0, &mut actions);
+        assert!(p.pending_jump().is_some(), "expected PendingJump when stt_auto_jump is false");
+        assert!(p.rolling_words.is_empty(), "PendingJump should clear rolling_words");
+
+        // 2. Unexpired AutoRecovery banner must not be replaced by a subsequent Tier-2 QuickPicks match.
+        settings.stt_auto_jump = true;
+        settings.stt_paraphrase_mode = ParaphraseMode::ConfirmOnly;
+        p.verse = VerseRef::new(BookId(44), 8, 28);
+        p.voice_banner = VoiceBanner::AutoRecovery(AutoRecovery {
+            previous_verse: VerseRef::new(BookId(42), 3, 16),
+            projected_label: "Romans 8:28".into(),
+            alternates: Vec::new(),
+            expires_at: 10.0,
+        });
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "god loved humanity so deeply he gave his son for eternal life",
+            true,
+            5.0,
+            &mut actions,
+        );
+        assert!(
+            p.auto_recovery().is_some(),
+            "unexpired AutoRecovery banner must survive a medium-confidence Tier-2 match"
+        );
+    }
+
+    #[test]
+    fn sync_tracker_resets_when_translation_id_changes_on_same_verse() {
+        let lib = test_library();
+        let mut p = Presenter::default();
+        p.verse = VerseRef::new(BookId(42), 3, 16);
+
+        let kjv = p.resolve(&lib, "kjv");
+        p.sync_tracker(&kjv);
+        let _ = p.tracker.feed("for god so loved the world that he gave his only begotten son", 1.0);
+        assert!(p.tracker.progress() > 0.35);
+
+        let web = p.resolve(&lib, "web");
+        p.sync_tracker(&web);
+        assert_eq!(p.tracker.progress(), 0.0, "translation switch must reset ReadingTracker progress");
     }
 }

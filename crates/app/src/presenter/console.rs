@@ -73,7 +73,7 @@ impl ChapterListCache {
             self.row_heights.reserve(self.verses.len());
             self.prefix_y.clear();
             self.prefix_y.reserve(self.verses.len() + 1);
-            let wrap_w = (row_w - 60.0).max(120.0);
+            let wrap_w = (row_w - 76.0).max(120.0);
             let mut y = 6.0_f32;
             for (_, snippet) in &self.verses {
                 self.prefix_y.push(y);
@@ -109,6 +109,7 @@ pub(super) struct SearchCache {
     hits: Vec<(VerseRef, String, String)>,
     paraphrase_query: String,
     paraphrase_translation_id: String,
+    paraphrase_chapter: Option<ChapterIdx>,
     paraphrase_sem_included: bool,
     paraphrase_hits: Vec<VoiceSuggestion>,
     last_typed_query: String,
@@ -1126,8 +1127,10 @@ impl Presenter {
                 sem_pending = true;
             }
 
+            let cur_ch = self.verse.chapter_idx();
             let cache_stale = self.search_cache.paraphrase_query != query_str
                 || self.search_cache.paraphrase_translation_id != settings.translation
+                || self.search_cache.paraphrase_chapter != Some(cur_ch)
                 || (sem_included && !self.search_cache.paraphrase_sem_included);
 
             if cache_stale {
@@ -1139,6 +1142,7 @@ impl Presenter {
                     build_hybrid_suggestions(&refs, &lex_sugs, &sem_hits, false, 5);
                 self.search_cache.paraphrase_query = query_str.clone();
                 self.search_cache.paraphrase_translation_id = settings.translation.clone();
+                self.search_cache.paraphrase_chapter = Some(cur_ch);
                 self.search_cache.paraphrase_sem_included = sem_included;
             }
         }

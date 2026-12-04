@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -570,7 +571,7 @@ pub enum SemanticStatus {
     Error(String),
 }
 
-type AsyncSearchResult = (String, usize, Vec<(VerseRef, f32)>);
+type AsyncSearchResult = (u64, String, usize, Vec<(VerseRef, f32)>);
 
 enum BgEvent {
     Progress(SemanticStatus),
@@ -590,6 +591,7 @@ pub struct SemanticController {
     last_results: Vec<(VerseRef, f32)>,
     pending_async_query: Option<String>,
     async_search_rx: Option<Receiver<AsyncSearchResult>>,
+    search_gen: Arc<AtomicU64>,
 }
 
 impl Default for SemanticController {
@@ -604,6 +606,7 @@ impl Default for SemanticController {
             last_results: Vec::new(),
             pending_async_query: None,
             async_search_rx: None,
+            search_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -687,6 +690,7 @@ impl SemanticController {
         self.last_results.clear();
         self.pending_async_query = None;
         self.async_search_rx = None;
+        self.search_gen.fetch_add(1, Ordering::Relaxed);
         let _ = remove_semantic_model(data_dir);
         self.status = SemanticStatus::NotInstalled;
     }
@@ -724,13 +728,16 @@ impl SemanticController {
         }
 
         let mut search_done = false;
+        let cur_gen = self.search_gen.load(Ordering::Relaxed);
         if let Some(rx) = &self.async_search_rx {
             match rx.try_recv() {
-                Ok((query, want, hits)) => {
-                    self.last_query = query;
-                    self.last_limit = want;
-                    self.last_results = hits;
-                    self.pending_async_query = None;
+                Ok((res_gen, query, want, hits)) => {
+                    if res_gen == cur_gen {
+                        self.last_query = query;
+                        self.last_limit = want;
+                        self.last_results = hits;
+                        self.pending_async_query = None;
+                    }
                     search_done = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -798,21 +805,44 @@ impl SemanticController {
         let idx = self.index.as_ref()?.clone();
         let q = trimmed.to_string();
         let want = limit.max(8);
+        let my_gen = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_flag = self.search_gen.clone();
         let (tx, rx) = mpsc::channel();
         self.pending_async_query = Some(q.clone());
         self.async_search_rx = Some(rx);
         let _ = std::thread::Builder::new().name("semantic-search".into()).spawn(move || {
-            let hits = if let Ok(mut guard) = emb.lock()
-                && let Ok(qvec) = guard.embed_one(&q)
-            {
-                idx.search(&qvec, want)
+            // Skip obsolete queries superseded while waiting to start or acquire the embedder lock.
+            if gen_flag.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let hits = if let Ok(mut guard) = emb.lock() {
+                if gen_flag.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                if let Ok(qvec) = guard.embed_one(&q) {
+                    idx.search(&qvec, want)
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
-            let _ = tx.send((q, want, hits));
-            wake();
+            if gen_flag.load(Ordering::Relaxed) == my_gen {
+                let _ = tx.send((my_gen, q, want, hits));
+                wake();
+            }
         });
         None
+    }
+
+    /// Returns cached results for `query` if an earlier sync or async search already completed.
+    pub fn cached_result_for(&self, query: &str, limit: usize) -> Option<Vec<(VerseRef, f32)>> {
+        let trimmed = query.trim();
+        if trimmed == self.last_query && self.last_limit >= limit {
+            Some(self.last_results.iter().take(limit).copied().collect())
+        } else {
+            None
+        }
     }
 }
 

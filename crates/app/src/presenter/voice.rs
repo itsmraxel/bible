@@ -22,6 +22,15 @@ use crate::widgets::{self, Button, Kind};
 use super::Presenter;
 use super::stage::{ResolvedVerse, StageContent, format_vref, truncate_utf8};
 
+/// In-flight async semantic paraphrase lookup queued from a finalized live transcript.
+pub(super) struct PendingVoiceParaphrase {
+    pub window: String,
+    pub lex_sugs: Vec<speech_match::VerseSuggestion>,
+    pub matched_exact: bool,
+    pub translation_id: String,
+    pub queued_at: f64,
+}
+
 /// Spoken verse suggestion awaiting 1-click confirmation when Auto-Jump is off (or on lower-confidence quote matches).
 #[derive(Debug, Clone)]
 pub struct PendingJump {
@@ -312,7 +321,7 @@ impl Presenter {
         now: f64,
         actions: &mut Vec<Action>,
     ) {
-        self.process_transcript_with_semantic(library, settings, None, text, is_final, now, actions);
+        self.process_transcript_with_semantic(library, settings, None, None, text, is_final, now, actions);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -321,6 +330,7 @@ impl Presenter {
         library: &Library,
         settings: &mut Settings,
         mut semantic: Option<&mut SemanticController>,
+        wake_ctx: Option<&egui::Context>,
         text: &str,
         is_final: bool,
         now: f64,
@@ -520,6 +530,7 @@ impl Presenter {
                             self.rolling_words.clear();
                             self.live_status = Some(format!("Spoken reference → {label}"));
                         } else {
+                            self.rolling_words.clear();
                             self.voice_banner = VoiceBanner::PendingJump(PendingJump {
                                 vref: target,
                                 label,
@@ -541,7 +552,7 @@ impl Presenter {
         //    the faded next-verse preview).
         if settings.stt_auto_advance && !self.advance_locked {
             let stage = self.resolve(library, &settings.translation);
-            sync_tracker(&mut self.tracker, &stage);
+            self.sync_tracker(&stage);
             match self.tracker.feed(trimmed, now) {
                 TrackerEvent::AdvanceNext => {
                     if self.step_next(library, &settings.translation, now) {
@@ -595,6 +606,7 @@ impl Presenter {
                         self.rolling_words.clear();
                         self.live_status = Some(format!("Matched quote → {label}"));
                     } else if !self.advance_locked {
+                        self.rolling_words.clear();
                         self.voice_banner = VoiceBanner::PendingJump(PendingJump {
                             vref: verse,
                             label,
@@ -606,76 +618,165 @@ impl Presenter {
             }
 
             // 3b. Hybrid (lexical + local ONNX semantic) paraphrase ranking + 3-Tier Automation.
+            //     Dispatch ONNX semantic embedding asynchronously when `wake_ctx` is available so
+            //     live speech never stalls the presenter UI thread.
             if !locals.is_empty() {
                 let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
                 let lex_sugs = speech_match::suggest_verses(&refs, &window, Some(self.verse), 6);
-                let sem_hits = semantic.as_mut().map(|s| s.search(&window, 8)).unwrap_or_default();
-                let fused = build_hybrid_suggestions(&refs, &lex_sugs, &sem_hits, matched_exact, 3);
-                if !fused.is_empty() {
-                    self.voice_suggestions = fused.clone();
+                let sem_hits_opt = match (semantic.as_mut(), wake_ctx) {
+                    (Some(sem), Some(ctx)) if sem.is_ready() => {
+                        let wake = ctx.clone();
+                        sem.search_async(&window, 8, move || wake.request_repaint())
+                    }
+                    (Some(sem), None) if sem.is_ready() => Some(sem.search(&window, 8)),
+                    _ => Some(Vec::new()),
+                };
+
+                if let Some(sem_hits) = sem_hits_opt {
+                    self.pending_voice_paraphrase = None;
+                    self.apply_paraphrase_fusion(
+                        &refs,
+                        settings,
+                        &window,
+                        &lex_sugs,
+                        &sem_hits,
+                        matched_exact,
+                        now,
+                    );
+                } else {
+                    self.pending_voice_paraphrase = Some(PendingVoiceParaphrase {
+                        window,
+                        lex_sugs,
+                        matched_exact,
+                        translation_id: settings.translation.clone(),
+                        queued_at: now,
+                    });
                 }
+            }
+        }
+    }
 
-                // 3-Tier Paraphrase Projection (only when not already handled by exact quote and not locked).
-                if !matched_exact && !fused.is_empty() && !self.advance_locked {
-                    let word_count = window.split_whitespace().count();
-                    if word_count >= 5 {
-                        let top = &fused[0];
-                        let top1 = top.score;
-                        let top2 = fused.get(1).map_or(0.0, |s| s.score);
-                        let margin = top1 - top2;
-                        let has_cue = speech_match::has_scripture_cue(&window);
-                        let auto_allowed = settings.stt_auto_jump
-                            && settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
+    /// Completes any pending off-UI-thread semantic paraphrase lookup once `semantic` delivers hits.
+    /// Returns `true` if a pending lookup was finalized this frame.
+    pub(super) fn poll_pending_voice_paraphrase(
+        &mut self,
+        library: &Library,
+        settings: &Settings,
+        semantic: &mut SemanticController,
+        now: f64,
+    ) -> bool {
+        let Some(pend) = self.pending_voice_paraphrase.as_ref() else {
+            return false;
+        };
+        let ready_hits = semantic.cached_result_for(&pend.window, 8);
+        let timed_out = !semantic.is_searching() && (now - pend.queued_at) > 2.0;
+        if ready_hits.is_none() && !timed_out {
+            return false;
+        }
+        let Some(pend) = self.pending_voice_paraphrase.take() else {
+            return false;
+        };
+        let sem_hits = ready_hits.unwrap_or_default();
+        let locals = local_paraphrase_translations(library, &pend.translation_id);
+        if locals.is_empty() {
+            return true;
+        }
+        let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
+        self.apply_paraphrase_fusion(
+            &refs,
+            settings,
+            &pend.window,
+            &pend.lex_sugs,
+            &sem_hits,
+            pend.matched_exact,
+            now,
+        );
+        true
+    }
 
-                        let tier1_auto = auto_allowed
-                            && match settings.stt_paraphrase_mode {
-                                ParaphraseMode::AutoSmart => {
-                                    (top1 >= 0.78 && margin >= 0.10)
-                                        || (has_cue && top1 >= 0.62 && margin >= 0.08)
-                                }
-                                ParaphraseMode::SoloHandsFree => {
-                                    (top1 >= 0.68 && margin >= 0.08)
-                                        || (has_cue && top1 >= 0.56 && margin >= 0.06)
-                                }
-                                ParaphraseMode::ConfirmOnly => false,
-                            };
+    #[allow(clippy::too_many_arguments)]
+    fn apply_paraphrase_fusion(
+        &mut self,
+        refs: &[&Translation],
+        settings: &Settings,
+        window: &str,
+        lex_sugs: &[speech_match::VerseSuggestion],
+        sem_hits: &[(VerseRef, f32)],
+        matched_exact: bool,
+        now: f64,
+    ) {
+        let fused = build_hybrid_suggestions(refs, lex_sugs, sem_hits, matched_exact, 3);
+        if !fused.is_empty() {
+            self.voice_suggestions = fused.clone();
+        }
 
-                        let cooldown_active =
-                            self.last_paraphrase_jump.is_some_and(|(_, ts)| (now - ts).abs() < 6.0)
-                                || self
-                                    .last_spoken_jump
-                                    .is_some_and(|(v, ts)| v == top.vref && (now - ts).abs() < 6.0);
+        // 3-Tier Paraphrase Projection (only when not already handled by exact quote and not locked).
+        if !matched_exact && !fused.is_empty() && !self.advance_locked {
+            let word_count = window.split_whitespace().count();
+            if word_count >= 5 {
+                let top = &fused[0];
+                let top1 = top.score;
+                let top2 = fused.get(1).map_or(0.0, |s| s.score);
+                let margin = top1 - top2;
+                let has_cue = speech_match::has_scripture_cue(window);
+                let auto_allowed = settings.stt_auto_jump
+                    && settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
 
-                        if tier1_auto && top.vref != self.verse && !cooldown_active {
-                            // Tier 1: Clear winner -> project immediately + arm 6.5s Undo/Alternate bar!
-                            let prev_v = self.verse;
-                            let alternates: Vec<VoiceSuggestion> =
-                                fused.iter().skip(1).take(2).cloned().collect();
-                            self.set_verse(top.vref, now);
-                            self.last_spoken_jump = Some((top.vref, now));
-                            self.last_paraphrase_jump = Some((top.vref, now));
-                            self.rolling_words.clear();
-                            self.voice_banner = VoiceBanner::AutoRecovery(AutoRecovery {
-                                previous_verse: prev_v,
-                                projected_label: top.label.clone(),
-                                alternates,
-                                expires_at: now + 6.5,
-                            });
-                            self.live_status = Some(format!(
-                                "Paraphrase → {} ({:.0}%)",
-                                top.label,
-                                (top1 * 100.0).clamp(0.0, 100.0)
-                            ));
-                        } else if top1 >= 0.56 {
-                            // Tier 2: Ambiguous / medium confidence / ConfirmOnly -> populate instant Top-3 Quick-Pick Bar!
-                            self.voice_banner = VoiceBanner::QuickPicks {
-                                picks: fused.into_iter().take(3).collect(),
-                                at: now,
-                            };
+                let tier1_auto = auto_allowed
+                    && match settings.stt_paraphrase_mode {
+                        ParaphraseMode::AutoSmart => {
+                            (top1 >= 0.78 && margin >= 0.10)
+                                || (has_cue && top1 >= 0.62 && margin >= 0.08)
                         }
-                        // Tier 3 (< 0.56): Stay completely quiet on stage; Operator Search tab retains suggestions.
+                        ParaphraseMode::SoloHandsFree => {
+                            (top1 >= 0.68 && margin >= 0.08)
+                                || (has_cue && top1 >= 0.56 && margin >= 0.06)
+                        }
+                        ParaphraseMode::ConfirmOnly => false,
+                    };
+
+                let cooldown_active =
+                    self.last_paraphrase_jump.is_some_and(|(_, ts)| (now - ts).abs() < 6.0)
+                        || self
+                            .last_spoken_jump
+                            .is_some_and(|(v, ts)| v == top.vref && (now - ts).abs() < 6.0);
+
+                if tier1_auto && top.vref != self.verse && !cooldown_active {
+                    // Tier 1: Clear winner -> project immediately + arm 6.5s Undo/Alternate bar!
+                    let prev_v = self.verse;
+                    let alternates: Vec<VoiceSuggestion> =
+                        fused.iter().skip(1).take(2).cloned().collect();
+                    self.set_verse(top.vref, now);
+                    self.last_spoken_jump = Some((top.vref, now));
+                    self.last_paraphrase_jump = Some((top.vref, now));
+                    self.rolling_words.clear();
+                    self.voice_banner = VoiceBanner::AutoRecovery(AutoRecovery {
+                        previous_verse: prev_v,
+                        projected_label: top.label.clone(),
+                        alternates,
+                        expires_at: now + 6.5,
+                    });
+                    self.live_status = Some(format!(
+                        "Paraphrase → {} ({:.0}%)",
+                        top.label,
+                        (top1 * 100.0).clamp(0.0, 100.0)
+                    ));
+                } else if top1 >= 0.56 {
+                    // Keep an unexpired AutoRecovery (Undo + Alternates) banner ahead of ordinary
+                    // QuickPicks so the operator's 6.5s Undo window is never erased prematurely.
+                    let has_active_recovery = matches!(
+                        &self.voice_banner,
+                        VoiceBanner::AutoRecovery(rec) if now < rec.expires_at
+                    );
+                    if !has_active_recovery {
+                        // Tier 2: Ambiguous / medium confidence / ConfirmOnly -> instant Top-3 Quick-Pick Bar!
+                        self.voice_banner = VoiceBanner::QuickPicks {
+                            picks: fused.into_iter().take(3).collect(),
+                            at: now,
+                        };
                     }
                 }
+                // Tier 3 (< 0.56): Stay completely quiet on stage; Operator Search tab retains suggestions.
             }
         }
     }
@@ -847,8 +948,20 @@ impl Presenter {
         }
 
         // Mutually exclusive VoiceBanner: PendingJump | AutoRecovery | QuickPicks.
-        match self.voice_banner.clone() {
+        // Borrow `&self.voice_banner` (zero per-frame Vec clones) and apply any clicked action after.
+        enum BannerAction {
+            None,
+            AcceptJump(VerseRef),
+            Dismiss,
+            UndoRecovery,
+            PickRecoveryAlt(usize),
+            PickQuick(usize),
+        }
+        let mut banner_action = BannerAction::None;
+        let mut handled_banner = false;
+        match &self.voice_banner {
             VoiceBanner::PendingJump(pending) => {
+                handled_banner = true;
                 let banner = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 36.0));
                 ui.painter().rect_filled(banner, 8.0, p.accent_soft);
                 ui.painter().rect_stroke(banner, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
@@ -876,15 +989,13 @@ impl Presenter {
                     p.ink,
                 );
                 if jresp.clicked() {
-                    self.set_verse(pending.vref, now);
-                    self.clear_voice_banner();
-                    self.rolling_words.clear();
+                    banner_action = BannerAction::AcceptJump(pending.vref);
                 } else if dresp.clicked() {
-                    self.clear_voice_banner();
+                    banner_action = BannerAction::Dismiss;
                 }
-                return;
             }
             VoiceBanner::AutoRecovery(rec) => {
+                handled_banner = true;
                 let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
                 ui.painter().rect_filled(bar, 8.0, p.accent_soft);
                 ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
@@ -928,11 +1039,11 @@ impl Presenter {
                     }
                 }
                 if dis_resp.clicked() {
-                    self.clear_voice_banner();
+                    banner_action = BannerAction::Dismiss;
                 } else if uresp.clicked() {
-                    self.undo_auto_paraphrase(now);
+                    banner_action = BannerAction::UndoRecovery;
                 } else if let Some(ai) = chosen_alt {
-                    self.select_recovery_alternate(ai, now);
+                    banner_action = BannerAction::PickRecoveryAlt(ai);
                 }
                 let secs_left = (rec.expires_at - now).max(0.0).ceil() as u32;
                 let sub = format!(
@@ -948,9 +1059,9 @@ impl Presenter {
                     text::SMALL.font(),
                     p.ink_3,
                 );
-                return;
             }
             VoiceBanner::QuickPicks { picks, .. } if !picks.is_empty() => {
+                handled_banner = true;
                 let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
                 ui.painter().rect_filled(bar, 8.0, p.accent_soft);
                 ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
@@ -987,9 +1098,9 @@ impl Presenter {
                     }
                 }
                 if dis_resp.clicked() {
-                    self.clear_voice_banner();
+                    banner_action = BannerAction::Dismiss;
                 } else if let Some(idx) = chosen {
-                    self.select_quick_pick(idx, now);
+                    banner_action = BannerAction::PickQuick(idx);
                 }
                 let preview_sug = hovered_idx.and_then(|i| picks.get(i)).or_else(|| picks.first());
                 let preview_line = if let Some(sug) = preview_sug {
@@ -1012,9 +1123,29 @@ impl Presenter {
                     text::SMALL.font(),
                     p.ink_2,
                 );
-                return;
             }
             VoiceBanner::QuickPicks { .. } | VoiceBanner::None => {}
+        }
+        if handled_banner {
+            match banner_action {
+                BannerAction::None => {}
+                BannerAction::AcceptJump(vref) => {
+                    self.set_verse(vref, now);
+                    self.clear_voice_banner();
+                    self.rolling_words.clear();
+                }
+                BannerAction::Dismiss => self.clear_voice_banner(),
+                BannerAction::UndoRecovery => {
+                    let _ = self.undo_auto_paraphrase(now);
+                }
+                BannerAction::PickRecoveryAlt(ai) => {
+                    let _ = self.select_recovery_alternate(ai, now);
+                }
+                BannerAction::PickQuick(idx) => {
+                    let _ = self.select_quick_pick(idx, now);
+                }
+            }
+            return;
         }
 
         // Inline 1-click model download when no speech model is installed yet.
@@ -1132,14 +1263,23 @@ pub(super) fn plain_verse_text(v: &ResolvedVerse) -> String {
     v.translation.find(v.vref).map(|vv| vv.plain_text()).unwrap_or_default()
 }
 
-pub(super) fn sync_tracker(tracker: &mut ReadingTracker, content: &StageContent) {
-    if let StageContent::Ready { current, next, .. } = content {
-        let cur_text = current.translation.find(current.vref).map(|v| v.plain_text()).unwrap_or_default();
-        let (next_ref, next_text) = match next {
-            Some(n) => (Some(n.vref), n.translation.find(n.vref).map(|v| v.plain_text())),
-            None => (None, None),
-        };
-        tracker.sync_verses(current.vref, &cur_text, next_ref, next_text.as_deref());
+impl Presenter {
+    /// Synchronizes `ReadingTracker` with the current and next verse text, resetting tracker state
+    /// whenever the active translation changes so live translation switches never retain stale tokens.
+    pub(super) fn sync_tracker(&mut self, content: &StageContent) {
+        if let StageContent::Ready { current, next, .. } = content {
+            if self.tracker_translation_id != current.translation_id {
+                self.tracker = ReadingTracker::new();
+                self.tracker_translation_id = current.translation_id.clone();
+            }
+            let cur_text =
+                current.translation.find(current.vref).map(|v| v.plain_text()).unwrap_or_default();
+            let (next_ref, next_text) = match next {
+                Some(n) => (Some(n.vref), n.translation.find(n.vref).map(|v| v.plain_text())),
+                None => (None, None),
+            };
+            self.tracker.sync_verses(current.vref, &cur_text, next_ref, next_text.as_deref());
+        }
     }
 }
 

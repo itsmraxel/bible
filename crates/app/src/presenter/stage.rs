@@ -71,7 +71,7 @@ impl StageTheme {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StageColors {
     pub(super) bg: Color32,
     pub(super) ink: Color32,
@@ -92,6 +92,7 @@ pub struct ResolvedVerse {
     pub vref: VerseRef,
     pub end_verse: u8,
     pub reference_label: String,
+    pub translation_id: String,
     pub translation_abbrev: String,
     pub copyright: String,
     /// Backing translation + global verse index for styled span/mark rendering.
@@ -100,6 +101,7 @@ pub struct ResolvedVerse {
 }
 
 /// What the stage currently holds (ready, loading from online API, or error).
+#[allow(clippy::large_enum_variant)]
 pub enum StageContent {
     Ready { prev: Option<ResolvedVerse>, current: ResolvedVerse, next: Option<ResolvedVerse> },
     Pending { reference_label: String, translation_abbrev: String },
@@ -111,11 +113,13 @@ struct StageLayoutKey {
     vref: VerseRef,
     prev_vref: Option<VerseRef>,
     next_vref: Option<VerseRef>,
+    translation_id: String,
     translation_abbrev: String,
     w_bucket: i32,
     h_bucket: i32,
     stage_theme: StageTheme,
     app_theme: Theme,
+    colors: StageColors,
     show_wheel_context: bool,
     red_letters: bool,
     alpha_bucket: u8,
@@ -212,11 +216,13 @@ pub(super) fn paint_stage(
                 vref: current.vref,
                 prev_vref: prev.as_ref().map(|v| v.vref),
                 next_vref: next.as_ref().map(|v| v.vref),
+                translation_id: current.translation_id.clone(),
                 translation_abbrev: current.translation_abbrev.clone(),
                 w_bucket: (w * 2.0).round() as i32,
                 h_bucket: (h * 2.0).round() as i32,
                 stage_theme,
                 app_theme,
+                colors,
                 show_wheel_context,
                 red_letters,
                 alpha_bucket,
@@ -677,6 +683,7 @@ fn make_resolved(
         vref,
         end_verse,
         reference_label,
+        translation_id: translation_id.to_string(),
         translation_abbrev,
         copyright,
         translation: t,
@@ -806,12 +813,14 @@ pub fn prev_verse_ref(library: &Library, translation_id: &str, cur: VerseRef) ->
             return Some(VerseRef::new(cur_ch.book(), cur_ch.chapter(), p_num));
         }
     }
-    // Step back to last verse of previous chapter.
+    // Step back to last verse of previous chapter. Calling `library.chapter` also triggers
+    // prefetch if an online chapter isn't cached yet; keep the stage at the boundary until the
+    // chapter is ready so we don't jump to verse 1 when the true target is the last verse.
     let prev_ch = cur_ch.prev()?;
     if let Chapter::Ready(pt) = library.chapter(translation_id, prev_ch)
         && let Some(pv) = pt.verses_in(prev_ch).last()
     {
         return Some(VerseRef::new(prev_ch.book(), prev_ch.chapter(), pv.number));
     }
-    Some(VerseRef::new(prev_ch.book(), prev_ch.chapter(), 1))
+    None
 }

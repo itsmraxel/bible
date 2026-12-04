@@ -568,7 +568,8 @@ impl State {
         if !cache_valid {
             self.cached = sermon::load_best_transcript(&item.dir).map(|(is_clean, md, txt)| {
                 let items = sermon::parse_transcript_markdown(&md);
-                let row_heights = items.iter().map(estimate_transcript_row_height).collect();
+                let row_heights =
+                    items.iter().map(|it| estimate_transcript_row_height(it, READER_MEASURE)).collect();
                 CachedTranscript {
                     dir: item.dir.clone(),
                     has_clean: item.has_clean_transcript,
@@ -886,12 +887,19 @@ impl State {
         ScrollArea::vertical().id_salt(("sermon-reader", &item.dir)).auto_shrink([false, false]).show_viewport(
             &mut body_ui,
             |ui, viewport| {
+                // Eliminate egui's default 6pt vertical gap between allocated rows so offscreen
+                // spacer sums match rendered row heights identically without scroll drift.
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let avail_w = ui.available_width();
                 let measure = (avail_w - pad_x * 2.0).clamp(240.0, READER_MEASURE);
                 let measure_bucket = (measure / 8.0).round() as u32;
                 if cached.cached_measure != measure_bucket || cached.row_heights.len() != cached.items.len() {
                     cached.cached_measure = measure_bucket;
-                    cached.row_heights = cached.items.iter().map(estimate_transcript_row_height).collect();
+                    cached.row_heights = cached
+                        .items
+                        .iter()
+                        .map(|it| estimate_transcript_row_height(it, measure))
+                        .collect();
                 }
                 let left_pad = pad_x;
 
@@ -1096,14 +1104,18 @@ impl State {
     }
 }
 
-fn estimate_transcript_row_height(item: &TranscriptItem) -> f32 {
+fn estimate_transcript_row_height(item: &TranscriptItem, measure: f32) -> f32 {
     match item {
         TranscriptItem::Verse { text, .. } => {
-            let lines = (text.len() / 68).max(1) as f32;
+            let wrap_w = (measure - 36.0).max(160.0);
+            let chars_per_line = (wrap_w / 8.2).max(16.0);
+            let lines = (text.chars().count() as f32 / chars_per_line).ceil().max(1.0);
             64.0 + lines * 24.0
         }
         TranscriptItem::Spoken { text, mentioned_verses, .. } => {
-            let lines = (text.len() / 72).max(1) as f32;
+            let wrap_w = (measure - 86.0).max(160.0);
+            let chars_per_line = (wrap_w / 7.8).max(16.0);
+            let lines = (text.chars().count() as f32 / chars_per_line).ceil().max(1.0);
             let chips = if mentioned_verses.is_empty() { 0.0 } else { 32.0 };
             12.0 + (lines * 23.0).max(22.0) + chips
         }
