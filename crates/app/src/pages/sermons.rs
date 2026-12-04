@@ -35,6 +35,9 @@ struct CachedTranscript {
     markdown: String,
     plain_text: String,
     items: Vec<TranscriptItem>,
+    /// Cached per-item layout heights for virtualized transcript scrolling.
+    cached_measure: u32,
+    row_heights: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -278,7 +281,19 @@ impl State {
             self.selected.as_ref().and_then(|sel| sermons.iter().find(|s| &s.dir == sel)).cloned();
 
         if let Some(item) = selected_item {
-            self.show_viewer(ui, p, viewer_rect, &data_dir, &item, settings, stt, actions);
+            let is_active_recording =
+                stt.is_recording() && sermons.first().is_some_and(|newest| newest.dir == item.dir);
+            self.show_viewer(
+                ui,
+                p,
+                viewer_rect,
+                &data_dir,
+                &item,
+                is_active_recording,
+                settings,
+                stt,
+                actions,
+            );
         } else {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(viewer_rect));
             child.centered_and_justified(|ui| {
@@ -355,23 +370,30 @@ impl State {
         }
 
         let src_lbl = format!("{} ›", settings.stt_source_mode.short_label());
-        let (src_r, src_resp) = Button::new(Kind::Secondary, &src_lbl).small().show_right(
-            ui,
-            p,
-            rec_r.left() - 8.0,
-            cy,
-            Id::unique("sermons-hdr-source"),
-        );
-        crate::menu::popup(&src_resp, p).show(|ui| {
-            ui.set_min_width(280.0);
-            for mode in AudioSourceMode::ALL {
-                let on = settings.stt_source_mode == mode;
-                if ui.selectable_label(on, mode.label()).clicked() {
-                    settings.stt_source_mode = mode;
-                    ui.close();
+        let (src_r, src_resp) = Button::new(Kind::Secondary, &src_lbl)
+            .small()
+            .enabled(!stt.is_recording())
+            .show_right(
+                ui,
+                p,
+                rec_r.left() - 8.0,
+                cy,
+                Id::unique("sermons-hdr-source"),
+            );
+        if stt.is_recording() {
+            src_resp.on_disabled_hover_text("Stop recording to change audio input");
+        } else {
+            crate::menu::popup(&src_resp, p).show(|ui| {
+                ui.set_min_width(280.0);
+                for mode in AudioSourceMode::ALL {
+                    let on = settings.stt_source_mode == mode;
+                    if ui.selectable_label(on, mode.label()).clicked() {
+                        settings.stt_source_mode = mode;
+                        ui.close();
+                    }
                 }
-            }
-        });
+            });
+        }
 
         // Left heading + subtitle (with live red recording indicator & RMS bar when recording).
         let title_w = (src_r.left() - left - 16.0).max(120.0);
@@ -511,12 +533,10 @@ impl State {
                     p.ink_3,
                 );
 
-                if resp.clicked() {
-                    if self.selected.as_ref() != Some(&item.dir) {
-                        self.selected = Some(item.dir.clone());
-                        self.renaming = None;
-                        self.confirm_delete = None;
-                    }
+                if resp.clicked() && self.selected.as_ref() != Some(&item.dir) {
+                    self.selected = Some(item.dir.clone());
+                    self.renaming = None;
+                    self.confirm_delete = None;
                 }
                 let _ = i;
             }
@@ -532,6 +552,7 @@ impl State {
         rect: Rect,
         data_dir: &Path,
         item: &SermonSummary,
+        is_active_recording: bool,
         settings: &Settings,
         stt: &mut SttController,
         actions: &mut Vec<Action>,
@@ -555,6 +576,8 @@ impl State {
                     markdown: md,
                     plain_text: txt,
                     items,
+                    cached_measure: 0,
+                    row_heights: Vec::new(),
                 }
             });
         }
@@ -742,8 +765,13 @@ impl State {
             crate::app::reveal(&item.dir);
         }
 
-        // Right-aligned 2-click safe Delete button.
-        let confirming_del = self.confirm_delete.as_ref() == Some(&item.dir);
+        // Right-aligned 2-click safe Delete button (guarded while recording or transcribing this session).
+        let is_active_batch = stt.batch_progress().is_some_and(|bp| bp.sermon_dir == item.dir);
+        let delete_blocked = is_active_recording || is_active_batch;
+        if delete_blocked && self.confirm_delete.as_ref() == Some(&item.dir) {
+            self.confirm_delete = None;
+        }
+        let confirming_del = !delete_blocked && self.confirm_delete.as_ref() == Some(&item.dir);
         if confirming_del {
             let (cancel_r, cancel_resp) = Button::new(Kind::Ghost, "Cancel").small().show_right(
                 &mut child,
@@ -780,14 +808,19 @@ impl State {
                 }
             }
         } else {
-            let (_, del_resp) = Button::new(Kind::Ghost, "Delete").small().show_right(
-                &mut child,
-                p,
-                right,
-                act_y,
-                Id::unique("sermon-act-delete"),
-            );
-            if del_resp.clicked() {
+            let (_, del_resp) = Button::new(Kind::Ghost, "Delete")
+                .small()
+                .enabled(!delete_blocked)
+                .show_right(
+                    &mut child,
+                    p,
+                    right,
+                    act_y,
+                    Id::unique("sermon-act-delete"),
+                );
+            if delete_blocked {
+                del_resp.on_disabled_hover_text("Stop recording or transcription before deleting");
+            } else if del_resp.clicked() {
                 self.confirm_delete = Some(item.dir.clone());
             }
         }
@@ -809,7 +842,7 @@ impl State {
                 } else {
                     "This sermon folder does not contain spoken transcript lines yet."
                 },
-                buttons: if item.part_count > 0 {
+                buttons: if item.part_count > 0 && stt.batch_progress().is_none() {
                     if has_model {
                         &[Button::new(Kind::Primary, "Run Clean Transcript")]
                     } else {
@@ -845,12 +878,27 @@ impl State {
             return;
         }
 
-        let is_clean = self.cached.as_ref().is_some_and(|c| c.is_clean);
-        ScrollArea::vertical().id_salt(("sermon-reader", &item.dir)).auto_shrink([false, false]).show(
+        let Some(cached) = self.cached.as_mut() else {
+            return;
+        };
+        let is_clean = cached.is_clean;
+        ScrollArea::vertical().id_salt(("sermon-reader", &item.dir)).auto_shrink([false, false]).show_viewport(
             &mut body_ui,
-            |ui| {
+            |ui, viewport| {
+                // Eliminate egui's default 6pt vertical gap between allocated rows so offscreen
+                // spacer sums match rendered row heights identically without scroll drift.
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let avail_w = ui.available_width();
                 let measure = (avail_w - pad_x * 2.0).clamp(240.0, READER_MEASURE);
+                let measure_bucket = (measure / 8.0).round() as u32;
+                if cached.cached_measure != measure_bucket || cached.row_heights.len() != cached.items.len() {
+                    cached.cached_measure = measure_bucket;
+                    cached.row_heights = cached
+                        .items
+                        .iter()
+                        .map(|it| estimate_transcript_row_height(it, measure))
+                        .collect();
+                }
                 let left_pad = pad_x;
 
                 ui.add_space(20.0);
@@ -867,8 +915,38 @@ impl State {
                 );
                 ui.add_space(10.0);
 
-                for (idx, entry) in items.iter().enumerate() {
-                    match entry {
+                // Virtualize long transcripts: skip shaping & painting entries outside the viewport + overscan.
+                let header_offset = 52.0;
+                let vis_top = (viewport.top() - 360.0).max(0.0);
+                let vis_bot = viewport.bottom() + 360.0;
+                let mut y_cursor = header_offset;
+                let mut first_vis = cached.items.len();
+                let mut last_vis = cached.items.len();
+                let mut prefix_h = 0.0f32;
+                let mut suffix_h = 0.0f32;
+
+                for (idx, &est_h) in cached.row_heights.iter().enumerate() {
+                    let row_bot = y_cursor + est_h;
+                    if row_bot < vis_top {
+                        prefix_h += est_h;
+                    } else if y_cursor <= vis_bot {
+                        if first_vis == cached.items.len() {
+                            first_vis = idx;
+                        }
+                        last_vis = idx + 1;
+                    } else {
+                        suffix_h += est_h;
+                    }
+                    y_cursor = row_bot;
+                }
+
+                if prefix_h > 0.0 {
+                    ui.add_space(prefix_h);
+                }
+
+                for idx in first_vis..last_vis {
+                    let entry = &cached.items[idx];
+                    let measured_h = match entry {
                         TranscriptItem::Verse {
                             timestamp,
                             reference_label,
@@ -890,8 +968,9 @@ impl State {
                             );
                             let galley = ui.painter().layout_job(job);
                             let card_h = 34.0 + galley.size().y + 18.0;
+                            let total_h = card_h + 12.0;
                             let (outer, _) =
-                                ui.allocate_exact_size(vec2(avail_w, card_h + 12.0), Sense::hover());
+                                ui.allocate_exact_size(vec2(avail_w, total_h), Sense::hover());
                             let card = Rect::from_min_size(
                                 pos2(outer.left() + left_pad, outer.top() + 4.0),
                                 vec2(measure, card_h),
@@ -946,6 +1025,7 @@ impl State {
                             }
 
                             ui.painter().galley(pos2(card.left() + 16.0, card.top() + 36.0), galley, p.ink);
+                            total_h
                         }
                         TranscriptItem::Spoken { timestamp, text: spoken, mentioned_verses } => {
                             let ts_col = 72.0;
@@ -1007,12 +1087,36 @@ impl State {
                                     }
                                 }
                             }
+                            row_h
                         }
-                    }
+                    };
+                    cached.row_heights[idx] = measured_h;
+                }
+
+                if suffix_h > 0.0 {
+                    ui.add_space(suffix_h);
                 }
                 ui.add_space(36.0);
             },
         );
+    }
+}
+
+fn estimate_transcript_row_height(item: &TranscriptItem, measure: f32) -> f32 {
+    match item {
+        TranscriptItem::Verse { text, .. } => {
+            let wrap_w = (measure - 36.0).max(160.0);
+            let chars_per_line = (wrap_w / 8.2).max(16.0);
+            let lines = (text.chars().count() as f32 / chars_per_line).ceil().max(1.0);
+            64.0 + lines * 24.0
+        }
+        TranscriptItem::Spoken { text, mentioned_verses, .. } => {
+            let wrap_w = (measure - 86.0).max(160.0);
+            let chars_per_line = (wrap_w / 7.8).max(16.0);
+            let lines = (text.chars().count() as f32 / chars_per_line).ceil().max(1.0);
+            let chips = if mentioned_verses.is_empty() { 0.0 } else { 32.0 };
+            12.0 + (lines * 23.0).max(22.0) + chips
+        }
     }
 }
 

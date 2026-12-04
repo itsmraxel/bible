@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use bible_core::VerseRef;
@@ -52,14 +54,59 @@ pub fn index_path(data_dir: &Path) -> PathBuf {
     semantic_dir(data_dir).join("verses-bsb-i8.bin")
 }
 
-/// True when `model_quantized.onnx` and `vocab.txt` are installed on disk.
-pub fn is_model_installed(data_dir: &Path) -> bool {
-    model_onnx_path(data_dir).is_file() && vocab_path(data_dir).is_file()
+const INSTALL_CACHE_TTL: Duration = Duration::from_millis(1500);
+
+type SemanticDiskCache = HashMap<PathBuf, (bool, bool, Instant)>;
+
+fn disk_cache() -> &'static Mutex<SemanticDiskCache> {
+    static CACHE: OnceLock<Mutex<SemanticDiskCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// True when the pre-built quantized verse vector index exists on disk.
+/// Clears cached semantic model/index disk availability checks for `data_dir`.
+pub fn invalidate_install_cache(data_dir: &Path) {
+    if let Ok(mut map) = disk_cache().lock() {
+        map.remove(data_dir);
+    }
+}
+
+fn cached_disk_status_with_ttl(data_dir: &Path, ttl: Duration) -> (bool, bool) {
+    if ttl.is_zero() {
+        let model_ok = model_onnx_path(data_dir).is_file() && vocab_path(data_dir).is_file();
+        let idx_ok = index_path(data_dir).is_file();
+        return (model_ok, idx_ok);
+    }
+    // Hold the cache lock across the disk probe so an intervening install/removal invalidation
+    // cannot be overwritten by a stale probe result.
+    let Ok(mut map) = disk_cache().lock() else {
+        let model_ok = model_onnx_path(data_dir).is_file() && vocab_path(data_dir).is_file();
+        let idx_ok = index_path(data_dir).is_file();
+        return (model_ok, idx_ok);
+    };
+    let now = Instant::now();
+    if let Some(&(model_ok, idx_ok, checked_at)) = map.get(data_dir)
+        && now.duration_since(checked_at) < ttl
+    {
+        return (model_ok, idx_ok);
+    }
+    let model_ok = model_onnx_path(data_dir).is_file() && vocab_path(data_dir).is_file();
+    let idx_ok = index_path(data_dir).is_file();
+    map.insert(data_dir.to_path_buf(), (model_ok, idx_ok, Instant::now()));
+    (model_ok, idx_ok)
+}
+
+fn cached_disk_status(data_dir: &Path) -> (bool, bool) {
+    cached_disk_status_with_ttl(data_dir, INSTALL_CACHE_TTL)
+}
+
+/// True when `model_quantized.onnx` and `vocab.txt` are installed on disk (cached with 1.5 s TTL).
+pub fn is_model_installed(data_dir: &Path) -> bool {
+    cached_disk_status(data_dir).0
+}
+
+/// True when the pre-built quantized verse vector index exists on disk (cached with 1.5 s TTL).
 pub fn is_index_ready(data_dir: &Path) -> bool {
-    index_path(data_dir).is_file()
+    cached_disk_status(data_dir).1
 }
 
 /// Removes the semantic ONNX model and cached vector index from disk.
@@ -68,6 +115,7 @@ pub fn remove_semantic_model(data_dir: &Path) -> std::io::Result<()> {
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
+    invalidate_install_cache(data_dir);
     Ok(())
 }
 
@@ -523,6 +571,131 @@ pub enum SemanticStatus {
     Error(String),
 }
 
+type AsyncSearchResult = (u64, String, usize, Vec<(VerseRef, f32)>);
+
+/// Independent async semantic search channel + single-entry cache.
+///
+/// Keeping separate slots for Operator Search (`ui_search`) and Live Voice (`voice_search`)
+/// ensures an interactive search box query never cancels or evicts an in-flight live speech lookup.
+struct AsyncSearchSlot {
+    last_query: String,
+    last_limit: usize,
+    last_results: Vec<(VerseRef, f32)>,
+    pending_query: Option<String>,
+    rx: Option<Receiver<AsyncSearchResult>>,
+    gen_counter: Arc<AtomicU64>,
+}
+
+impl Default for AsyncSearchSlot {
+    fn default() -> Self {
+        Self {
+            last_query: String::new(),
+            last_limit: 0,
+            last_results: Vec::new(),
+            pending_query: None,
+            rx: None,
+            gen_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl AsyncSearchSlot {
+    fn clear(&mut self) {
+        self.last_query.clear();
+        self.last_limit = 0;
+        self.last_results.clear();
+        self.pending_query = None;
+        self.rx = None;
+        self.gen_counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn is_searching(&self) -> bool {
+        self.pending_query.is_some()
+    }
+
+    fn cached(&self, query: &str, limit: usize) -> Option<Vec<(VerseRef, f32)>> {
+        let trimmed = query.trim();
+        if trimmed == self.last_query && self.last_limit >= limit {
+            Some(self.last_results.iter().take(limit).copied().collect())
+        } else {
+            None
+        }
+    }
+
+    fn poll(&mut self) {
+        let mut done = false;
+        let cur_gen = self.gen_counter.load(Ordering::Relaxed);
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok((res_gen, query, want, hits)) => {
+                    if res_gen == cur_gen {
+                        self.last_query = query;
+                        self.last_limit = want;
+                        self.last_results = hits;
+                        self.pending_query = None;
+                    }
+                    done = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_query = None;
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.rx = None;
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        emb: Arc<Mutex<MiniLmEmbedder>>,
+        idx: Arc<VerseVectorIndex>,
+        query: &str,
+        limit: usize,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<Vec<(VerseRef, f32)>> {
+        let trimmed = query.trim();
+        if let Some(cached) = self.cached(trimmed, limit) {
+            return Some(cached);
+        }
+        if self.pending_query.as_deref() == Some(trimmed) {
+            return None;
+        }
+        let q = trimmed.to_string();
+        let want = limit.max(8);
+        let my_gen = self.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_flag = self.gen_counter.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending_query = Some(q.clone());
+        self.rx = Some(rx);
+        let _ = std::thread::Builder::new().name("semantic-search".into()).spawn(move || {
+            // Skip obsolete queries superseded while waiting to start or acquire the embedder lock.
+            if gen_flag.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let hits = if let Ok(mut guard) = emb.lock() {
+                if gen_flag.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                if let Ok(qvec) = guard.embed_one(&q) {
+                    idx.search(&qvec, want)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if gen_flag.load(Ordering::Relaxed) == my_gen {
+                let _ = tx.send((my_gen, q, want, hits));
+                wake();
+            }
+        });
+        None
+    }
+}
+
 enum BgEvent {
     Progress(SemanticStatus),
     Loaded { embedder: MiniLmEmbedder, index: VerseVectorIndex },
@@ -534,10 +707,10 @@ enum BgEvent {
 pub struct SemanticController {
     pub status: SemanticStatus,
     rx: Option<Receiver<BgEvent>>,
-    embedder: Option<MiniLmEmbedder>,
-    index: Option<VerseVectorIndex>,
-    last_query: String,
-    last_results: Vec<(VerseRef, f32)>,
+    embedder: Option<Arc<Mutex<MiniLmEmbedder>>>,
+    index: Option<Arc<VerseVectorIndex>>,
+    ui_search: AsyncSearchSlot,
+    voice_search: AsyncSearchSlot,
 }
 
 impl Default for SemanticController {
@@ -547,8 +720,8 @@ impl Default for SemanticController {
             rx: None,
             embedder: None,
             index: None,
-            last_query: String::new(),
-            last_results: Vec::new(),
+            ui_search: AsyncSearchSlot::default(),
+            voice_search: AsyncSearchSlot::default(),
         }
     }
 }
@@ -563,6 +736,14 @@ impl SemanticController {
             self.status,
             SemanticStatus::Downloading { .. } | SemanticStatus::Indexing { .. } | SemanticStatus::Loading
         )
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.ui_search.is_searching()
+    }
+
+    pub fn is_voice_searching(&self) -> bool {
+        self.voice_search.is_searching()
     }
 
     /// Lazily loads the model & index on a background thread if they are already cached on disk.
@@ -623,13 +804,13 @@ impl SemanticController {
         self.embedder = None;
         self.index = None;
         self.rx = None;
-        self.last_query.clear();
-        self.last_results.clear();
+        self.ui_search.clear();
+        self.voice_search.clear();
         let _ = remove_semantic_model(data_dir);
         self.status = SemanticStatus::NotInstalled;
     }
 
-    /// Polls background download / indexing / loading events.
+    /// Polls background download / indexing / loading and async search events.
     pub fn poll(&mut self) {
         let mut done = false;
         if let Some(rx) = &self.rx {
@@ -638,8 +819,8 @@ impl SemanticController {
                     Ok(BgEvent::Progress(st)) => self.status = st,
                     Ok(BgEvent::Loaded { embedder, index }) => {
                         let count = index.len();
-                        self.embedder = Some(embedder);
-                        self.index = Some(index);
+                        self.embedder = Some(Arc::new(Mutex::new(embedder)));
+                        self.index = Some(Arc::new(index));
                         self.status = SemanticStatus::Ready { verse_count: count };
                         done = true;
                         break;
@@ -660,30 +841,75 @@ impl SemanticController {
         if done {
             self.rx = None;
         }
+
+        self.ui_search.poll();
+        self.voice_search.poll();
     }
 
-    /// Queries the local semantic verse index (cached for identical queries so UI repaints cost 0 ms).
+    /// Queries the local semantic verse index synchronously (cached for identical queries).
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<(VerseRef, f32)> {
         let trimmed = query.trim();
         if trimmed.len() < 4 || self.embedder.is_none() || self.index.is_none() {
             return Vec::new();
         }
-        if trimmed == self.last_query && self.last_results.len() >= limit {
-            return self.last_results.iter().take(limit).copied().collect();
+        if let Some(cached) = self.voice_search.cached(trimmed, limit) {
+            return cached;
         }
-        let Some(emb) = self.embedder.as_mut() else {
+        let Some(emb) = self.embedder.as_ref() else {
             return Vec::new();
         };
         let Some(idx) = self.index.as_ref() else {
             return Vec::new();
         };
-        let Ok(qvec) = emb.embed_one(trimmed) else {
+        let Ok(mut guard) = emb.lock() else {
             return Vec::new();
         };
-        let hits = idx.search(&qvec, limit.max(8));
-        self.last_query = trimmed.to_string();
-        self.last_results = hits.clone();
+        let Ok(qvec) = guard.embed_one(trimmed) else {
+            return Vec::new();
+        };
+        let want = limit.max(8);
+        let hits = idx.search(&qvec, want);
+        self.voice_search.last_query = trimmed.to_string();
+        self.voice_search.last_limit = want;
+        self.voice_search.last_results = hits.clone();
         hits.into_iter().take(limit).collect()
+    }
+
+    /// Non-blocking semantic lookup for interactive UI search boxes (isolated from live voice).
+    pub fn search_async(
+        &mut self,
+        query: &str,
+        limit: usize,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<Vec<(VerseRef, f32)>> {
+        let trimmed = query.trim();
+        if trimmed.len() < 4 || !self.is_ready() {
+            return Some(Vec::new());
+        }
+        let emb = self.embedder.as_ref()?.clone();
+        let idx = self.index.as_ref()?.clone();
+        self.ui_search.dispatch(emb, idx, trimmed, limit, wake)
+    }
+
+    /// Non-blocking semantic lookup for live speech paraphrase matching (isolated from Operator Search).
+    pub fn search_voice_async(
+        &mut self,
+        query: &str,
+        limit: usize,
+        wake: impl Fn() + Send + 'static,
+    ) -> Option<Vec<(VerseRef, f32)>> {
+        let trimmed = query.trim();
+        if trimmed.len() < 4 || !self.is_ready() {
+            return Some(Vec::new());
+        }
+        let emb = self.embedder.as_ref()?.clone();
+        let idx = self.index.as_ref()?.clone();
+        self.voice_search.dispatch(emb, idx, trimmed, limit, wake)
+    }
+
+    /// Returns cached live-voice semantic results for `query` if completed.
+    pub fn cached_voice_result_for(&self, query: &str, limit: usize) -> Option<Vec<(VerseRef, f32)>> {
+        self.voice_search.cached(query, limit)
     }
 }
 
@@ -730,6 +956,7 @@ fn download_and_build(
         })?;
     }
 
+    invalidate_install_cache(data_dir);
     load_or_build_index(data_dir, tx, wake)
 }
 
@@ -780,12 +1007,11 @@ fn load_or_build_index(
 ) -> Result<(MiniLmEmbedder, VerseVectorIndex)> {
     let mut embedder = MiniLmEmbedder::load(data_dir)?;
     let idx_path = index_path(data_dir);
-    if idx_path.is_file() {
-        if let Ok(index) = VerseVectorIndex::load(&idx_path) {
-            if !index.is_empty() {
-                return Ok((embedder, index));
-            }
-        }
+    if idx_path.is_file()
+        && let Ok(index) = VerseVectorIndex::load(&idx_path)
+        && !index.is_empty()
+    {
+        return Ok((embedder, index));
     }
 
     // Build quantized vector index from bundled public-domain BSB (never copyrighted text!).
@@ -822,6 +1048,7 @@ fn load_or_build_index(
 
     let index = VerseVectorIndex::from_entries(entries);
     index.save(&idx_path)?;
+    invalidate_install_cache(data_dir);
     Ok((embedder, index))
 }
 
@@ -887,5 +1114,35 @@ mod tests {
         assert_eq!(fused[0].2, "Semantic + Paraphrase");
         assert_eq!(fused[1].0, rom_8_28, "semantic-only Rom 8:28 should rank #2: {fused:?}");
         assert_eq!(fused[1].2, "Semantic Match");
+    }
+
+    #[test]
+    fn install_status_cache_respects_ttl_and_invalidation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bible-rs-sem-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        invalidate_install_cache(&tmp);
+
+        let ttl = Duration::from_secs(60);
+        assert_eq!(cached_disk_status_with_ttl(&tmp, ttl), (false, false));
+
+        // Create model + vocab + index files on disk; cached value remains false until invalidated.
+        let sdir = semantic_dir(&tmp);
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(model_onnx_path(&tmp), b"stub").unwrap();
+        fs::write(vocab_path(&tmp), b"stub").unwrap();
+        fs::write(index_path(&tmp), b"stub").unwrap();
+        assert_eq!(cached_disk_status_with_ttl(&tmp, ttl), (false, false));
+
+        invalidate_install_cache(&tmp);
+        assert_eq!(cached_disk_status_with_ttl(&tmp, ttl), (true, true));
+
+        // remove_semantic_model must also invalidate cache immediately.
+        remove_semantic_model(&tmp).unwrap();
+        assert_eq!(cached_disk_status_with_ttl(&tmp, ttl), (false, false));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

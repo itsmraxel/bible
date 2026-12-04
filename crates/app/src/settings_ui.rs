@@ -2042,6 +2042,7 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
     let devices: Vec<String> = stt.input_devices().to_vec();
     let mut refresh_devices = false;
     let mut toggle_audio_test = false;
+    let mut audio_cfg_changed = false;
     let is_testing = stt.is_testing_audio();
     let is_live = stt.is_active() || stt.is_recording();
     let level = (stt.level() * 3.5).clamp(0.0, 1.0);
@@ -2072,8 +2073,9 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
                     ui.set_min_width(290.0);
                     for mode in AudioSourceMode::ALL {
                         let on = settings.stt_source_mode == mode;
-                        if ui.selectable_label(on, mode.label()).clicked() {
+                        if ui.selectable_label(on, mode.label()).clicked() && !on {
                             settings.stt_source_mode = mode;
+                            audio_cfg_changed = true;
                         }
                     }
                 });
@@ -2103,13 +2105,17 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
                 );
                 crate::menu::popup(&resp, p).show(|ui| {
                     ui.set_min_width(240.0);
-                    if ui.selectable_label(settings.stt_device.is_none(), "System Default").clicked() {
+                    if ui.selectable_label(settings.stt_device.is_none(), "System Default").clicked()
+                        && settings.stt_device.is_some()
+                    {
                         settings.stt_device = None;
+                        audio_cfg_changed = true;
                     }
                     for dev in &devices {
                         let on = settings.stt_device.as_deref() == Some(dev.as_str());
-                        if ui.selectable_label(on, dev).clicked() {
+                        if ui.selectable_label(on, dev).clicked() && !on {
                             settings.stt_device = Some(dev.clone());
+                            audio_cfg_changed = true;
                         }
                     }
                 });
@@ -2264,6 +2270,8 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
         } else {
             stt.start_audio_test(settings.stt_source_mode, settings.stt_device.as_deref());
         }
+    } else if audio_cfg_changed && stt.is_testing_audio() {
+        stt.start_audio_test(settings.stt_source_mode, settings.stt_device.as_deref());
     }
     ui.add_space(16.0);
 
