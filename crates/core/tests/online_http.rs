@@ -119,6 +119,8 @@ fn esv_fetches_with_token_and_caches_on_disk() {
     assert!(matches!(lib.chapter("esv", jn3), Chapter::NoKey));
     lib.set_api_key("esv-api-key", "SECRET").unwrap();
     let Chapter::Ready(t) = wait_ready(&lib, "esv", jn3, &rx) else { panic!("not ready") };
+    assert_eq!(t.meta.abbrev, "ESV");
+    assert_eq!(t.meta.name, "English Standard Version");
     assert!(t.find(VerseRef::new(BookId(42), 3, 16)).unwrap().text.starts_with("For God so loved"));
     let reqs = log.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
@@ -130,7 +132,9 @@ fn esv_fetches_with_token_and_caches_on_disk() {
     let (notify2, rx2) = notifier();
     let mut lib2 = Library::open(&dir, notify2);
     lib2.add_online_with_source(cfg, Arc::new(Esv::with_base(&base)));
-    assert!(matches!(wait_ready(&lib2, "esv", jn3, &rx2), Chapter::Ready(_)));
+    let Chapter::Ready(cached_t) = wait_ready(&lib2, "esv", jn3, &rx2) else { panic!("not ready") };
+    assert_eq!(cached_t.meta.abbrev, "ESV");
+    assert_eq!(cached_t.meta.name, "English Standard Version");
     assert_eq!(log.lock().unwrap().len(), 1);
     lib.set_api_key("esv-api-key", "").unwrap();
     let _ = std::fs::remove_dir_all(&dir);

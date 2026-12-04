@@ -1668,6 +1668,82 @@ mod tests {
     }
 
     #[test]
+    fn resolve_stage_populates_translation_abbrev_for_online_translations() {
+        use bible_core::model::{TranslationBuilder, TranslationMeta};
+        use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        struct EmptyMetaOnline;
+        impl Source for EmptyMetaOnline {
+            fn policy(&self) -> CachePolicy {
+                CachePolicy {
+                    max_verses: 500,
+                    book_share: BookShare::Any,
+                    max_age_secs: 3600,
+                    min_request_interval: Duration::ZERO,
+                }
+            }
+            fn needs_key(&self) -> bool {
+                false
+            }
+            fn fetch(&self, _key: &str, c: ChapterIdx) -> anyhow::Result<FetchedChapter> {
+                // Mirrors real online parsers that build chapter translations with empty abbrev.
+                let mut b = TranslationBuilder::new(TranslationMeta::default());
+                b.begin_book(c.book());
+                b.begin_chapter(c.chapter() as u32);
+                b.begin_verse(1, 1);
+                b.text("The book of the generation of Jesus Christ, the son of David, the son of Abraham.");
+                Ok(FetchedChapter { chapter: b.finish(), copyright: Some("© Test".into()), fums_token: None })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bible-rs-stage-online-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, rx) = mpsc::channel();
+        let mut lib = Library::open(
+            &dir,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        let id = lib.add_online_with_source(
+            OnlineConfig {
+                id: "nlt".into(),
+                abbrev: "NLT".into(),
+                name: "New Living Translation".into(),
+                provider: ProviderKind::Nlt,
+                copyright: String::new(),
+            },
+            Arc::new(EmptyMetaOnline),
+        );
+
+        let mat1_1 = VerseRef::new(BookId(39), 1, 1);
+        let mut resolved = None;
+        for _ in 0..50 {
+            match resolve_stage(&lib, &id, mat1_1) {
+                StageContent::Ready { current, .. } => {
+                    resolved = Some(current);
+                    break;
+                }
+                StageContent::Pending { translation_abbrev, .. } => {
+                    assert_eq!(translation_abbrev, "NLT");
+                    let _ = rx.recv_timeout(Duration::from_millis(100));
+                }
+                StageContent::Error { message, .. } => panic!("unexpected stage error: {message}"),
+            }
+        }
+        let current = resolved.expect("online stage should become ready");
+        assert_eq!(current.reference_label, "Matthew 1:1");
+        assert_eq!(current.translation_abbrev, "NLT");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scroll_wheel_detent_rolls_forward_and_backward_with_direction() {
         let lib = test_library();
         let mut p = Presenter::default();

@@ -677,8 +677,16 @@ fn make_resolved(
     end_verse: u8,
 ) -> ResolvedVerse {
     let reference_label = format_ref(&t, vref, end_verse);
-    let translation_abbrev = t.meta.abbrev.clone();
-    let copyright = library.get(translation_id).map(|e| e.copyright()).unwrap_or_default();
+    let entry = library.get(translation_id);
+    let translation_abbrev = if !t.meta.abbrev.is_empty() {
+        t.meta.abbrev.clone()
+    } else {
+        entry
+            .map(|e| e.meta.abbrev.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| translation_id.to_uppercase())
+    };
+    let copyright = entry.map(|e| e.copyright()).unwrap_or_default();
     ResolvedVerse {
         vref,
         end_verse,

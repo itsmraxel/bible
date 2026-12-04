@@ -227,6 +227,7 @@ impl OnlineTranslation {
         let (tx, rx) = channel();
         let worker = Worker {
             id: config.id.clone(),
+            meta: meta.clone(),
             source: source.clone(),
             shared: shared.clone(),
             cache,
@@ -327,6 +328,7 @@ pub fn is_offline(message: &str) -> bool {
 
 struct Worker {
     id: String,
+    meta: TranslationMeta,
     source: Arc<dyn Source>,
     shared: Arc<Mutex<Shared>>,
     cache: Option<Arc<DiskCache>>,
@@ -335,13 +337,42 @@ struct Worker {
 }
 
 impl Worker {
+    /// Stamps the online translation's authoritative identity/attribution metadata onto a fetched or
+    /// cached chapter while preserving per-chapter structural flags (`red_letters`, `paragraphs`,
+    /// `headings`, `books`).
+    fn apply_meta(&self, chapter: &mut Translation, copyright: Option<&str>) {
+        chapter.meta.id = self.meta.id.clone();
+        chapter.meta.abbrev = self.meta.abbrev.clone();
+        chapter.meta.name = self.meta.name.clone();
+        if chapter.meta.language.is_empty() {
+            chapter.meta.language = self.meta.language.clone();
+        }
+        chapter.meta.license = self.meta.license.clone();
+        chapter.meta.source = self.meta.source.clone();
+        chapter.meta.origin = self.meta.origin.clone();
+        if let Some(cr) = copyright.filter(|c| !c.is_empty()) {
+            chapter.meta.copyright = cr.to_string();
+        } else if chapter.meta.copyright.is_empty() {
+            chapter.meta.copyright = self.meta.copyright.clone();
+        }
+    }
+
     fn run(self, rx: Receiver<ChapterIdx>) {
         let policy = self.source.policy();
         let mut last: Option<Instant> = None;
         while let Ok(c) = rx.recv() {
             // Disk cache first (no request needed).
-            if let Some(hit) = self.cache.as_ref().and_then(|d| d.get(&self.id, c, policy).ok().flatten()) {
-                self.store(c, Arc::new(hit.0), hit.1, policy);
+            if let Some((mut chapter, fums)) =
+                self.cache.as_ref().and_then(|d| d.get(&self.id, c, policy).ok().flatten())
+            {
+                self.apply_meta(&mut chapter, None);
+                if !chapter.meta.copyright.is_empty() {
+                    let mut s = self.shared.lock().unwrap();
+                    if s.copyright.as_deref().is_none_or(str::is_empty) {
+                        s.copyright = Some(chapter.meta.copyright.clone());
+                    }
+                }
+                self.store(c, Arc::new(chapter), fums, policy);
                 continue;
             }
             if let Some(t) = last {
@@ -355,7 +386,8 @@ impl Worker {
                 continue;
             }
             match self.source.fetch(key.as_deref().unwrap_or(""), c) {
-                Ok(f) => {
+                Ok(mut f) => {
+                    self.apply_meta(&mut f.chapter, f.copyright.as_deref());
                     if let Some(cache) = &self.cache {
                         let _ = cache.put(&self.id, c, &f.chapter, f.fums_token.as_deref(), policy);
                     }
@@ -767,5 +799,112 @@ pub(crate) mod tests {
     fn random_ids_differ() {
         assert_ne!(random_id(), random_id());
         assert_eq!(random_id().len(), 32);
+    }
+
+    #[test]
+    fn online_worker_stamps_meta_on_fresh_fetches_and_legacy_disk_cache() {
+        use crate::model::Style;
+
+        struct StubSource {
+            policy: CachePolicy,
+            red_letters: bool,
+        }
+        impl Source for StubSource {
+            fn policy(&self) -> CachePolicy {
+                self.policy
+            }
+            fn needs_key(&self) -> bool {
+                false
+            }
+            fn fetch(&self, _key: &str, c: ChapterIdx) -> Result<FetchedChapter> {
+                let mut b = TranslationBuilder::new(TranslationMeta::default());
+                b.begin_book(c.book());
+                b.begin_chapter(c.chapter() as u32);
+                b.begin_verse(1, 1);
+                if self.red_letters {
+                    b.push_style(Style::WordsOfJesus);
+                    b.text("Spoken words");
+                    b.pop_style(Style::WordsOfJesus);
+                } else {
+                    b.text("Plain verse");
+                }
+                Ok(FetchedChapter {
+                    chapter: b.finish(),
+                    copyright: Some("Provider Notice".into()),
+                    fums_token: None,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bible-rs-online-meta-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(DiskCache::open(&dir.join("cache.sqlite")).unwrap());
+        let pol = policy(500, BookShare::Any);
+        let mat1 = ChapterIdx::new(BookId(39), 1).unwrap();
+        let mat2 = ChapterIdx::new(BookId(39), 2).unwrap();
+
+        // Simulate a legacy cache entry stored before metadata stamping (empty abbrev/name, with red letters).
+        let mut legacy_builder = TranslationBuilder::new(TranslationMeta::default());
+        legacy_builder.begin_book(mat2.book());
+        legacy_builder.begin_chapter(mat2.chapter() as u32);
+        legacy_builder.begin_verse(1, 1);
+        legacy_builder.push_style(Style::WordsOfJesus);
+        legacy_builder.text("Legacy cached red-letter text");
+        legacy_builder.pop_style(Style::WordsOfJesus);
+        let legacy = legacy_builder.finish();
+        assert!(legacy.meta.abbrev.is_empty());
+        assert!(legacy.meta.red_letters);
+        cache.put("nlt", mat2, &legacy, None, pol).unwrap();
+
+        let (tx, rx) = channel();
+        let notify: NotifyFn = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let cfg = OnlineConfig {
+            id: "nlt".into(),
+            abbrev: "NLT".into(),
+            name: "New Living Translation".into(),
+            provider: ProviderKind::Nlt,
+            copyright: "Default NLT Notice".into(),
+        };
+        let ot = OnlineTranslation::new(
+            cfg,
+            Arc::new(StubSource { policy: pol, red_letters: true }),
+            Some(cache),
+            Arc::new(|| None),
+            notify,
+        );
+
+        let wait = |ch: ChapterIdx| -> Arc<Translation> {
+            for _ in 0..50 {
+                if let ChapterState::Ready(t) = ot.chapter(ch) {
+                    return t;
+                }
+                let _ = rx.recv_timeout(Duration::from_millis(100));
+            }
+            panic!("timed out waiting for chapter {ch:?}");
+        };
+
+        // 1. Fresh fetch receives full identity + provider copyright while keeping red_letters.
+        let fetched = wait(mat1);
+        assert_eq!(fetched.meta.id, "nlt");
+        assert_eq!(fetched.meta.abbrev, "NLT");
+        assert_eq!(fetched.meta.name, "New Living Translation");
+        assert_eq!(fetched.meta.copyright, "Provider Notice");
+        assert!(fetched.meta.red_letters);
+
+        // 2. Pre-existing disk cache hit with empty abbrev is hydrated on load without wiping cache.
+        let cached = wait(mat2);
+        assert_eq!(cached.meta.id, "nlt");
+        assert_eq!(cached.meta.abbrev, "NLT");
+        assert_eq!(cached.meta.name, "New Living Translation");
+        assert_eq!(cached.meta.copyright, "Default NLT Notice");
+        assert!(cached.meta.red_letters);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
