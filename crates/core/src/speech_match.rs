@@ -88,22 +88,24 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
         return None;
     }
 
-    // 1. Check explicit short navigation commands first (if near end of utterance).
-    if let Some(cmd) = detect_nav_command(&raw_tokens) {
-        return Some(cmd);
-    }
-
-    // 2. Try matching an explicit Book + Chapter (+ Verse) anywhere in the transcript,
-    //    preferring the LAST reference mentioned in the utterance ("not John 3, go to Romans 8:28").
+    // 1. Try matching an explicit Book + Chapter (+ Verse) anywhere in the transcript BEFORE
+    //    navigation phrases so utterances like "next scripture John 3:16" jump directly to John 3:16
+    //    rather than stepping one verse forward. Prefer the LAST reference mentioned ("not John 3,
+    //    go to Romans 8:28").
     let mut best_explicit: Option<(usize, Reference, f32)> = None;
     let n = raw_tokens.len();
 
     for start in 0..n {
-        if let Some((book, book_end, book_score)) = match_book_at(&raw_tokens, start) {
-            // Check for an ordinal BEFORE the book only if `match_book_at` didn't already consume it
-            // (it handles ordinals directly, including "first", "second", "third", "1st", "2nd", "3rd").
+        if let Some((book, book_end, book_score, ambiguous_alias)) = match_book_at(&raw_tokens, start) {
             let after = &raw_tokens[book_end..];
-            if let Some((reference, num_bonus)) = parse_numbers_for_book(book, after) {
+            if let Some((reference, num_bonus, has_number_cue)) = parse_numbers_for_book(book, after) {
+                // Ambiguous common-word aliases ("number", "act", "judge", "root", "king", "palm", "sam")
+                // require either an explicit Scripture lead-in cue ("turn to", "book of", "read", ...)
+                // or an explicit chapter/verse/colon marker so ordinary commentary ("point number one",
+                // "act one", "judge two") never causes false jumps.
+                if ambiguous_alias && !has_number_cue && !has_pre_book_cue(&raw_tokens, start) {
+                    continue;
+                }
                 let conf = (book_score * 0.72 + num_bonus * 0.28).clamp(0.0, 1.0);
                 // Prefer later references when confidence is similar; require >= 0.72.
                 if conf >= 0.72 {
@@ -123,6 +125,11 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
     // Also handle "twenty third psalm" / "23rd psalm" / "ninety first psalm".
     if let Some(reference) = parse_ordinal_psalm(&raw_tokens) {
         return Some(SpokenIntent::Reference { reference, confidence: 0.92, contextual: false });
+    }
+
+    // 2. Check explicit short navigation commands (anchored at word boundaries near utterance end).
+    if let Some(cmd) = detect_nav_command(&raw_tokens) {
+        return Some(cmd);
     }
 
     // 3. Contextual follow-ups relative to the currently projected verse:
@@ -149,7 +156,6 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
 
     // Consider tail up to 7 tokens so old words in a rolling buffer don't keep re-firing.
     let tail = if n > 7 { &tokens[n - 7..] } else { tokens };
-    let tail_joined = tail.join(" ");
 
     // 1. Live translation switch ("switch to NIV", "read that in KJV", "put it in NLT").
     if let Some(abbrev) = detect_translation_switch(tail) {
@@ -167,7 +173,7 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         "return to our text",
         "our main text",
     ] {
-        if tail_joined.ends_with(phrase) {
+        if ends_with_words(tail, phrase) {
             return Some(SpokenIntent::MainText);
         }
     }
@@ -205,7 +211,7 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         "start of the chapter",
         "from the beginning of the chapter",
     ] {
-        if tail_joined.ends_with(phrase) {
+        if ends_with_words(tail, phrase) {
             return Some(SpokenIntent::ChapterStart);
         }
     }
@@ -221,12 +227,12 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         "repeat that verse",
         "hold on this verse",
     ] {
-        if tail_joined.ends_with(phrase) {
+        if ends_with_words(tail, phrase) {
             return Some(SpokenIntent::HoldVerse);
         }
     }
     for phrase in ["resume reading", "unlock advance", "auto advance on"] {
-        if tail_joined.ends_with(phrase) {
+        if ends_with_words(tail, phrase) {
             return Some(SpokenIntent::ResumeReading);
         }
     }
@@ -258,11 +264,15 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         }
     }
 
-    // 7. Explicit multi-word Next / Prev verse cues (last 4 tokens).
+    // 7. Explicit multi-word Next / Prev verse cues (word-boundary anchored near utterance end).
     let tail4 = if n > 4 { &tokens[n - 4..] } else { tokens };
-    let tail4_joined = tail4.join(" ");
+    let tail4_clean = if tail4.last().is_some_and(|w| matches!(w.as_str(), "please" | "now")) {
+        &tail4[..tail4.len() - 1]
+    } else {
+        tail4
+    };
     for phrase in ["keep reading", "continue reading", "read on", "go on reading", "move on to the next"] {
-        if tail4_joined.ends_with(phrase) {
+        if ends_with_words(tail4_clean, phrase) {
             return Some(SpokenIntent::NextVerse);
         }
     }
@@ -278,12 +288,13 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         "verse before",
         "the verse before",
     ] {
-        if ends_with_words(tail4, phrase) {
+        if ends_with_words(tail4_clean, phrase) {
             return Some(SpokenIntent::PrevVerse);
         }
     }
-    for win in tail4.windows(2) {
-        let (a, b) = (win[0].as_str(), win[1].as_str());
+    if tail4_clean.len() >= 2 {
+        let a = tail4_clean[tail4_clean.len() - 2].as_str();
+        let b = tail4_clean[tail4_clean.len() - 1].as_str();
         if a == "next" && matches!(b, "verse" | "scripture" | "slide") {
             return Some(SpokenIntent::NextVerse);
         }
@@ -377,22 +388,32 @@ pub fn has_scripture_cue(transcript: &str) -> bool {
 
 fn detect_translation_switch(tail: &[String]) -> Option<String> {
     let joined = tail.join(" ");
-    let triggers = [
-        "switch to ",
-        "change to ",
-        "read in ",
-        "read that in ",
-        "put it in ",
-        "show in ",
-        "show it in ",
-        "use the ",
-        "use ",
+    let triggers: &[(&str, bool)] = &[
+        ("switch to ", true),
+        ("change to ", true),
+        ("read in ", true),
+        ("read that in ", true),
+        ("put it in ", true),
+        ("show in ", true),
+        ("show it in ", true),
+        ("use the ", false),
+        ("use ", false),
     ];
-    for trig in triggers {
+    for &(trig, strong_trigger) in triggers {
         if let Some(pos) = joined.rfind(trig) {
+            // Require word boundary before trigger so e.g. "refuse the message" never triggers "use the ".
+            if pos > 0 && joined.as_bytes()[pos - 1] != b' ' {
+                continue;
+            }
             let after = joined[pos + trig.len()..].trim();
             let after = after.strip_prefix("the ").unwrap_or(after);
-            if let Some(code) = match_translation_name(after) {
+            let has_explicit_suffix = after.ends_with(" version")
+                || after.ends_with(" translation")
+                || after.ends_with(" bible");
+            if let Some((code, ambiguous)) = match_translation_name(after) {
+                if ambiguous && !strong_trigger && !has_explicit_suffix {
+                    continue;
+                }
                 return Some(code.to_string());
             }
         }
@@ -400,31 +421,36 @@ fn detect_translation_switch(tail: &[String]) -> Option<String> {
     None
 }
 
-fn match_translation_name(s: &str) -> Option<&'static str> {
+/// Returns `(translation_code, is_ambiguous_common_word)`.
+fn match_translation_name(s: &str) -> Option<(&'static str, bool)> {
     let clean = s
         .trim_end_matches(" version")
         .trim_end_matches(" translation")
         .trim_end_matches(" bible")
         .trim();
     match clean {
-        "niv" | "n i v" | "new international" => Some("niv"),
-        "kjv" | "k j v" | "king james" => Some("kjv"),
-        "nkjv" | "n k j v" | "new king james" => Some("nkjv"),
-        "nlt" | "n l t" | "new living" => Some("nlt"),
-        "esv" | "e s v" | "english standard" => Some("esv"),
-        "csb" | "c s b" | "christian standard" => Some("csb"),
-        "nasb" | "n a s b" | "new american standard" => Some("nasb"),
-        "amp" | "amplified" => Some("amp"),
-        "web" | "world english" => Some("web"),
-        "bsb" | "b s b" | "berean standard" | "berean" => Some("bsb"),
-        "asv" | "a s v" | "american standard" => Some("asv"),
-        "msg" | "message" => Some("msg"),
-        "net" | "new english" => Some("net"),
-        "rsv" | "r s v" | "revised standard" => Some("rsv"),
-        "nrsv" | "n r s v" => Some("nrsv"),
-        "cev" | "c e v" => Some("cev"),
-        "gnt" | "g n t" | "good news" => Some("gnt"),
-        "lsb" | "l s b" | "legacy standard" => Some("lsb"),
+        "niv" | "n i v" | "new international" => Some(("niv", false)),
+        "kjv" | "k j v" | "king james" => Some(("kjv", false)),
+        "nkjv" | "n k j v" | "new king james" => Some(("nkjv", false)),
+        "nlt" | "n l t" | "new living" => Some(("nlt", false)),
+        "esv" | "e s v" | "english standard" => Some(("esv", false)),
+        "csb" | "c s b" | "christian standard" => Some(("csb", false)),
+        "nasb" | "n a s b" | "new american standard" => Some(("nasb", false)),
+        "amp" | "amplified" => Some(("amp", false)),
+        "world english" => Some(("web", false)),
+        "web" => Some(("web", true)),
+        "bsb" | "b s b" | "berean standard" | "berean" => Some(("bsb", false)),
+        "asv" | "a s v" | "american standard" => Some(("asv", false)),
+        "msg" => Some(("msg", false)),
+        "message" => Some(("msg", true)),
+        "new english" => Some(("net", false)),
+        "net" => Some(("net", true)),
+        "rsv" | "r s v" | "revised standard" => Some(("rsv", false)),
+        "nrsv" | "n r s v" => Some(("nrsv", false)),
+        "cev" | "c e v" => Some(("cev", false)),
+        "gnt" | "g n t" => Some(("gnt", false)),
+        "good news" => Some(("gnt", true)),
+        "lsb" | "l s b" | "legacy standard" => Some(("lsb", false)),
         _ => None,
     }
 }
@@ -441,7 +467,8 @@ fn detect_return_to_book(tokens: &[String]) -> Option<BookId> {
             start += 1;
         }
         if start < tokens.len()
-            && let Some((book, book_end, score)) = match_book_at(tokens, start)
+            && let Some((book, book_end, score, ambiguous)) = match_book_at(tokens, start)
+            && !ambiguous
             && score >= 0.85
             && book_end == tokens.len()
         {
@@ -502,7 +529,8 @@ fn parse_contextual(tokens: &[String], current: VerseRef) -> Option<Reference> {
     for i in (0..tokens.len()).rev() {
         if is_verse_word(&tokens[i]) {
             let rest = &tokens[i + 1..tokens.len().min(i + 8)];
-            if let Some((v, consumed)) = consume_one_number(rest, false)
+            let verse_shorthand = current.book == BookId::PSALMS && current.chapter == 119;
+            if let Some((v, consumed)) = consume_one_number(rest, verse_shorthand)
                 && (1..=176).contains(&v)
             {
                 let mut verse_end = None;
@@ -544,14 +572,32 @@ pub fn tokenize_spoken(input: &str) -> Vec<String> {
             out.push(std::mem::take(cur));
         }
     };
-    for ch in input.chars() {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         if ch.is_ascii_alphanumeric() {
             let lc = ch.to_ascii_lowercase();
-            // Split transitions between letters and digits, except ordinals like "1st", "2nd", "3rd", "23rd".
             if !cur.is_empty() {
                 let prev_digit = cur.chars().last().is_some_and(|c| c.is_ascii_digit());
                 let now_digit = lc.is_ascii_digit();
-                if prev_digit != now_digit && !(!now_digit && matches!(lc, 's' | 'n' | 'r' | 't')) {
+                if prev_digit != now_digit {
+                    // Only keep digit + letters joined when the trailing letters are an exact
+                    // English ordinal suffix ("st", "nd", "rd", "th") ending the token.
+                    let is_ordinal_suffix = prev_digit
+                        && !now_digit
+                        && i + 1 < chars.len()
+                        && matches!(
+                            (lc, chars[i + 1].to_ascii_lowercase()),
+                            ('s', 't') | ('n', 'd') | ('r', 'd') | ('t', 'h')
+                        )
+                        && !chars.get(i + 2).is_some_and(|c| c.is_ascii_alphanumeric());
+                    if is_ordinal_suffix {
+                        cur.push(lc);
+                        cur.push(chars[i + 1].to_ascii_lowercase());
+                        i += 2;
+                        continue;
+                    }
                     flush(&mut cur, &mut out);
                 }
             }
@@ -564,13 +610,57 @@ pub fn tokenize_spoken(input: &str) -> Vec<String> {
         } else {
             flush(&mut cur, &mut out);
         }
+        i += 1;
     }
     flush(&mut cur, &mut out);
     out
 }
 
-/// Matches a canonical Bible book starting at `tokens[start]`, returning `(BookId, next_idx, score)`.
-fn match_book_at(tokens: &[String], start: usize) -> Option<(BookId, usize, f32)> {
+/// Returns `true` when `tokens[..start]` ends with an explicit Scripture lead-in cue
+/// (e.g. "book of", "turn to", "open to", "read", "reading", "from").
+fn has_pre_book_cue(tokens: &[String], start: usize) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let before = &tokens[..start];
+    let last = before[before.len() - 1].as_str();
+    if matches!(last, "read" | "reading" | "gospel" | "epistle") {
+        return true;
+    }
+    for phrase in [
+        "book of",
+        "turn to",
+        "turn to the",
+        "open to",
+        "open to the",
+        "go to",
+        "go to the",
+        "read from",
+        "reading from",
+        "look at",
+        "bible to",
+        "bibles to",
+        "scripture in",
+    ] {
+        if ends_with_words(before, phrase) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Aliases that are also frequent ordinary English words in sermons; require an explicit cue
+/// (either pre-book lead-in or chapter/verse/colon marker) to avoid false jumps on commentary.
+fn is_ambiguous_book_alias(word: &str) -> bool {
+    matches!(
+        word,
+        "number" | "act" | "judge" | "root" | "king" | "palm" | "palms" | "sam" | "sams"
+    )
+}
+
+/// Matches a canonical Bible book starting at `tokens[start]`, returning
+/// `(BookId, next_idx, score, ambiguous_alias)`.
+fn match_book_at(tokens: &[String], start: usize) -> Option<(BookId, usize, f32, bool)> {
     // 1. Check multi-word "song of solomon" / "song of songs" / "songs of solomon".
     if start + 2 < tokens.len()
         && matches!(tokens[start].as_str(), "song" | "songs")
@@ -579,10 +669,10 @@ fn match_book_at(tokens: &[String], start: usize) -> Option<(BookId, usize, f32)
             || tokens[start + 2].starts_with("salam")
             || matches!(tokens[start + 2].as_str(), "song" | "songs"))
     {
-        return Some((BookId(21), start + 3, 1.0));
+        return Some((BookId(21), start + 3, 1.0, false));
     }
 
-    // 2. Check optional leading ordinal ("first", "second", "third", "1st", "2nd", "3rd", "1", "2", "3").
+    // 2. Check optional leading ordinal ("first", "second", "third", "1st", "2nd", "3rd", "1", "2", "3", "one", "two", "three").
     let (ordinal, name_idx) = if let Some(ord) = parse_book_ordinal(&tokens[start]) {
         if start + 1 < tokens.len() {
             // Skip optional "book of" ("first book of samuel").
@@ -616,7 +706,8 @@ fn match_book_at(tokens: &[String], start: usize) -> Option<(BookId, usize, f32)
 
         // Exact match on canonical base name or curated spoken aliases.
         if word == base_name || spoken_aliases(book).contains(&word) {
-            return Some((book, name_idx + 1, 1.0));
+            let ambiguous = word != base_name && is_ambiguous_book_alias(word);
+            return Some((book, name_idx + 1, 1.0, ambiguous));
         }
         // Check built-in abbreviations only if >= 3 chars (prevents "in"/"am"/"go" false hits).
         if word.len() >= 3
@@ -629,17 +720,19 @@ fn match_book_at(tokens: &[String], start: usize) -> Option<(BookId, usize, f32)
             continue;
         }
 
-        // Phonetic exact match (handles Nigerian/African/international th->t, ph->f, ps->s, etc.).
+        // Phonetic exact match for longer book names (base_name >= 5 chars, phonetic >= 3)
+        // so 4-letter names like Luke/John/Mark/Ruth don't collide with "lake"/"join"/"june"/"rate".
         let base_phon = phonetic_code(&base_name);
-        if !word_phon.is_empty() && word_phon == base_phon && word.len() >= 4 {
+        if base_name.len() >= 5 && base_phon.len() >= 3 && word_phon == base_phon && word.len() >= 4 {
             best = pick_better(best, (book, 0.94));
             continue;
         }
 
-        // Edit-distance fallback for longer book names (len >= 5) to catch ASR typos/accents.
-        if word.len() >= 4 && base_name.len() >= 4 {
+        // Edit-distance fallback for longer book names (len >= 5) to catch ASR typos/accents
+        // without matching 4-letter English words like "dark 3" -> Mark 3 or "lake 2" -> Luke 2.
+        if word.len() >= 5 && base_name.len() >= 5 {
             let max_dist = match base_name.len() {
-                4..=5 => 1,
+                5 => 1,
                 6..=8 => 2,
                 _ => 3,
             };
@@ -656,7 +749,7 @@ fn match_book_at(tokens: &[String], start: usize) -> Option<(BookId, usize, f32)
         }
     }
 
-    best.map(|(b, score)| (b, name_idx + 1, score))
+    best.map(|(b, score)| (b, name_idx + 1, score, is_ambiguous_book_alias(word)))
 }
 
 fn pick_better(cur: Option<(BookId, f32)>, cand: (BookId, f32)) -> Option<(BookId, f32)> {
@@ -681,9 +774,9 @@ fn split_book_ordinal(name: &str) -> (Option<u8>, String) {
 
 fn parse_book_ordinal(tok: &str) -> Option<u8> {
     match tok {
-        "1" | "1st" | "first" | "firs" | "fast" | "i" => Some(1),
-        "2" | "2nd" | "second" | "secon" | "sec" | "ii" => Some(2),
-        "3" | "3rd" | "third" | "tird" | "thrd" | "iii" => Some(3),
+        "1" | "1st" | "first" | "firs" | "one" | "i" => Some(1),
+        "2" | "2nd" | "second" | "secon" | "two" | "ii" => Some(2),
+        "3" | "3rd" | "third" | "tird" | "thrd" | "three" | "iii" => Some(3),
         _ => None,
     }
 }
@@ -896,8 +989,8 @@ fn spoken_aliases(book: BookId) -> &'static [&'static str] {
 }
 
 /// Parses chapter, verse, and optional verse_end right after a matched book name.
-/// Returns `(Reference, bonus_confidence)`.
-fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, f32)> {
+/// Returns `(Reference, bonus_confidence, has_explicit_number_cue)`.
+fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, f32, bool)> {
     let window = &after[..after.len().min(14)];
     if window.is_empty() {
         return None;
@@ -925,7 +1018,7 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
             return None;
         }
         let verse_end = parse_verse_end(&window[idx + consumed..], v);
-        return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0));
+        return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0, true));
     }
 
     let (first_num, c1) = consume_one_number(&window[idx..], book == BookId::PSALMS)?;
@@ -941,11 +1034,11 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
                     && (1..=176).contains(&v)
                 {
                     let verse_end = parse_verse_end(&window[idx + c2..], v);
-                    return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0));
+                    return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0, true));
                 }
             }
             let verse_end = parse_verse_end(&window[idx..], first_num);
-            return Some((Reference { book, chapter: 1, verse: Some(first_num as u8), verse_end }, 0.92));
+            return Some((Reference { book, chapter: 1, verse: Some(first_num as u8), verse_end }, 0.92, false));
         }
         return None;
     }
@@ -955,7 +1048,8 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
     }
     let chapter = first_num as u8;
 
-    // Look for optional verse number (after `:`, `"verse"`, `"from verse"`, or directly adjacent).
+    // Look for optional verse number (after `:`, `"verse"`, `"from verse"`, or directly adjacent
+    // when chapter wasn't introduced with the word "chapter").
     let mut verse: Option<u8> = None;
     let mut verse_end: Option<u8> = None;
 
@@ -977,7 +1071,12 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
         }
     }
 
-    if let Some((v, c2)) = consume_one_number(&window[idx..], false)
+    // If the speaker said "Romans chapter 8", do NOT treat an uncued trailing number ("two things")
+    // as a verse unless preceded by ":" or "verse". Bare "John 3 16" / "Romans 8 28" still works.
+    let allow_bare_verse = !explicit_chapter || has_colon || explicit_verse;
+    let verse_shorthand = book == BookId::PSALMS && chapter == 119;
+    if allow_bare_verse
+        && let Some((v, c2)) = consume_one_number(&window[idx..], verse_shorthand)
         && (1..=176).contains(&v)
     {
         verse = Some(v as u8);
@@ -985,6 +1084,7 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
         verse_end = parse_verse_end(&window[idx..], v);
     }
 
+    let has_cue = explicit_chapter || explicit_verse || has_colon;
     let bonus = if has_colon || (explicit_chapter && explicit_verse) {
         1.0
     } else if explicit_chapter || explicit_verse || verse.is_some() {
@@ -993,7 +1093,7 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
         0.82
     };
 
-    Some((Reference { book, chapter, verse, verse_end }, bonus))
+    Some((Reference { book, chapter, verse, verse_end }, bonus, has_cue))
 }
 
 fn parse_verse_end(rest: &[String], start_verse: u32) -> Option<u8> {
@@ -1018,6 +1118,20 @@ fn consume_one_number(tokens: &[String], allow_hundreds_shorthand: bool) -> Opti
         return Some((d, 1));
     }
 
+    // Handle "a hundred [and] [tens/teens/units]" (e.g. "psalm a hundred and nineteen").
+    if first == "a" && tokens.get(1).is_some_and(|w| w == "hundred" || w == "hundredth") {
+        let mut total = 100u32;
+        let mut used = 2usize;
+        if tokens.get(used).is_some_and(|w| w == "and") {
+            used += 1;
+        }
+        if let Some((rem, c)) = consume_under_100(&tokens[used..]) {
+            total += rem;
+            used += c;
+        }
+        return Some((total, used));
+    }
+
     // Spoken word number.
     let val0 = word_to_number(first)?;
     let mut total = val0;
@@ -1038,7 +1152,7 @@ fn consume_one_number(tokens: &[String], allow_hundreds_shorthand: bool) -> Opti
     }
 
     // Handle Psalms 3-digit spoken shorthand: "one oh five" -> 105, "one nineteen" -> 119,
-    // "one twenty one" -> 121 (only when followed by EOF or "verse" or another number).
+    // "one twenty one" -> 121, Psalm 119 "verse one seventy six" -> 176.
     if allow_hundreds_shorthand && val0 == 1 {
         if tokens.get(used).is_some_and(|w| matches!(w.as_str(), "oh" | "o" | "zero"))
             && let Some(u) = tokens.get(used + 1).and_then(|w| word_to_units(w))
@@ -1046,7 +1160,7 @@ fn consume_one_number(tokens: &[String], allow_hundreds_shorthand: bool) -> Opti
             return Some((100 + u, used + 2));
         }
         if let Some((rem, c)) = consume_under_100(&tokens[used..])
-            && (10..=50).contains(&rem)
+            && (10..=76).contains(&rem)
         {
             let next_after = tokens.get(used + c).map(String::as_str);
             // If followed by "verse" / ":" / end-of-phrase / non-number, "psalm one nineteen" means 119.
@@ -1817,10 +1931,15 @@ pub struct ReadingTracker {
     current_words: Vec<WordTok>,
     next_ref: Option<VerseRef>,
     next_words: Vec<WordTok>,
+    /// Fast content hash of `(current_text, next_text)` so live translation switches reset tracking.
+    text_hash: u64,
     /// Furthest matched word index (exclusive) in `current_words`.
     cursor: usize,
     /// Armed once the speaker passes ~60% of the active verse (or hits an end-of-verse anchor).
     armed: bool,
+    /// Consecutive chunks with no content-word match to `current_words` (used to disengage tracking
+    /// when the speaker switches from reading Scripture to commentary).
+    non_matching_chunks: u8,
     /// Timestamp (seconds) of the last emitted advance, for cooldown hysteresis.
     last_advance_at: f64,
     /// Cooldown duration in seconds to prevent double-skipping on repeated ASR partials.
@@ -1839,8 +1958,10 @@ impl Default for ReadingTracker {
             current_words: Vec::new(),
             next_ref: None,
             next_words: Vec::new(),
+            text_hash: 0,
             cursor: 0,
             armed: false,
+            non_matching_chunks: 0,
             last_advance_at: -100.0,
             cooldown_secs: 1.4,
             recent_spoken: Vec::new(),
@@ -1849,13 +1970,30 @@ impl Default for ReadingTracker {
     }
 }
 
+fn hash_verse_pair(current_text: &str, next_text: Option<&str>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in current_text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x100000001b3);
+    if let Some(nt) = next_text {
+        for b in nt.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
 impl ReadingTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Updates the tracker with the currently projected verse and the faded next-verse preview.
-    /// No-op if `current_ref` and `next_ref` are unchanged.
+    /// No-op if `current_ref`, `next_ref`, and the verse texts are unchanged.
     pub fn sync_verses(
         &mut self,
         current_ref: VerseRef,
@@ -1863,8 +2001,10 @@ impl ReadingTracker {
         next_ref: Option<VerseRef>,
         next_text: Option<&str>,
     ) {
+        let th = hash_verse_pair(current_text, next_text);
         if self.current_ref == Some(current_ref)
             && self.next_ref == next_ref
+            && self.text_hash == th
             && !self.current_words.is_empty()
         {
             return;
@@ -1873,8 +2013,10 @@ impl ReadingTracker {
         self.current_words = to_word_toks(current_text);
         self.next_ref = next_ref;
         self.next_words = next_text.map(to_word_toks).unwrap_or_default();
+        self.text_hash = th;
         self.cursor = 0;
         self.armed = false;
+        self.non_matching_chunks = 0;
         self.recent_spoken.clear();
         self.last_chunk_words.clear();
     }
@@ -1893,25 +2035,6 @@ impl ReadingTracker {
 
     /// Feeds an incoming ASR transcript chunk (partial or final) at timestamp `now_secs`.
     pub fn feed(&mut self, transcript: &str, now_secs: f64) -> TrackerEvent {
-        let raw = tokenize_spoken(transcript);
-        if raw.is_empty() {
-            return TrackerEvent::Reading { progress: self.progress(), armed: self.armed };
-        }
-
-        // Explicit voice commands always work (subject to cooldown).
-        if now_secs - self.last_advance_at >= self.cooldown_secs {
-            if let Some(cmd) = detect_nav_command(&raw) {
-                self.last_advance_at = now_secs;
-                self.recent_spoken.clear();
-                self.last_chunk_words.clear();
-                return match cmd {
-                    SpokenIntent::NextVerse => TrackerEvent::AdvanceNext,
-                    SpokenIntent::PrevVerse => TrackerEvent::StepPrev,
-                    _ => TrackerEvent::Reading { progress: self.progress(), armed: self.armed },
-                };
-            }
-        }
-
         if self.current_words.is_empty() {
             return TrackerEvent::Reading { progress: 0.0, armed: false };
         }
@@ -1928,16 +2051,45 @@ impl ReadingTracker {
         }
 
         // Update cross-chunk sliding spoken buffer (pruning tokens older than 4.5s and deduplicating
-        // overlapping streaming interim extensions).
+        // both exact extensions and revised ASR partials via longest common prefix / suffix overlap).
         self.recent_spoken.retain(|(_, ts)| now_secs - *ts <= 4.5);
         let cur_words: Vec<String> = spoken.iter().map(|t| t.word.clone()).collect();
-        let append_from = if !self.last_chunk_words.is_empty()
-            && cur_words.len() >= self.last_chunk_words.len()
-            && cur_words[..self.last_chunk_words.len()] == self.last_chunk_words[..]
-        {
-            self.last_chunk_words.len()
-        } else if cur_words == self.last_chunk_words {
+        let append_from = if cur_words == self.last_chunk_words {
             cur_words.len()
+        } else if !self.last_chunk_words.is_empty() {
+            let lcp = self
+                .last_chunk_words
+                .iter()
+                .zip(cur_words.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp == self.last_chunk_words.len() {
+                // Pure extension of previous partial.
+                lcp
+            } else if lcp >= 1 && lcp * 2 >= self.last_chunk_words.len() {
+                // ASR revised the tail of the previous partial: trim the replaced tail from
+                // `recent_spoken` so revised words aren't duplicated.
+                let replaced = self.last_chunk_words.len() - lcp;
+                let trim = replaced.min(self.recent_spoken.len());
+                self.recent_spoken.truncate(self.recent_spoken.len() - trim);
+                lcp
+            } else {
+                // Check suffix-prefix overlap against `recent_spoken`.
+                let max_ov = cur_words.len().min(self.recent_spoken.len());
+                let mut overlap = 0usize;
+                for ov in (1..=max_ov).rev() {
+                    let recent_start = self.recent_spoken.len() - ov;
+                    if self.recent_spoken[recent_start..]
+                        .iter()
+                        .zip(cur_words[..ov].iter())
+                        .all(|((rt, _), cw)| &rt.word == cw)
+                    {
+                        overlap = ov;
+                        break;
+                    }
+                }
+                overlap
+            }
         } else {
             0
         };
@@ -1950,21 +2102,46 @@ impl ReadingTracker {
         }
         self.last_chunk_words = cur_words;
 
-        // 1. Advance cursor monotonically through `current_words` using a generous lookahead window
-        //    so a misheard or skipped word never stalls the tracker.
+        // 1. Advance cursor monotonically through `current_words`.
+        //    To prevent commentary stopwords ("the", "and", "in", "to") from marching the cursor
+        //    across the verse and falsely arming auto-advance:
+        //    - Content words can look up to 8 words ahead.
+        //    - Stopwords only match tightly (lookahead <= 2).
+        //    - Cursor only commits if the chunk matched >= 1 content word (unless the verse has
+        //      no content words at all).
+        let verse_has_content = self.current_words.iter().any(|w| !is_quote_stopword(&w.word));
+        let mut scan_cursor = self.cursor;
+        let mut content_hits = 0usize;
+        let mut total_hits = 0usize;
         let mut last_matched_spoken_idx: Option<usize> = None;
+
         for (si, st) in spoken.iter().enumerate() {
-            if self.cursor >= self.current_words.len() {
+            if scan_cursor >= self.current_words.len() {
                 break;
             }
-            let look_end = (self.cursor + 8).min(self.current_words.len());
-            if let Some(rel) = self.current_words[self.cursor..look_end]
+            let st_is_stop = is_quote_stopword(&st.word);
+            let look_window = if st_is_stop { 2 } else { 8 };
+            let look_end = (scan_cursor + look_window).min(self.current_words.len());
+            if let Some(rel) = self.current_words[scan_cursor..look_end]
                 .iter()
                 .position(|cw| reading_words_equal(&st.word, &st.phon, &cw.word, &cw.phon))
             {
-                self.cursor = self.cursor + rel + 1;
+                let matched_cw = &self.current_words[scan_cursor + rel];
+                if !is_quote_stopword(&matched_cw.word) {
+                    content_hits += 1;
+                }
+                total_hits += 1;
+                scan_cursor = scan_cursor + rel + 1;
                 last_matched_spoken_idx = Some(si);
             }
+        }
+
+        let mut matched_current = false;
+        if content_hits >= 1 || (!verse_has_content && total_hits >= 1) {
+            self.cursor = scan_cursor;
+            matched_current = true;
+        } else {
+            last_matched_spoken_idx = None;
         }
 
         let len = self.current_words.len();
@@ -1979,13 +2156,20 @@ impl ReadingTracker {
                 self.cursor = (anchor_start + end_pos).min(len);
                 last_matched_spoken_idx = Some(spoken_end);
                 self.armed = true;
+                matched_current = true;
             }
+        }
+
+        if matched_current {
+            self.non_matching_chunks = 0;
         }
 
         let prog = self.progress();
         // Arm once speaker passes 60% of current verse (or 50% for very short verses <= 4 words),
         // or reaches within 3 words of the end.
-        if (len <= 4 && prog >= 0.5) || prog >= 0.60 || len.saturating_sub(self.cursor) <= 3 {
+        if matched_current
+            && ((len <= 4 && prog >= 0.5) || prog >= 0.60 || len.saturating_sub(self.cursor) <= 3)
+        {
             self.armed = true;
         }
 
@@ -2021,6 +2205,7 @@ impl ReadingTracker {
                     || matches_opening_of_next(&recent_tail, &self.next_words)
                 {
                     self.last_advance_at = now_secs;
+                    self.non_matching_chunks = 0;
                     self.recent_spoken.clear();
                     self.last_chunk_words.clear();
                     return TrackerEvent::AdvanceNext;
@@ -2036,6 +2221,7 @@ impl ReadingTracker {
                     || matches_distinctive_opening_of_next(&recent_tail, &self.next_words, unread_cur)
                 {
                     self.last_advance_at = now_secs;
+                    self.non_matching_chunks = 0;
                     self.recent_spoken.clear();
                     self.last_chunk_words.clear();
                     return TrackerEvent::AdvanceNext;
@@ -2046,12 +2232,24 @@ impl ReadingTracker {
         // 3. Check Trigger B: Speaker cleanly finished the final word(s) of the active verse.
         if self.armed && self.cursor >= len && len >= 2 {
             self.last_advance_at = now_secs;
+            self.non_matching_chunks = 0;
             self.recent_spoken.clear();
             self.last_chunk_words.clear();
             return TrackerEvent::AdvanceNext;
         }
 
-        TrackerEvent::Reading { progress: prog, armed: self.armed }
+        // 4. Commentary disengagement: if the speaker utters 2+ consecutive non-matching chunks
+        //    without advancing to the next verse, drop cursor/armed back to 0 so quote and
+        //    paraphrase matching re-enable while preaching commentary.
+        if !matched_current {
+            self.non_matching_chunks = self.non_matching_chunks.saturating_add(1);
+            if self.non_matching_chunks >= 2 {
+                self.cursor = 0;
+                self.armed = false;
+            }
+        }
+
+        TrackerEvent::Reading { progress: self.progress(), armed: self.armed }
     }
 }
 
@@ -2604,5 +2802,119 @@ mod tests {
         let e_final = t5.feed("and ye therefore be ye ready", 3.4);
         assert!(matches!(e_final, TrackerEvent::Reading { .. }), "must not double-skip: {e_final:?}");
         assert!(t5.progress() > 0.2, "cursor should already track into verse 40");
+    }
+
+    #[test]
+    fn ruc211_prevents_false_jumps_and_fixes_tokenization_and_numbers() {
+        let active = Some(VerseRef::new(BookId(42), 3, 16));
+
+        // 1. Tokenization keeps genuine ordinals joined but splits digit+book/word
+        assert_eq!(tokenize_spoken("1st 2nd 3rd 23rd"), vec!["1st", "2nd", "3rd", "23rd"]);
+        assert_eq!(tokenize_spoken("1samuel 1timothy 2thessalonians 3to5"), vec!["1", "samuel", "1", "timothy", "2", "thessalonians", "3", "to", "5"]);
+
+        // 2. Spoken ordinals "one"/"two"/"three" work, while "fast"/"sec" do not falsely match
+        let Some(SpokenIntent::Reference { reference, .. }) = parse_spoken_reference("one corinthians thirteen verse four", None) else {
+            panic!("expected 1 Corinthians 13:4");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(45), 13, Some(4)));
+        assert_eq!(parse_spoken_reference("fast peter two", None), None);
+        assert_eq!(parse_spoken_reference("wait a sec peter two", None), None);
+
+        // 3. No 4-letter fuzzy/phonetic false jumps ("join 2", "lake 2", "dark 3", "june 5")
+        for chatter in [
+            "join two groups together",
+            "lake two miles away",
+            "dark three nights",
+            "june five is coming",
+            "point number one is faith",
+            "act one of the play",
+            "judge two sides carefully",
+            "root three of the issue",
+            "use the message wisely",
+            "refuse the message today",
+            "the last verse was so powerful",
+        ] {
+            assert_eq!(
+                parse_spoken_reference(chatter, active),
+                None,
+                "expected no false jump for {chatter:?}"
+            );
+        }
+
+        // 4. Cued ambiguous alias & strong-trigger translation switch still work
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("read psalm twenty three verse one", None)
+        else {
+            panic!("expected Psalm 23:1");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(18), 23, Some(1)));
+        assert_eq!(
+            parse_spoken_reference("switch to the message", active),
+            Some(SpokenIntent::SwitchTranslation("msg".into()))
+        );
+        assert_eq!(
+            parse_spoken_reference("use the message version", active),
+            Some(SpokenIntent::SwitchTranslation("msg".into()))
+        );
+
+        // 5. Explicit reference takes precedence over nav phrases ("next scripture John 3:16")
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("next scripture john three sixteen", active)
+        else {
+            panic!("expected John 3:16 instead of NextVerse");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(42), 3, Some(16)));
+
+        // 6. "a hundred and nineteen" + Psalm 119 verse shorthand "verse one oh five"
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("psalm a hundred and nineteen verse one oh five", None)
+        else {
+            panic!("expected Psalm 119:105");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(18), 119, Some(105)));
+
+        // 7. "Romans chapter eight two things" must NOT turn "two" into verse 2
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("romans chapter eight two things we must learn", None)
+        else {
+            panic!("expected Romans 8");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(44), 8, None));
+    }
+
+    #[test]
+    fn ruc211_reading_tracker_resists_stopword_drift_resets_on_translation_and_disengages() {
+        let v16_ref = VerseRef::new(BookId(42), 3, 16);
+        let v17_ref = VerseRef::new(BookId(42), 3, 17);
+        let kjv16 = "For God so loved the world, that he gave his only begotten Son, that whosoever believeth in him should not perish, but have everlasting life.";
+        let web16 = "For God so loved the world, that he gave his one and only Son, that whoever believes in him should not perish, but have eternal life.";
+        let kjv17 = "For God sent not his Son into the world to condemn the world; but that the world through him might be saved.";
+
+        let mut tracker = ReadingTracker::new();
+        tracker.sync_verses(v16_ref, kjv16, Some(v17_ref), Some(kjv17));
+
+        // Pure stopword commentary must NOT advance cursor or arm the tracker
+        for i in 0..5 {
+            let ev = tracker.feed("and the that he in him not but have for the", 1.0 + i as f64);
+            assert!(matches!(ev, TrackerEvent::Reading { armed: false, .. }), "stopword drift armed tracker: {ev:?}");
+            assert_eq!(tracker.progress(), 0.0, "stopwords must not drift cursor");
+        }
+
+        // Start reading KJV verse -> advances progress
+        let _ = tracker.feed("for god so loved the world that he gave his only begotten son", 10.0);
+        assert!(tracker.progress() > 0.35);
+
+        // Translation switch on the same VerseRef resets tracker cleanly
+        tracker.sync_verses(v16_ref, web16, Some(v17_ref), Some(kjv17));
+        assert_eq!(tracker.progress(), 0.0);
+        assert!(!tracker.is_armed());
+
+        // Read midway, then switch to 2 commentary chunks -> disengages so quote matching unlocks
+        let _ = tracker.feed("for god so loved the world that he gave his one and only son", 12.0);
+        assert!(tracker.progress() > 0.35);
+        let _ = tracker.feed("now church let us pause and reflect on this wonderful grace today", 14.0);
+        let _ = tracker.feed("remember to greet your neighbor after the benediction this morning", 16.0);
+        assert_eq!(tracker.progress(), 0.0, "tracker should disengage after sustained commentary");
+        assert!(!tracker.is_armed());
     }
 }

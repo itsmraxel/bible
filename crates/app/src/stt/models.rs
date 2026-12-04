@@ -3,16 +3,18 @@
 //! No model weights are bundled in the `bible-rs` binary. Models are downloaded once on user
 //! request, verified for their required ONNX/vocab files, and run 100% locally on CPU.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 /// Available local ONNX speech recognition models (all non-Whisper, fast CPU inference).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SttModelId {
     /// NVIDIA Parakeet TDT 0.6B v3 (INT8 quantized, ~464 MB).
     /// Best accuracy across Nigerian, African, British, American, and global accents.
@@ -106,8 +108,36 @@ pub fn silero_vad_path(data_dir: &Path) -> PathBuf {
     models_root(data_dir).join(SILERO_VAD_FILENAME)
 }
 
-/// Returns true if the required model files for `model` exist on disk.
-pub fn is_installed(data_dir: &Path, model: SttModelId) -> bool {
+/// Short TTL cache for `is_installed` so UI panels drawing at 60 FPS don't hit disk `stat()`
+/// on every frame while still reacting immediately to installs/removals and within 1.5s to
+/// manual filesystem changes.
+#[cfg(not(test))]
+const INSTALL_CACHE_TTL: Duration = Duration::from_millis(1500);
+#[cfg(test)]
+const INSTALL_CACHE_TTL: Duration = Duration::ZERO;
+
+type InstallCacheMap = HashMap<(PathBuf, SttModelId), (bool, Instant)>;
+
+fn install_cache() -> &'static Mutex<InstallCacheMap> {
+    static CACHE: OnceLock<Mutex<InstallCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Invalidates cached installation status for `data_dir` (for one `model` or all models).
+pub fn invalidate_install_cache(data_dir: &Path, model: Option<SttModelId>) {
+    if let Ok(mut map) = install_cache().lock() {
+        match model {
+            Some(m) => {
+                map.remove(&(data_dir.to_path_buf(), m));
+            }
+            None => {
+                map.retain(|(d, _), _| d != data_dir);
+            }
+        }
+    }
+}
+
+fn is_installed_uncached(data_dir: &Path, model: SttModelId) -> bool {
     let dir = model_dir(data_dir, model);
     if !dir.is_dir() {
         return false;
@@ -128,12 +158,31 @@ pub fn is_installed(data_dir: &Path, model: SttModelId) -> bool {
     }
 }
 
+/// Returns true if the required model files for `model` exist on disk (TTL-cached for UI frames).
+pub fn is_installed(data_dir: &Path, model: SttModelId) -> bool {
+    if !INSTALL_CACHE_TTL.is_zero() {
+        let now = Instant::now();
+        if let Ok(map) = install_cache().lock()
+            && let Some(&(val, checked_at)) = map.get(&(data_dir.to_path_buf(), model))
+            && now.duration_since(checked_at) < INSTALL_CACHE_TTL
+        {
+            return val;
+        }
+        let val = is_installed_uncached(data_dir, model);
+        if let Ok(mut map) = install_cache().lock() {
+            map.insert((data_dir.to_path_buf(), model), (val, now));
+        }
+        return val;
+    }
+    is_installed_uncached(data_dir, model)
+}
+
 /// Returns the first installed model if any, preferring `preferred`.
 pub fn first_installed(data_dir: &Path, preferred: SttModelId) -> Option<SttModelId> {
     if is_installed(data_dir, preferred) {
         return Some(preferred);
     }
-    SttModelId::ALL.into_iter().find(|&m| is_installed(data_dir, m))
+    SttModelId::ALL.into_iter().find(|&m| m != preferred && is_installed(data_dir, m))
 }
 
 /// Removes an installed model directory from disk.
@@ -142,6 +191,7 @@ pub fn remove_model(data_dir: &Path, model: SttModelId) -> io::Result<()> {
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
+    invalidate_install_cache(data_dir, Some(model));
     Ok(())
 }
 
@@ -155,6 +205,7 @@ pub fn spawn_download(
 ) {
     let _ = std::thread::Builder::new().name("stt-model-download".into()).spawn(move || {
         let res = download_and_extract(&data_dir, model, &tx, &wake);
+        invalidate_install_cache(&data_dir, Some(model));
         let _ = tx.send(DownloadEvent::Finished { model, result: res.map_err(|e| e.to_string()) });
         wake();
     });
@@ -282,7 +333,8 @@ fn download_and_extract(
         fs::rename(&stage_dir, &final_dir)?;
     }
 
-    if !is_installed(data_dir, model) {
+    invalidate_install_cache(data_dir, Some(model));
+    if !is_installed_uncached(data_dir, model) {
         anyhow::bail!(
             "Downloaded archive for {} did not contain the expected ONNX model files",
             model.label()

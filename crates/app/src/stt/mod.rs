@@ -58,7 +58,7 @@ impl DownloadProgress {
 /// Sermons Library, and Settings.
 pub struct SttController {
     capture: Option<AudioCapture>,
-    /// True if `capture` was started solely for sermon recording (no live STT worker running).
+    /// True if `capture` is currently kept alive solely for sermon recording (no live STT worker).
     capture_only_for_recording: bool,
     /// True if `capture` was started solely for Settings pre-flight audio level testing.
     capture_only_for_test: bool,
@@ -124,7 +124,7 @@ impl Drop for SttController {
             b.cancel();
         }
         let _ = self.stop_recording();
-        self.stop();
+        self.stop_all();
     }
 }
 
@@ -137,6 +137,21 @@ impl SttController {
     /// Returns true while actively recording a sermon WAV + transcript session.
     pub fn is_recording(&self) -> bool {
         self.recorder.is_some()
+    }
+
+    /// Directory of the currently active sermon recording, if any.
+    pub fn active_recording_dir(&self) -> Option<&Path> {
+        self.recorder.as_ref().map(|r| r.session_dir())
+    }
+
+    /// Directory of the currently running staged transcription batch job, if any.
+    pub fn active_batch_dir(&self) -> Option<&Path> {
+        self.batch.as_ref().map(|b| b.progress.sermon_dir.as_path())
+    }
+
+    /// The active audio capture source mode, if any capture stream is open.
+    pub fn active_source_mode(&self) -> Option<AudioSourceMode> {
+        self.capture.as_ref().map(|c| c.source_mode)
     }
 
     /// True if any background STT, recording, staged batch, model download, semantic indexing,
@@ -265,7 +280,9 @@ impl SttController {
     /// Starts live audio capture + local ONNX transcription using `source_mode`.
     ///
     /// If a sermon recording is already running, it seamlessly stays attached to the new capture
-    /// stream without dropping the recording session.
+    /// stream without dropping the recording session. If opening the new audio capture fails while
+    /// a recording is active, the previous capture (or fallback recording-only capture) is preserved
+    /// or recording is stopped cleanly so the UI never displays a dead `• REC` badge.
     pub fn start(
         &mut self,
         data_dir: &Path,
@@ -275,7 +292,6 @@ impl SttController {
         wake: impl Fn() + Send + 'static,
     ) {
         self.stop_audio_test();
-        self.stop_stt_only();
 
         let Some(model) = models::first_installed(data_dir, preferred_model) else {
             self.status = SttStatus::Error(format!(
@@ -286,7 +302,13 @@ impl SttController {
             return;
         };
 
-        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(64);
+        // Remember prior source in case re-opening capture for the new mode fails mid-recording.
+        let prev_mode = self.capture.as_ref().map(|c| c.source_mode);
+        self.stop_stt_worker();
+        self.capture = None;
+        self.capture_only_for_recording = false;
+
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(256);
         self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
 
         let capture = match AudioCapture::start(
@@ -299,6 +321,32 @@ impl SttController {
             Ok(c) => c,
             Err(e) => {
                 self.status = SttStatus::Error(format!("Audio error: {e}"));
+                // If a recording was active, try to keep it fed on its previous source; if that
+                // also fails, stop the recording cleanly rather than leaving a silent dead REC.
+                if self.is_recording() {
+                    let restored = prev_mode.and_then(|fallback_mode| {
+                        AudioCapture::start(
+                            fallback_mode,
+                            preferred_device,
+                            None,
+                            self.recorder_sink.clone(),
+                            self.rms_bits.clone(),
+                        )
+                        .ok()
+                    });
+                    if let Some(c) = restored {
+                        self.capture = Some(c);
+                        self.capture_only_for_recording = true;
+                        self.last_sermon_notice = Some(format!(
+                            "Could not switch to {}; recording continues on {}.",
+                            source_mode.short_label(),
+                            prev_mode.unwrap_or(source_mode).short_label()
+                        ));
+                    } else {
+                        let _ = self.stop_recording();
+                        self.last_sermon_notice = Some(format!("Recording stopped — audio error: {e}"));
+                    }
+                }
                 return;
             }
         };
@@ -363,6 +411,10 @@ impl SttController {
         if self.capture.is_none() {
             if models::first_installed(data_dir, preferred_model).is_some() {
                 self.start(data_dir, preferred_model, source_mode, preferred_device, wake);
+                // If starting audio capture failed, ensure we don't leave a silent zombie recorder.
+                if self.capture.is_none() && self.recorder.is_some() {
+                    let _ = self.stop_recording();
+                }
             } else {
                 // No STT model installed yet: capture pure 48 kHz studio-clean audio directly!
                 match AudioCapture::start(
@@ -378,9 +430,51 @@ impl SttController {
                     }
                     Err(e) => {
                         let _ = self.stop_recording();
+                        self.status = SttStatus::Error(format!("Audio error: {e}"));
                         self.last_sermon_notice = Some(format!("Recording audio error: {e}"));
                     }
                 }
+            }
+        }
+    }
+
+    /// Switches audio source while a recording-only stream (no live STT) is active.
+    pub fn switch_recording_source(&mut self, source_mode: AudioSourceMode, preferred_device: Option<&str>) {
+        if !self.is_recording() || !self.capture_only_for_recording {
+            return;
+        }
+        let prev_mode = self.capture.as_ref().map(|c| c.source_mode);
+        self.capture = None;
+        match AudioCapture::start(
+            source_mode,
+            preferred_device,
+            None,
+            self.recorder_sink.clone(),
+            self.rms_bits.clone(),
+        ) {
+            Ok(c) => {
+                self.capture = Some(c);
+                self.capture_only_for_recording = true;
+                self.last_sermon_notice =
+                    Some(format!("Switched recording input to {}.", source_mode.short_label()));
+            }
+            Err(e) => {
+                self.status = SttStatus::Error(format!("Audio error: {e}"));
+                if let Some(prev) = prev_mode
+                    && let Ok(c) = AudioCapture::start(
+                        prev,
+                        preferred_device,
+                        None,
+                        self.recorder_sink.clone(),
+                        self.rms_bits.clone(),
+                    )
+                {
+                    self.capture = Some(c);
+                    self.capture_only_for_recording = true;
+                    return;
+                }
+                let _ = self.stop_recording();
+                self.last_sermon_notice = Some(format!("Recording stopped — audio error: {e}"));
             }
         }
     }
@@ -479,38 +573,41 @@ impl SttController {
         }
     }
 
-    fn stop_stt_only(&mut self) {
-        if !self.capture_only_for_recording {
-            self.capture = None;
-        }
+    fn stop_stt_worker(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
         self.worker = None;
         self.event_rx = None;
-        if !self.is_recording() {
-            self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-        }
         if matches!(self.status, SttStatus::LoadingModel(_) | SttStatus::Listening { .. }) {
             self.status = SttStatus::Idle;
         }
     }
 
-    /// Stops live audio capture (unless a sermon recording is active — if recording is active,
-    /// stops the live STT worker and switches capture cleanly to recording-only or stops all).
+    /// Stops live speech transcription. If a sermon recording is currently active, keeps the
+    /// underlying 48 kHz audio capture alive in recording-only mode so WAV recording is never
+    /// silently interrupted when pausing live STT (`L`).
     pub fn stop(&mut self) {
+        self.stop_stt_worker();
+        self.capture_only_for_test = false;
+        if self.is_recording() {
+            if self.capture.is_some() {
+                self.capture_only_for_recording = true;
+            }
+        } else {
+            self.capture = None;
+            self.capture_only_for_recording = false;
+            self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Tears down live STT and any open audio capture unconditionally (used on drop/shutdown).
+    fn stop_all(&mut self) {
+        self.stop_stt_worker();
         self.capture = None;
         self.capture_only_for_recording = false;
         self.capture_only_for_test = false;
-        if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.worker = None;
-        self.event_rx = None;
         self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-        if matches!(self.status, SttStatus::LoadingModel(_) | SttStatus::Listening { .. }) {
-            self.status = SttStatus::Idle;
-        }
     }
 
     /// Begins an asynchronous download of `model` (or enqueues it if another model is already
@@ -581,17 +678,19 @@ impl SttController {
                 match rx.try_recv() {
                     Ok(SttEvent::Status(s)) => {
                         if matches!(s, SttStatus::Error(_)) {
-                            if !self.is_recording() {
+                            if self.is_recording() {
+                                if self.capture.is_some() {
+                                    self.capture_only_for_recording = true;
+                                }
+                            } else {
                                 self.capture = None;
                             }
                         }
                         self.status = s;
                     }
                     Ok(SttEvent::Transcript { text, is_final }) => {
-                        if is_final {
-                            if let Some(rec) = self.recorder.as_mut() {
-                                rec.log_transcript(&text);
-                            }
+                        if is_final && let Some(rec) = self.recorder.as_mut() {
+                            rec.log_transcript(&text);
                         }
                         transcripts.push((text, is_final));
                     }
@@ -605,7 +704,11 @@ impl SttController {
         }
         if disconnect_stt {
             self.event_rx = None;
-            if !self.is_recording() {
+            if self.is_recording() {
+                if self.capture.is_some() {
+                    self.capture_only_for_recording = true;
+                }
+            } else {
                 self.capture = None;
             }
             if matches!(self.status, SttStatus::LoadingModel(_) | SttStatus::Listening { .. }) {
@@ -617,20 +720,20 @@ impl SttController {
         self.semantic.poll();
 
         // Poll offline staged batch transcription job.
-        if let Some(job) = self.batch.as_mut() {
-            if let Some((dir, result)) = job.poll() {
-                self.batch = None;
-                self.recent_sermons_cache = None;
-                match result {
-                    Ok(chunks) => {
-                        let name = sermon::load_title(&dir);
-                        self.last_sermon_notice = Some(format!(
-                            "Clean transcript ready for {name} ({chunks} chunks → transcript-clean.md/.txt/.srt)"
-                        ));
-                    }
-                    Err(err) => {
-                        self.last_sermon_notice = Some(format!("Staged transcription: {err}"));
-                    }
+        if let Some(job) = self.batch.as_mut()
+            && let Some((dir, result)) = job.poll()
+        {
+            self.batch = None;
+            self.recent_sermons_cache = None;
+            match result {
+                Ok(chunks) => {
+                    let name = sermon::load_title(&dir);
+                    self.last_sermon_notice = Some(format!(
+                        "Clean transcript ready for {name} ({chunks} chunks → transcript-clean.md/.txt/.srt)"
+                    ));
+                }
+                Err(err) => {
+                    self.last_sermon_notice = Some(format!("Staged transcription: {err}"));
                 }
             }
         }
@@ -645,6 +748,9 @@ impl SttController {
                     Ok(DownloadEvent::Finished { model, result }) => {
                         self.download = None;
                         finish_dl = true;
+                        if let Some(dir) = &self.download_data_dir {
+                            models::invalidate_install_cache(dir, Some(model));
+                        }
                         match result {
                             Ok(()) => {
                                 self.last_download_notice = Some(format!(
@@ -707,5 +813,38 @@ pub fn open_os_audio_privacy_settings(source_mode: AudioSourceMode, error_msg: &
     {
         let _ = wants_screen_audio;
         let _ = std::process::Command::new("gnome-control-center").arg("sound").spawn();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_preserves_active_recorder_without_ending_session() {
+        let dir = std::env::temp_dir().join(format!("bible-rs-stt-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ctrl = SttController::default();
+        let rec = SermonRecorder::start(&dir, &ctrl.recorder_sink).expect("start recorder");
+        let rec_dir = rec.session_dir().to_path_buf();
+        ctrl.recorder = Some(rec);
+        ctrl.status = SttStatus::Listening {
+            model: SttModelId::default(),
+            device: "Test Mic".into(),
+            using_silero: false,
+        };
+
+        // Pausing live STT must leave the active sermon recorder intact.
+        ctrl.stop();
+        assert!(ctrl.is_recording(), "SttController::stop() must not terminate active recording");
+        assert_eq!(ctrl.active_recording_dir(), Some(rec_dir.as_path()));
+        assert_eq!(ctrl.status, SttStatus::Idle);
+
+        // Explicitly stopping recording flushes and clears active_recording_dir.
+        let summary = ctrl.stop_recording().expect("summary");
+        assert!(!ctrl.is_recording());
+        assert_eq!(summary.dir, rec_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

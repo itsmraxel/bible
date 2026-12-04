@@ -431,9 +431,10 @@ impl SermonRecorder {
     /// Starts a new crash-safe sermon recording inside `<data_dir>/sermons/<timestamp>/`
     /// and attaches it immediately to `recorder_sink`.
     pub fn start(data_dir: &Path, recorder_sink: &RecorderSink) -> Result<Self> {
-        let stamp = session_timestamp_string();
+        let base_stamp = session_timestamp_string();
+        let root = sermons_root(data_dir);
+        let (stamp, session_dir) = unique_session_dir(&root, &base_stamp);
         let title = default_title_for_name(&stamp);
-        let session_dir = sermons_root(data_dir).join(&stamp);
         fs::create_dir_all(&session_dir)?;
 
         let events_path = session_dir.join("events.jsonl");
@@ -963,19 +964,25 @@ impl StagedChunkSplitter {
                 }
                 self.chunk.extend_from_slice(frame);
 
-                if self.chunk.len() >= BATCH_MAX_CHUNK_SAMPLES {
+                let frame_rms = crate::stt::audio::compute_rms(frame);
+                let soft_breath_split = self.chunk.len() >= BATCH_SOFT_CHUNK_SAMPLES && frame_rms < 0.015;
+                if self.chunk.len() >= BATCH_MAX_CHUNK_SAMPLES || soft_breath_split {
                     let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
                     on_chunk(SpeechChunk {
                         start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
                         end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
                         samples_16k: self.chunk.clone(),
                     });
-                    let keep_from = self.chunk.len().saturating_sub(BATCH_OVERLAP_SAMPLES);
+                    let keep_from = if soft_breath_split {
+                        self.chunk.len()
+                    } else {
+                        self.chunk.len().saturating_sub(BATCH_OVERLAP_SAMPLES)
+                    };
                     self.chunk.drain(..keep_from);
                     self.chunk_start_sample = end_sample.saturating_sub(self.chunk.len() as u64);
                 }
             } else if self.in_speech {
-                // Natural pause: flush whenever we have meaningful speech (or already past soft target).
+                // Natural pause: flush whenever we have meaningful speech.
                 self.in_speech = false;
                 if self.chunk.len() >= BATCH_MIN_CHUNK_SAMPLES {
                     let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
@@ -987,13 +994,6 @@ impl StagedChunkSplitter {
                 } else {
                     self.chunk.clear();
                 }
-            } else if self.chunk.len() >= BATCH_SOFT_CHUNK_SAMPLES {
-                let end_sample = self.chunk_start_sample + self.chunk.len() as u64;
-                on_chunk(SpeechChunk {
-                    start_secs: self.chunk_start_sample as f64 / TARGET_SAMPLE_RATE as f64,
-                    end_secs: end_sample as f64 / TARGET_SAMPLE_RATE as f64,
-                    samples_16k: std::mem::take(&mut self.chunk),
-                });
             }
 
             self.total_samples_seen += self.frame_size as u64;
@@ -1222,27 +1222,35 @@ fn run_staged_transcription(
     Ok(chunks_done)
 }
 
-/// Generates a filesystem-safe local timestamp `YYYY-MM-DD_HH-MM-SS` using Unix time.
+/// Generates a filesystem-safe local timestamp `YYYY-MM-DD_HH-MM-SS`.
 fn session_timestamp_string() -> String {
-    let unix =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // Civil date from Unix days (Howard Hinnant algorithm — zero external chrono dependency).
-    let days = (unix / 86_400) as i64;
-    let rem = unix % 86_400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    let s = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let yr = if mo <= 2 { y + 1 } else { y };
-    format!("{yr:04}-{mo:02}-{d:02}_{h:02}-{m:02}-{s:02}")
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let local = crate::time::local(unix);
+    let sec = unix.rem_euclid(60);
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        local.year, local.month, local.day, local.hour, local.minute, sec
+    )
+}
+
+/// Picks a non-colliding session folder name so stopping and restarting within the same second
+/// never overwrites an existing `audio-part-001.wav`.
+fn unique_session_dir(root: &Path, base_stamp: &str) -> (String, PathBuf) {
+    let candidate = root.join(base_stamp);
+    if !candidate.exists() {
+        return (base_stamp.to_string(), candidate);
+    }
+    for n in 2..=9999 {
+        let name = format!("{base_stamp}-{n}");
+        let dir = root.join(&name);
+        if !dir.exists() {
+            return (name, dir);
+        }
+    }
+    (base_stamp.to_string(), candidate)
 }
 
 #[cfg(test)]
@@ -1420,5 +1428,27 @@ mod tests {
             }
             other => panic!("expected Spoken, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unique_session_dir_avoids_same_second_overwrite() {
+        let root = temp_dir("unique-stamp");
+        fs::create_dir_all(&root).unwrap();
+
+        let (s1, d1) = unique_session_dir(&root, "2026-04-12_10-30-00");
+        assert_eq!(s1, "2026-04-12_10-30-00");
+        assert_eq!(d1.file_name().unwrap(), "2026-04-12_10-30-00");
+        fs::create_dir_all(&d1).unwrap();
+
+        let (s2, d2) = unique_session_dir(&root, "2026-04-12_10-30-00");
+        assert_eq!(s2, "2026-04-12_10-30-00-2");
+        assert_eq!(d2.file_name().unwrap(), "2026-04-12_10-30-00-2");
+        fs::create_dir_all(&d2).unwrap();
+
+        let (s3, d3) = unique_session_dir(&root, "2026-04-12_10-30-00");
+        assert_eq!(s3, "2026-04-12_10-30-00-3");
+        assert_eq!(d3.file_name().unwrap(), "2026-04-12_10-30-00-3");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
