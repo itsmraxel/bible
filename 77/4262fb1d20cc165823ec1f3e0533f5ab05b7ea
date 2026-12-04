@@ -1,0 +1,22 @@
+crates/app/src/pages/sermons.rs
+  h_f2e9db15305491 580
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 107-108,186,339,394-396,2236-2276
+crates/app/src/presenter/stage.rs
+  h_f2e9db15305491 816-819,821-829
+crates/app/src/presenter/voice.rs
+  h_f2e9db15305491 30-31,631,653-654,664,676-684,1286
+crates/app/src/semantic.rs
+  h_f2e9db15305491 576-698,712-713,723-724,742-746,807-808,845-846,855-856,872-874,878,891,894-900,902-903,905-912
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "774262fb1d20cc165823ec1f3e0533f5ab05b7ea",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
