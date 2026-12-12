@@ -441,7 +441,7 @@ impl Presenter {
             pos2(mon_rect.left(), jump_rect.bottom() + 12.0),
             vec2(mon_rect.width(), (left_area.bottom() - (jump_rect.bottom() + 12.0) - 12.0).max(108.0)),
         );
-        self.show_stt_console_card(ui, p, stt_rect, library, settings, stt, now);
+        self.show_stt_console_card(ui, p, stt_rect, library, settings, stt, now, actions);
 
         // Right: 3-Tab Operator Desk (Chapter + Book/Ch Picker | Search & Suggestions | Service & History).
         let mut desk_ui = ui.new_child(

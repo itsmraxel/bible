@@ -1240,9 +1240,7 @@ impl Presenter {
                     p.ink,
                 );
                 if jresp.clicked() {
-                    self.set_verse(pending.vref, now);
-                    self.clear_voice_banner();
-                    self.rolling_words.clear();
+                    self.accept_pending_jump(pending.vref, pending.translation, library, settings, now, actions);
                 } else if dresp.clicked() {
                     self.clear_voice_banner();
                 }
@@ -2260,6 +2258,7 @@ mod tests {
             label: "John 3:16".into(),
             reason: "Spoken reference",
             heard: "john 3 16".into(),
+            translation: None,
         });
         assert!(p.pending_jump().is_some());
         assert!(p.quick_picks().is_empty());
@@ -2309,6 +2308,7 @@ mod tests {
             label: "Romans 8:28".into(),
             reason: "Spoken reference",
             heard: "romans 8 28".into(),
+            translation: None,
         });
 
         // With projector window open, request_exit must open confirm modal rather than exiting immediately.
@@ -2422,5 +2422,192 @@ mod tests {
         assert!(!p.poll_pending_voice_paraphrase(&lib, &settings, &mut sem, 5.0));
         assert!(p.pending_voice_paraphrase.is_none());
         assert_eq!(p.verse, ps23);
+    }
+
+    #[test]
+    fn ruc216_voice_translation_switch_preserves_verse_and_matches_online_editions() {
+        use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct DummyOnline;
+        impl Source for DummyOnline {
+            fn policy(&self) -> CachePolicy {
+                CachePolicy {
+                    max_verses: 500,
+                    book_share: BookShare::Any,
+                    max_age_secs: 3600,
+                    min_request_interval: Duration::ZERO,
+                }
+            }
+            fn needs_key(&self) -> bool {
+                false
+            }
+            fn fetch(&self, _key: &str, _c: ChapterIdx) -> anyhow::Result<FetchedChapter> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bible-rs-voice-trans-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = Library::open(&dir, Arc::new(|| {}));
+        lib.add_online_with_source(
+            OnlineConfig {
+                id: "nlt".into(),
+                abbrev: "NLT".into(),
+                name: "New Living Translation".into(),
+                provider: ProviderKind::Nlt,
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-100".into(),
+                abbrev: "NASB1995".into(),
+                name: "New American Standard Bible 1995".into(),
+                provider: ProviderKind::YouVersion { bible_id: 100 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-2692".into(),
+                abbrev: "NASB2020".into(),
+                name: "New American Standard Bible 2020".into(),
+                provider: ProviderKind::YouVersion { bible_id: 2692 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-93".into(),
+                abbrev: "LSG".into(),
+                name: "Louis Segond 1910".into(),
+                provider: ProviderKind::YouVersion { bible_id: 93 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_jump = true;
+        let mut actions = Vec::new();
+        let mut p = Presenter::default();
+        let mat1_3 = VerseRef::new(BookId(39), 1, 3);
+        p.set_verse(mat1_3, 1.0);
+
+        // 1. "give me NLT" switches translation to NLT while keeping Matthew 1:3!
+        p.process_transcript(&lib, &mut settings, "give me NLT", false, 2.0, &mut actions);
+        assert_eq!(p.verse, mat1_3);
+        assert_eq!(settings.translation, "nlt");
+        assert!(matches!(actions.last(), Some(Action::SetTranslation(id)) if id == "nlt"));
+
+        // Final for the same utterance is deduplicated.
+        let count_before = actions.len();
+        p.process_transcript(&lib, &mut settings, "give me NLT", true, 2.4, &mut actions);
+        assert_eq!(actions.len(), count_before);
+
+        // 2. Edition-suffixed online entries: with both NASB1995 (installed first) and NASB2020
+        //    (installed second), bare "give me NASB" deterministically prefers the newest edition
+        //    (NASB2020) rather than depending on insertion order.
+        p.process_transcript(&lib, &mut settings, "give me NASB", true, 6.0, &mut actions);
+        assert_eq!(p.verse, mat1_3);
+        assert_eq!(settings.translation, "yv-2692");
+
+        // Verify the same result when NASB2020 is installed BEFORE NASB1995 (order-independent).
+        let rev_dir = std::env::temp_dir().join(format!(
+            "bible-rs-voice-trans-rev-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&rev_dir);
+        let mut rev_lib = Library::open(&rev_dir, Arc::new(|| {}));
+        rev_lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-2692".into(),
+                abbrev: "NASB2020".into(),
+                name: "New American Standard Bible 2020".into(),
+                provider: ProviderKind::YouVersion { bible_id: 2692 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        rev_lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-100".into(),
+                abbrev: "NASB1995".into(),
+                name: "New American Standard Bible 1995".into(),
+                provider: ProviderKind::YouVersion { bible_id: 100 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        assert_eq!(
+            voice::find_installed_translation(&rev_lib, "nasb").map(|e| e.meta.id.as_str()),
+            Some("yv-2692"),
+            "bare NASB should prefer newest edition (NASB2020) regardless of installation order"
+        );
+        let _ = std::fs::remove_dir_all(&rev_dir);
+
+        // 3. Combined verse + translation in one utterance jumps to verse AND switches translation.
+        let rom8_28 = VerseRef::new(BookId(44), 8, 28);
+        p.process_transcript(&lib, &mut settings, "Romans 8 verse 28 in KJV", true, 10.0, &mut actions);
+        assert_eq!(p.verse, rom8_28);
+        assert_eq!(settings.translation, "kjv");
+
+        // 4. Real-world interim -> final progression: interim jumps to verse, final adds "in NLT"
+        //    and switches translation even though `target == self.verse`!
+        let jn3_16 = VerseRef::new(BookId(42), 3, 16);
+        p.process_transcript(&lib, &mut settings, "John 3 verse 16", false, 15.0, &mut actions);
+        assert_eq!(p.verse, jn3_16);
+        assert_eq!(settings.translation, "kjv");
+        p.process_transcript(&lib, &mut settings, "John 3 verse 16 in NLT", true, 15.6, &mut actions);
+        assert_eq!(p.verse, jn3_16);
+        assert_eq!(settings.translation, "nlt");
+
+        // 5. Custom/non-English installed translation matched dynamically (standalone AND combined
+        //    with a spoken reference: "Matthew 1:3 in Louis Segond").
+        p.process_transcript(&lib, &mut settings, "switch to LSG", true, 20.0, &mut actions);
+        assert_eq!(p.verse, jn3_16);
+        assert_eq!(settings.translation, "yv-93");
+
+        p.process_transcript(&lib, &mut settings, "give me NASB 2020", true, 22.0, &mut actions);
+        assert_eq!(settings.translation, "yv-2692", "edition-specific request should select NASB2020");
+
+        p.process_transcript(&lib, &mut settings, "give me NASB 1995", true, 24.0, &mut actions);
+        assert_eq!(settings.translation, "yv-100", "edition-specific request should select NASB1995");
+
+        p.process_transcript(&lib, &mut settings, "Matthew 1 verse 3 in Louis Segond", true, 26.0, &mut actions);
+        assert_eq!(p.verse, mat1_3);
+        assert_eq!(settings.translation, "yv-93", "combined reference + custom translation should apply both");
+
+        // 6. Confirm mode preserves requested translation on PendingJump without mutating live stage,
+        //    and accepting a PendingJump with a missing translation reports status feedback.
+        settings.stt_auto_jump = false;
+        p.process_transcript(&lib, &mut settings, "Psalm 23 verse 1 in ESV", true, 30.0, &mut actions);
+        assert_eq!(p.verse, mat1_3);
+        assert_eq!(settings.translation, "yv-93");
+        let pending = p.pending_jump().cloned().expect("expected PendingJump in confirm mode");
+        assert_eq!(pending.vref, VerseRef::new(BookId(18), 23, 1));
+        assert_eq!(pending.translation.as_deref(), Some("esv"));
+
+        p.accept_pending_jump(pending.vref, pending.translation, &lib, &mut settings, 31.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
+        assert_eq!(settings.translation, "yv-93");
+        assert!(
+            p.live_status.as_deref().is_some_and(|s| s.contains("ESV not installed")),
+            "expected missing translation status, got {:?}",
+            p.live_status
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
