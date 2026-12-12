@@ -921,8 +921,8 @@ impl Presenter {
             // In Clean Stage mode (default), never auto-show the top bar, recording dot/timer,
             // bottom-left transcript caption, or floating voice HUD pills over the shared
             // fullscreen stage so attendees see zero distractions. Press `H` to reveal controls
-            // and recording status on demand; `Esc` still opens the guarded exit modal when
-            // recording is active.
+            // and recording status on demand; when the HUD is hidden, `Esc` still opens the
+            // guarded exit modal when recording is active.
             let blocked_rects = if hide_stage_chrome {
                 Vec::new()
             } else {
