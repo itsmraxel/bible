@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bible_core::VerseRef;
 use bible_core::books::BookId;
-use bible_core::library::{EntryKind, Library};
+use bible_core::library::{Entry, EntryKind, Library};
 use bible_core::model::Translation;
 use bible_core::speech_match::{self, ReadingTracker, SpokenIntent, TrackerEvent};
 use eframe::egui::{self, Align2, Id, Rect, Stroke, Ui, pos2, vec2};
@@ -40,6 +40,8 @@ pub struct PendingJump {
     pub label: String,
     pub reason: &'static str,
     pub heard: String,
+    /// Optional translation code requested alongside the spoken reference (e.g. `"nlt"`).
+    pub translation: Option<String>,
 }
 
 /// Ranked verse suggestion shown live in the Operator Console Search & Suggestions panel.
@@ -167,6 +169,41 @@ impl Presenter {
 
     pub fn clear_voice_banner(&mut self) {
         self.voice_banner = VoiceBanner::None;
+    }
+
+    /// Accepts a confirmed `PendingJump` banner, jumping to its target verse and applying any
+    /// requested translation (reporting in `live_status` if that translation is not installed).
+    pub(super) fn accept_pending_jump(
+        &mut self,
+        vref: VerseRef,
+        translation: Option<String>,
+        library: &Library,
+        settings: &mut Settings,
+        now: f64,
+        actions: &mut Vec<Action>,
+    ) {
+        self.set_verse(vref, now);
+        let base_label = format_vref(vref);
+        if let Some(code) = translation {
+            if let Some(entry) = find_installed_translation(library, &code) {
+                let id = entry.meta.id.clone();
+                let abbrev = if !entry.meta.abbrev.is_empty() {
+                    entry.meta.abbrev.clone()
+                } else {
+                    id.to_uppercase()
+                };
+                if settings.translation != id {
+                    settings.translation = id.clone();
+                    actions.push(Action::SetTranslation(id));
+                }
+                self.live_status = Some(format!("Jumped → {base_label} ({abbrev})"));
+            } else {
+                self.live_status =
+                    Some(format!("Jumped → {base_label} ({} not installed)", code.to_uppercase()));
+            }
+        }
+        self.clear_voice_banner();
+        self.rolling_words.clear();
     }
 
     /// Undoes a recent Tier-1 automatic paraphrase projection (restoring the verse that was on stage).
@@ -373,8 +410,28 @@ impl Presenter {
         };
 
         // 1. Explicit spoken references & voice commands.
-        let intent = speech_match::parse_spoken_reference(trimmed, Some(self.verse))
-            .or_else(|| speech_match::parse_spoken_reference(&rolling_tail, Some(self.verse)));
+        let (mut intent, matched_rolling) =
+            if let Some(i) = speech_match::parse_spoken_reference(trimmed, Some(self.verse)) {
+                (Some(i), false)
+            } else if let Some(i) = speech_match::parse_spoken_reference(&rolling_tail, Some(self.verse)) {
+                (Some(i), true)
+            } else {
+                // Dynamic fallback for custom / non-English installed translations outside the
+                // built-in English alias table (e.g. "give me Louis Segond", "switch to Kinyarwanda").
+                let dyn_intent = extract_installed_translation_id(library, trimmed)
+                    .or_else(|| extract_installed_translation_id(library, &rolling_tail))
+                    .map(SpokenIntent::SwitchTranslation);
+                (dyn_intent, false)
+            };
+
+        // Enrich combined reference utterances targeting a custom / non-English installed
+        // translation outside the built-in alias table (e.g. "Matthew 1:3 in Louis Segond").
+        if let Some(SpokenIntent::Reference { ref mut translation, .. }) = intent
+            && translation.is_none()
+        {
+            let src = if matched_rolling { rolling_tail.as_str() } else { trimmed };
+            *translation = extract_installed_translation_id(library, src);
+        }
 
         if let Some(intent) = intent {
             match intent {
@@ -500,11 +557,13 @@ impl Presenter {
                         self.rolling_words.clear();
                         return;
                     }
-                    if let Some(entry) = library.entries().iter().find(|e| {
-                        e.meta.id.eq_ignore_ascii_case(&wanted) || e.meta.abbrev.eq_ignore_ascii_case(&wanted)
-                    }) {
+                    if let Some(entry) = find_installed_translation(library, &wanted) {
                         let id = entry.meta.id.clone();
-                        let abbrev = entry.meta.abbrev.clone();
+                        let abbrev = if !entry.meta.abbrev.is_empty() {
+                            entry.meta.abbrev.clone()
+                        } else {
+                            id.to_uppercase()
+                        };
                         settings.translation = id.clone();
                         actions.push(Action::SetTranslation(id));
                         self.rolling_words.clear();
@@ -515,7 +574,7 @@ impl Presenter {
                     }
                     return;
                 }
-                SpokenIntent::Reference { reference, confidence, .. } => {
+                SpokenIntent::Reference { reference, confidence, translation, .. } => {
                     if is_final {
                         self.interim_cmd_fired = None;
                     }
@@ -523,23 +582,66 @@ impl Presenter {
                         VerseRef::new(reference.book, reference.chapter, reference.verse.unwrap_or(1));
                     let duplicate =
                         self.last_spoken_jump.is_some_and(|(v, t)| v == target && (now - t).abs() < 4.0);
+                    let can_auto_jump = settings.stt_auto_jump && confidence >= 0.72;
+
+                    // Apply requested translation immediately when auto-jumping OR when already on
+                    // the target verse (including interim "Matthew 1:3" -> final "Matthew 1:3 in NLT").
+                    let mut switched_abbrev: Option<String> = None;
+                    let mut missing_trans: Option<String> = None;
+                    if let Some(ref code) = translation
+                        && (can_auto_jump || target == self.verse)
+                    {
+                        if let Some(entry) = find_installed_translation(library, code) {
+                            let id = entry.meta.id.clone();
+                            let abbrev = if !entry.meta.abbrev.is_empty() {
+                                entry.meta.abbrev.clone()
+                            } else {
+                                id.to_uppercase()
+                            };
+                            if settings.translation != id {
+                                settings.translation = id.clone();
+                                actions.push(Action::SetTranslation(id));
+                                switched_abbrev = Some(abbrev);
+                            }
+                        } else {
+                            missing_trans = Some(code.to_uppercase());
+                        }
+                    }
+
                     if target != self.verse && !duplicate {
-                        let label = format_vref(target);
-                        if settings.stt_auto_jump && confidence >= 0.72 {
+                        let base_label = format_vref(target);
+                        if can_auto_jump {
                             self.set_verse(target, now);
                             self.last_spoken_jump = Some((target, now));
                             self.clear_voice_banner();
                             self.rolling_words.clear();
-                            self.live_status = Some(format!("Spoken reference → {label}"));
+                            self.live_status = Some(match (switched_abbrev, missing_trans) {
+                                (Some(abbrev), _) => format!("Spoken reference → {base_label} ({abbrev})"),
+                                (None, Some(missing)) => {
+                                    format!("Spoken reference → {base_label} ({missing} not installed)")
+                                }
+                                (None, None) => format!("Spoken reference → {base_label}"),
+                            });
                         } else {
+                            let display_label = match translation.as_deref() {
+                                Some(code) => format!("{base_label} ({})", code.to_uppercase()),
+                                None => base_label,
+                            };
                             self.rolling_words.clear();
                             self.voice_banner = VoiceBanner::PendingJump(PendingJump {
                                 vref: target,
-                                label,
+                                label: display_label,
                                 reason: "Spoken reference",
                                 heard: trimmed.to_string(),
+                                translation,
                             });
                         }
+                    } else if let Some(abbrev) = switched_abbrev {
+                        self.rolling_words.clear();
+                        self.live_status = Some(format!("Switched translation → {abbrev}"));
+                    } else if let Some(missing) = missing_trans {
+                        self.rolling_words.clear();
+                        self.live_status = Some(format!("Translation '{missing}' not installed yet"));
                     }
                     return;
                 }
@@ -614,6 +716,7 @@ impl Presenter {
                             label,
                             reason: "Matched Scripture quote",
                             heard: trimmed.to_string(),
+                            translation: None,
                         });
                     }
                 }
@@ -803,6 +906,7 @@ impl Presenter {
         settings: &mut Settings,
         stt: &mut SttController,
         now: f64,
+        actions: &mut Vec<Action>,
     ) {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(rect, 10.0, p.paper);
@@ -963,7 +1067,7 @@ impl Presenter {
         // Borrow `&self.voice_banner` (zero per-frame Vec clones) and apply any clicked action after.
         enum BannerAction {
             None,
-            AcceptJump(VerseRef),
+            AcceptJump(VerseRef, Option<String>),
             Dismiss,
             UndoRecovery,
             PickRecoveryAlt(usize),
@@ -1001,7 +1105,7 @@ impl Presenter {
                     p.ink,
                 );
                 if jresp.clicked() {
-                    banner_action = BannerAction::AcceptJump(pending.vref);
+                    banner_action = BannerAction::AcceptJump(pending.vref, pending.translation.clone());
                 } else if dresp.clicked() {
                     banner_action = BannerAction::Dismiss;
                 }
@@ -1141,10 +1245,8 @@ impl Presenter {
         if handled_banner {
             match banner_action {
                 BannerAction::None => {}
-                BannerAction::AcceptJump(vref) => {
-                    self.set_verse(vref, now);
-                    self.clear_voice_banner();
-                    self.rolling_words.clear();
+                BannerAction::AcceptJump(vref, trans) => {
+                    self.accept_pending_jump(vref, trans, library, settings, now, actions);
                 }
                 BannerAction::Dismiss => self.clear_voice_banner(),
                 BannerAction::UndoRecovery => {
@@ -1376,4 +1478,190 @@ pub(super) fn local_paraphrase_translations(library: &Library, active_id: &str) 
         }
     }
     out
+}
+
+/// Normalizes a translation name/code into space-separated lowercase alphanumeric tokens with
+/// optional leading article (`"the"`) and trailing `"version"`/`"translation"`/`"bible"`/`"edition"`
+/// suffixes removed.
+fn normalize_translation_label(raw: &str) -> String {
+    let tokens = speech_match::tokenize_spoken(raw);
+    let joined = tokens.join(" ");
+    let s = joined.strip_prefix("the ").unwrap_or(&joined).trim();
+    let mut cur = s;
+    loop {
+        let next = cur
+            .strip_suffix(" version")
+            .or_else(|| cur.strip_suffix(" translation"))
+            .or_else(|| cur.strip_suffix(" bible"))
+            .or_else(|| cur.strip_suffix(" edition"));
+        if let Some(stripped) = next {
+            cur = stripped.trim();
+        } else {
+            break;
+        }
+    }
+    cur.to_string()
+}
+
+/// Attempts to resolve a spoken transcript's translation target directly against installed
+/// `Library` entries (for custom/non-English translations outside `speech_match`'s built-in table).
+fn extract_installed_translation_id(library: &Library, transcript: &str) -> Option<String> {
+    let (candidate, strong, has_suffix) = speech_match::extract_translation_target(transcript)?;
+    if speech_match::is_ambiguous_translation_phrase(&candidate) && !strong && !has_suffix {
+        return None;
+    }
+    if !strong && !has_suffix && candidate.len() < 3 {
+        return None;
+    }
+    find_installed_translation(library, &candidate).map(|e| e.meta.id.clone())
+}
+
+/// Alternate edition abbreviation spellings for canonical edition codes (e.g. `niv11` <-> `niv2011`).
+fn edition_aliases(code: &str) -> &'static [&'static str] {
+    match code {
+        "niv11" => &["niv11", "niv2011"],
+        "niv84" => &["niv84", "niv1984"],
+        "nasb1995" => &["nasb1995", "nasb95"],
+        "nasb2020" => &["nasb2020", "nasb20"],
+        "esvuk" => &["esvuk"],
+        "nrsvue" => &["nrsvue"],
+        _ => &[],
+    }
+}
+
+/// Base translation family for an edition-specific code (e.g. `"nasb1995"` -> `"nasb"`,
+/// `"niv84"` -> `"niv"`, `"esvuk"` -> `"esv"`), used only when the exact requested edition is not
+/// installed.
+fn edition_base_family(code: &str) -> Option<&str> {
+    if let Some(base) = code.strip_suffix("uk").or_else(|| code.strip_suffix("ue"))
+        && base.len() >= 2
+    {
+        return Some(base);
+    }
+    let trimmed = code.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.len() >= 2 && trimmed.len() < code.len() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Extracts a normalized 4-digit edition year from an edition suffix (e.g. `"2020"` -> `Some(2020)`,
+/// `"1995"` -> `Some(1995)`, `"11"` -> `Some(2011)`, `"84"` -> `Some(1984)`, `"-1995"` -> `Some(1995)`).
+fn edition_suffix_year(suffix: &str) -> Option<u16> {
+    let trimmed = suffix.trim_start_matches(['-', '_', ' ']);
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.len() {
+        4 => digits.parse::<u16>().ok(),
+        2 => {
+            let n: u16 = digits.parse().ok()?;
+            Some(if n <= 49 { 2000 + n } else { 1900 + n })
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a spoken translation code or name against installed library entries:
+/// 1. Exact case-insensitive `meta.id` or `meta.abbrev` match (including edition aliases such as
+///    `nasb1995` <-> `nasb95` and `niv11` <-> `niv2011`).
+/// 2. Edition-suffixed `meta.abbrev` match (e.g. `"nasb"` -> `NASB2020`/`NASB1995`, `"niv"` ->
+///    `NIV11`, `"esv"` -> `ESVUK`, `"amp"` -> `AMPC`, `"nrsv"` -> `NRSVUE`), deterministically
+///    preferring the newest edition year regardless of installation order (breaking ties by
+///    shortest abbreviation, then lexicographical abbreviation/id).
+/// 3. If an edition-specific code was requested (`"niv11"`, `"nasb1995"`, `"esvuk"`) and that exact
+///    edition isn't installed, fall back to its base family (`"niv"`, `"nasb"`, `"esv"`).
+/// 4. Normalized full `meta.name` match (so custom/non-English installed translations also match),
+///    preferring exact name match and otherwise the newest trailing edition year deterministically.
+pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str) -> Option<&'a Arc<Entry>> {
+    let wanted_trim = wanted.trim();
+    if wanted_trim.is_empty() {
+        return None;
+    }
+
+    // 1. Exact id or abbrev match (case-insensitive), plus canonical edition aliases.
+    let wanted_lower = wanted_trim.to_ascii_lowercase();
+    let aliases = edition_aliases(&wanted_lower);
+    if let Some(entry) = library.entries().iter().find(|e| {
+        e.meta.id.eq_ignore_ascii_case(wanted_trim)
+            || e.meta.abbrev.eq_ignore_ascii_case(wanted_trim)
+            || aliases.iter().any(|a| {
+                e.meta.id.eq_ignore_ascii_case(a) || e.meta.abbrev.eq_ignore_ascii_case(a)
+            })
+    }) {
+        return Some(entry);
+    }
+
+    // 2. Edition-suffixed abbrev match (e.g. NASB -> NASB2020/NASB1995, NIV -> NIV11, ESV -> ESVUK).
+    //    Deterministically prefer the newest edition year, independent of installation order.
+    let match_edition_prefix = |prefix: &str| -> Option<&'a Arc<Entry>> {
+        if prefix.len() < 2 || !prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        library
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let abbrev_lc = entry.meta.abbrev.to_ascii_lowercase();
+                let suffix = abbrev_lc.strip_prefix(prefix).filter(|s| !s.is_empty())?;
+                let valid_edition_suffix = suffix.starts_with(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '-' | '_' | ' ')
+                }) || matches!(suffix, "uk" | "us" | "ce" | "ue" | "c");
+                if !valid_edition_suffix {
+                    return None;
+                }
+                let year = edition_suffix_year(suffix);
+                Some((entry, std::cmp::Reverse(year), abbrev_lc.len(), abbrev_lc))
+            })
+            .min_by(|a, b| {
+                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase())
+                    .cmp(&(b.1, b.2, b.3.as_str(), b.0.meta.id.to_ascii_lowercase()))
+            })
+            .map(|(entry, ..)| entry)
+    };
+
+    if let Some(entry) = match_edition_prefix(&wanted_lower) {
+        return Some(entry);
+    }
+
+    // 3. Edition-specific fallback to base family when exact edition isn't installed.
+    if let Some(base) = edition_base_family(&wanted_lower) {
+        if let Some(entry) = library.entries().iter().find(|e| {
+            e.meta.id.eq_ignore_ascii_case(base) || e.meta.abbrev.eq_ignore_ascii_case(base)
+        }) {
+            return Some(entry);
+        }
+        if let Some(entry) = match_edition_prefix(base) {
+            return Some(entry);
+        }
+    }
+
+    // 4. Normalized full-name match (e.g. "new living" / "louis segond" / "kinyarwanda").
+    //    Prefer exact match first, otherwise newest trailing edition year deterministically.
+    let wanted_norm = normalize_translation_label(wanted_trim);
+    if !wanted_norm.is_empty()
+        && let Some((entry, ..)) = library
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let entry_norm = normalize_translation_label(&entry.meta.name);
+                let (is_suffixed, year) = if entry_norm == wanted_norm {
+                    (false, None)
+                } else {
+                    let r = entry_norm.strip_prefix(&wanted_norm)?.trim();
+                    if r.is_empty() || !r.chars().all(|c| c.is_ascii_digit()) {
+                        return None;
+                    }
+                    (true, edition_suffix_year(r))
+                };
+                Some((entry, is_suffixed, std::cmp::Reverse(year), entry_norm))
+            })
+            .min_by(|a, b| {
+                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase())
+                    .cmp(&(b.1, b.2, b.3.as_str(), b.0.meta.id.to_ascii_lowercase()))
+            })
+    {
+        return Some(entry);
+    }
+
+    None
 }
