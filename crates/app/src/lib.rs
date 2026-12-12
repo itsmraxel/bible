@@ -65,7 +65,13 @@ pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("BIBLE_RS_HOME") {
         return PathBuf::from(d);
     }
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("bible-rs")
+    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    let new_dir = base.join("hephzibah-bible");
+    let legacy_dir = base.join("bible-rs");
+    if !new_dir.exists() && legacy_dir.exists() {
+        return legacy_dir;
+    }
+    new_dir
 }
 
 /// `BIBLE_RS_OFFSCREEN=1`: the app is rendered without a window (`examples/shot.rs`).
@@ -225,7 +231,7 @@ pub fn run() -> eframe::Result {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(platform::APP_NAME)
-        .with_app_id("bible-rs")
+        .with_app_id("hephzibah-bible")
         .with_inner_size(if first_run { onboarding::SIZE } else { egui::vec2(1280.0, 800.0) })
         .with_min_inner_size([620.0, 420.0]);
     if in_app_bundle() {

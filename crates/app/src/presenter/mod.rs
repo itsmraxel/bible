@@ -840,16 +840,19 @@ impl Presenter {
             let wake_ctx = ctx.clone();
             stt.semantic.ensure_loaded(library.data_dir(), move || wake_ctx.request_repaint());
         }
-        if stt.is_active()
-            || stt.is_recording()
+        let high_activity = (stt.is_active() && stt.vad_speaking)
             || stt.batch_progress().is_some()
             || stt.semantic.is_busy()
             || stt.semantic.is_searching()
             || stt.semantic.is_voice_searching()
             || self.pending_voice_paraphrase.is_some()
-            || stt.download.is_some()
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            || stt.download.is_some();
+        if high_activity {
+            ctx.request_repaint_after(std::time::Duration::from_millis(65));
+        } else if stt.is_active() || stt.is_recording() {
+            // Quiet listening / recording: keep live timer & breath-window responsive at ~5.5 fps
+            // instead of hammering full UI repaints when nobody is speaking.
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
         }
         let mut blackout_t = ctx.animate_bool_with_time(
             Id::unique("presenter-blackout"),
@@ -2733,8 +2736,10 @@ mod tests {
         p.verse = VerseRef::new(BookId(42), 3, 16);
         p.pending_voice_paraphrase = Some(voice::PendingVoiceParaphrase {
             window: "all things work together for good to them that love god".into(),
-            lex_sugs: Vec::new(),
-            matched_exact: false,
+            heard: "all things work together for good to them that love god".into(),
+            lex_rx: None,
+            lex_ready: Some(voice::LexicalMatchResult { best_quote: None, lex_sugs: Vec::new() }),
+            wait_semantic: true,
             origin_verse: p.verse,
             nav_gen: p.nav_generation,
             translation_id: settings.translation.clone(),
@@ -2751,8 +2756,10 @@ mod tests {
         // Even if a stale pending lookup existed with an old nav_gen or translation, poll drops it.
         p.pending_voice_paraphrase = Some(voice::PendingVoiceParaphrase {
             window: "all things work together for good".into(),
-            lex_sugs: Vec::new(),
-            matched_exact: false,
+            heard: "all things work together for good".into(),
+            lex_rx: None,
+            lex_ready: Some(voice::LexicalMatchResult { best_quote: None, lex_sugs: Vec::new() }),
+            wait_semantic: true,
             origin_verse: ps23,
             nav_gen: p.nav_generation.wrapping_sub(1),
             translation_id: settings.translation.clone(),

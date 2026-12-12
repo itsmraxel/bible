@@ -9,7 +9,7 @@ edition = "2024"
 # egui 0.37's minimum (the core crate's file locking needs 1.89).
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/michaelshimeles/bible"
+repository = "https://github.com/itsmraxel/bible"
 
 [workspace.dependencies]
 bible-core = { path = "crates/core", default-features = false }
@@ -40,4 +40,9 @@ codegen-units = 1
 
 
 [profile.dev.package."*"]
+opt-level = 2
+
+# Optimize bible-core in dev builds too so `cargo run` stays fast for text layout, Bible search,
+# and live speech matching without slowing down UI recompiles.
+[profile.dev.package.bible-core]
 opt-level = 2

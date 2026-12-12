@@ -238,13 +238,13 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "CompanyName", "Fabrika LLC"
-      VALUE "FileDescription", "Bible"
+      VALUE "CompanyName", "Hephzibah Bible"
+      VALUE "FileDescription", "Hephzibah Bible"
       VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "bible-rs"
+      VALUE "InternalName", "hephzibah-bible"
       VALUE "LegalCopyright", "{copyright}. MIT License."
-      VALUE "OriginalFilename", "bible-rs.exe"
-      VALUE "ProductName", "Bible"
+      VALUE "OriginalFilename", "hephzibah-bible.exe"
+      VALUE "ProductName", "Hephzibah Bible"
       VALUE "ProductVersion", "{version}"
     END
   END

@@ -1,14 +1,14 @@
 //! Command-line interface (headless): read, search, import and export without opening a window.
 //!
 //! ```text
-//! bible-rs read "jn 3:16" [--translation web]
-//! bible-rs search "love one another" [--translation kjv] [--scope nt|ot|<book>] [--limit 20]
-//! bible-rs list
-//! bible-rs import <file-or-folder> [--abbrev NASB] [--name "…"] [--key UNLOCK]
-//! bible-rs remove <id>
-//! bible-rs export --markdown|--json [-o file]
-//! bible-rs import-notes <export.json>
-//! bible-rs open bible://jhn.3.16-18
+//! hephzibah-bible read "jn 3:16" [--translation web]
+//! hephzibah-bible search "love one another" [--translation kjv] [--scope nt|ot|<book>] [--limit 20]
+//! hephzibah-bible list
+//! hephzibah-bible import <file-or-folder> [--abbrev NASB] [--name "…"] [--key UNLOCK]
+//! hephzibah-bible remove <id>
+//! hephzibah-bible export --markdown|--json [-o file]
+//! hephzibah-bible import-notes <export.json>
+//! hephzibah-bible open bible://jhn.3.16-18
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -55,7 +55,7 @@ pub fn run(args: &[String], data_dir: &Path) -> Option<Result<()>> {
         "export" => export(rest, data_dir),
         "import-notes" => import_notes(rest, data_dir),
         "--version" | "-V" => {
-            println!("bible-rs {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", crate::platform::APP_NAME, env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "--help" | "-h" | "help" => {
@@ -175,7 +175,7 @@ fn list(data_dir: &Path) -> Result<()> {
 
 fn import(rest: &[String], data_dir: &Path) -> Result<()> {
     let pos = positional(rest);
-    let path = PathBuf::from(pos.first().context("usage: bible-rs import <file-or-folder>")?);
+    let path = PathBuf::from(pos.first().context("usage: hephzibah-bible import <file-or-folder>")?);
     let opts = bible_core::import::ImportOptions {
         id: flag(rest, "--id"),
         abbrev: flag(rest, "--abbrev"),
@@ -201,7 +201,7 @@ fn import(rest: &[String], data_dir: &Path) -> Result<()> {
 }
 
 fn remove(rest: &[String], data_dir: &Path) -> Result<()> {
-    let id = positional(rest).first().map(|s| s.to_string()).context("usage: bible-rs remove <id>")?;
+    let id = positional(rest).first().map(|s| s.to_string()).context("usage: hephzibah-bible remove <id>")?;
     library(data_dir).remove(&id)?;
     println!("Removed {id}");
     Ok(())
@@ -218,7 +218,7 @@ fn export(rest: &[String], data_dir: &Path) -> Result<()> {
     } else if rest.iter().any(|a| a == "--markdown") {
         study.export_markdown(&t.meta.abbrev, text)
     } else {
-        bail!("usage: bible-rs export --markdown|--json [-o file]");
+        bail!("usage: hephzibah-bible export --markdown|--json [-o file]");
     };
     match flag(rest, "-o") {
         Some(path) => std::fs::write(&path, body).with_context(|| path.clone())?,
@@ -231,7 +231,7 @@ fn import_notes(rest: &[String], data_dir: &Path) -> Result<()> {
     let path = positional(rest)
         .first()
         .map(|s| s.to_string())
-        .context("usage: bible-rs import-notes <export.json>")?;
+        .context("usage: hephzibah-bible import-notes <export.json>")?;
     let mut study = StudyStore::open(&data_dir.join("study.sqlite"))?;
     let (h, n, b) = study.import_json(&std::fs::read_to_string(&path).with_context(|| path.clone())?)?;
     println!("Imported {h} highlights, {n} notes and {b} bookmarks");

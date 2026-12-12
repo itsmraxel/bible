@@ -40,9 +40,9 @@ ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 # The clock: std has none on wasm32-unknown-unknown.
 js-sys = "0.3"
 
-# API keys live in the macOS Keychain or the Windows Credential Manager; other platforms use a
-# 0600 file.
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# API keys live in the Windows Credential Manager on Windows; macOS and Linux use a user-only
+# 0600 file so dev builds and unsigned macOS distributions never trigger Keychain password prompts.
+[target.'cfg(windows)'.dependencies]
 keyring = "4"
 
 [dev-dependencies]

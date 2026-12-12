@@ -54,23 +54,19 @@ cd "$ROOT"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 MIN_MACOS=11.0
 APP="dist/Hephzibah Bible.app"
-BIN="$APP/Contents/MacOS/Bible"
-NAME="bible-rs-${VERSION}-universal"
+BIN="$APP/Contents/MacOS/Hephzibah Bible"
+NAME="hephzibah-bible-${VERSION}-universal"
 DMG="dist/$NAME.dmg"
-# The website's download buttons link to releases/latest/download/bible-rs-universal.dmg,
-# so every release needs this unversioned copy too.
-LATEST_DMG="dist/bible-rs-universal.dmg"
+LATEST_DMG="dist/hephzibah-bible-universal.dmg"
 ZIP="dist/$NAME.zip"
-SUMS="dist/bible-rs-${VERSION}-SHA256SUMS.txt"
-# Installed copies read releases/latest/download/appcast.xml (SUFeedURL), which points them at
-# this release's zip.
+SUMS="dist/hephzibah-bible-${VERSION}-SHA256SUMS.txt"
 APPCAST="dist/appcast.xml"
-REPO_URL="https://github.com/michaelshimeles/bible"
-SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-bible-rs}"
-SPARKLE_PUBLIC_KEY="$(sed -n 's/^SPARKLE_PUBLIC_KEY="\(.*\)"$/\1/p' scripts/bundle-macos.sh)"
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Fabrika LLC (5S3KCRYBD2)}"
+REPO_URL="https://github.com/itsmraxel/bible"
+SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-hephzibah-bible}"
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-}"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 TEAM_ID="$(sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p' <<<"$SIGN_IDENTITY")"
-NOTARY_PROFILE="${NOTARY_PROFILE:-bible-notary}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-hephzibah-notary}"
 TMP="$(cd "$(mktemp -d)" && pwd -P)" # /private/var/…, the path `mount` reports
 MOUNT="$TMP/dmg"
 cleanup() {
@@ -95,6 +91,8 @@ command -v xcrun >/dev/null || die "the Xcode command line tools are missing (xc
 command -v rustup >/dev/null || die "rustup is missing (https://rustup.rs)"
 
 if [[ "$ADHOC" == "0" ]]; then
+  [[ -n "$SIGN_IDENTITY" ]] ||
+    die "SIGN_IDENTITY is not set. Pass --ad-hoc (or run scripts/package-macos-unsigned.sh) when building without a paid Apple Developer ID."
   # Captured first: under pipefail, `grep -q` exiting early could fail the pipeline with SIGPIPE.
   identities="$(security find-identity -v -p codesigning)"
   grep -qF "\"$SIGN_IDENTITY\"" <<<"$identities" ||

@@ -29,13 +29,15 @@ use super::voice::{
 };
 use super::{OperatorTab, Presenter};
 
-/// Cached per-chapter verse list + measured row geometry for virtualized Operator Chapter rendering.
+/// Cached per-chapter verse list + measured row geometry + shaped galleys for virtualized Operator
+/// Chapter rendering (zero per-frame text shaping on idle repaints).
 #[derive(Default)]
 pub(super) struct ChapterListCache {
     chapter: Option<ChapterIdx>,
     translation_id: String,
     row_w_bucket: i32,
     verses: Vec<(u8, String)>,
+    galleys: Vec<std::sync::Arc<egui::Galley>>,
     row_heights: Vec<f32>,
     prefix_y: Vec<f32>,
     total_height: f32,
@@ -47,6 +49,7 @@ impl ChapterListCache {
         self.translation_id.clear();
         self.row_w_bucket = 0;
         self.verses.clear();
+        self.galleys.clear();
         self.row_heights.clear();
         self.prefix_y.clear();
         self.total_height = 0.0;
@@ -69,6 +72,7 @@ impl ChapterListCache {
         }
         if self.row_w_bucket != w_bucket {
             self.row_w_bucket = w_bucket;
+            self.galleys.clear();
             self.row_heights.clear();
             self.prefix_y.clear();
             let wrap_w = (row_w - 76.0).max(120.0);
@@ -82,11 +86,13 @@ impl ChapterListCache {
                     0.0,
                     TextFormat {
                         font_id: FontId::new(13.0, theme::family(SERIF)),
-                        color: Color32::WHITE,
+                        color: Color32::PLACEHOLDER,
                         ..Default::default()
                     },
                 );
-                let h = (painter.layout_job(job).size().y + 18.0).max(40.0);
+                let galley = painter.layout_job(job);
+                let h = (galley.size().y + 18.0).max(40.0);
+                self.galleys.push(galley);
                 self.row_heights.push(h);
                 y += h;
             }
@@ -1046,7 +1052,7 @@ impl Presenter {
                                 break;
                             }
                             let h = self.chapter_cache.row_heights[idx];
-                            let (num, ref snippet) = self.chapter_cache.verses[idx];
+                            let num = self.chapter_cache.verses[idx].0;
                             let row_r = Rect::from_min_size(pos2(full_r.left(), full_r.top() + y), vec2(row_w, h));
                             let active = self.verse.verse == num;
                             let resp = ui.interact(
@@ -1066,18 +1072,13 @@ impl Presenter {
                                 theme::ui_semibold(11.5),
                                 if active { p.accent } else { p.ink_3 },
                             );
-                            let mut job = LayoutJob::default();
-                            job.wrap.max_width = (row_w - 76.0).max(120.0);
-                            job.append(
-                                snippet,
-                                0.0,
-                                TextFormat {
-                                    font_id: FontId::new(13.0, theme::family(SERIF)),
-                                    color: if active { p.ink } else { p.ink_2 },
-                                    ..Default::default()
-                                },
-                            );
-                            ui.painter().galley(pos2(row_r.left() + 48.0, row_r.top() + 9.0), ui.painter().layout_job(job), p.ink);
+                            if let Some(galley) = self.chapter_cache.galleys.get(idx) {
+                                ui.painter().galley(
+                                    pos2(row_r.left() + 48.0, row_r.top() + 9.0),
+                                    galley.clone(),
+                                    if active { p.ink } else { p.ink_2 },
+                                );
+                            }
                             if resp.clicked() {
                                 clicked_v = Some(num);
                             }

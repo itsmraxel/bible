@@ -32,9 +32,7 @@ pub const SHOW_IN_FILE_BROWSER: &str = if cfg!(target_os = "macos") {
 };
 
 /// Where an online translation's API key is kept, in its row of the Translations page.
-pub const KEY_SAVED: &str = if cfg!(target_os = "macos") {
-    "key in Keychain"
-} else if cfg!(windows) {
+pub const KEY_SAVED: &str = if cfg!(windows) {
     "key in Credential Manager"
 } else {
     "key saved"

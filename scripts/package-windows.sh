@@ -21,8 +21,8 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 COPYRIGHT="$(grep -m1 '^Copyright' LICENSE)"
 DIST="$ROOT/dist"
 STAGE="$DIST/windows"
-SETUP="$DIST/bible-rs-$VERSION-windows-x64-setup.exe"
-SUMS="$DIST/bible-rs-$VERSION-windows-x64-SHA256SUMS.txt"
+SETUP="$DIST/hephzibah-bible-$VERSION-windows-x64-setup.exe"
+SUMS="$DIST/hephzibah-bible-$VERSION-windows-x64-SHA256SUMS.txt"
 
 case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) on_windows=1 ;;
@@ -38,7 +38,7 @@ if [[ -z "${BIN:-}" ]]; then
     command -v cargo-xwin >/dev/null || { echo "cargo-xwin is needed off Windows (cargo install cargo-xwin)" >&2; exit 2; }
     cargo xwin build --release --locked -p bible-rs --target "$TARGET"
   fi
-  BIN="$ROOT/target/$TARGET/release/bible-rs.exe"
+  BIN="$ROOT/target/$TARGET/release/hephzibah-bible.exe"
 fi
 [[ -f "$BIN" ]] || { echo "no executable at $BIN" >&2; exit 1; }
 
@@ -51,13 +51,13 @@ fi
 # A fresh staging folder: the executable and the licences the installer copies.
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-cp "$BIN" "$STAGE/bible-rs.exe"
+cp "$BIN" "$STAGE/hephzibah-bible.exe"
 cp LICENSE "$STAGE/LICENSE.txt"
 cp crates/app/assets/fonts/OFL-Inter.txt crates/app/assets/fonts/OFL-Literata.txt "$STAGE/"
 
 defines=(-DVERSION="$VERSION" -DCOPYRIGHT="$COPYRIGHT" -DSRC="$(native "$STAGE")" -DOUT="$(native "$SETUP")")
 if [[ -n "${WINDOWS_SIGN_COMMAND:-}" ]]; then
-  scripts/sign-windows.sh "$STAGE/bible-rs.exe"
+  scripts/sign-windows.sh "$STAGE/hephzibah-bible.exe"
   # makensis runs this script on the uninstaller and the installer it writes, with this bash
   # (on Windows a bare `bash` can be WSL's).
   defines+=(-DSIGN="$(native "$ROOT/scripts/sign-windows.sh")" -DSIGN_SHELL="$(native "$(command -v bash)")")

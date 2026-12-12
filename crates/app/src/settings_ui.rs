@@ -73,16 +73,23 @@ pub struct SettingsUi {
 
 impl SettingsUi {
     pub fn new(tab: SettingsTab, library: &Library) -> Self {
+        let custom_key = |name: &'static str| {
+            if library.api_key_source(name) == bible_core::secrets::ApiKeySource::Custom {
+                library.api_key(name).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        };
         Self {
             tab,
-            youversion_key: library.api_key("youversion-api-key").unwrap_or_default(),
+            youversion_key: custom_key("youversion-api-key"),
             youversion_langs: "en".into(),
             youversion_bibles: None,
             loading_youversion: false,
             youversion_filter: String::new(),
-            esv_key: library.api_key("esv-api-key").unwrap_or_default(),
-            nlt_key: library.api_key("nlt-api-key").unwrap_or_default(),
-            apibible_key: library.api_key("api-bible-key").unwrap_or_default(),
+            esv_key: custom_key("esv-api-key"),
+            nlt_key: custom_key("nlt-api-key"),
+            apibible_key: custom_key("api-bible-key"),
             bibles: None,
             loading_bibles: false,
             bible_filter: String::new(),
@@ -1122,9 +1129,12 @@ impl SettingsUi {
         ui.add_space(24.0);
 
         // Primary online catalog: YouVersion Platform API (1,200+ languages).
+        use bible_core::secrets::ApiKeySource;
         group_title(ui, p, "YouVersion Platform");
-        let yv_saved = library.api_key("youversion-api-key").unwrap_or_default();
-        let mut save_yv = false;
+        let yv_source = library.api_key_source("youversion-api-key");
+        let yv_effective = library.api_key("youversion-api-key").unwrap_or_default();
+        let yv_custom_saved = if yv_source == ApiKeySource::Custom { yv_effective.clone() } else { String::new() };
+        let mut yv_action: Option<&'static str> = None;
         let mut list_yv = false;
         rows_card(ui, p, &[56.0, 56.0], |ui, i, r| {
             let right = r.right() - 16.0;
@@ -1132,33 +1142,44 @@ impl SettingsUi {
             let field_at = |x: f32| Rect::from_min_size(pos2(x - 10.0 - 220.0, cy - 16.0), vec2(220.0, 32.0));
             match i {
                 0 => {
-                    row_label(
-                        ui,
-                        p,
-                        r,
-                        "YouVersion App Key",
-                        Some("api.youversion.com · 1,200+ languages"),
-                    );
-                    let trailing = if self.youversion_key.trim() != yv_saved {
-                        Trailing::Button(Kind::Primary, "Save")
-                    } else if yv_saved.is_empty() {
-                        Trailing::Button(Kind::Secondary, "Get App Key…")
-                    } else {
-                        Trailing::Badge("Connected")
+                    let sub = match yv_source {
+                        ApiKeySource::BuiltIn => "api.youversion.com · built-in key active",
+                        ApiKeySource::DisabledBuiltIn => "api.youversion.com · built-in key removed",
+                        _ => "api.youversion.com · 1,200+ languages",
                     };
-                    let get_key = matches!(trailing, Trailing::Button(_, "Get App Key…"));
-                    let (x, clicked) = trailing.show(ui, p, right, cy, "youversion");
-                    if clicked && get_key {
-                        crate::app::open_url("https://platform.youversion.com");
+                    row_label(ui, p, r, "YouVersion App Key", Some(sub));
+                    let typed = self.youversion_key.trim();
+                    let (trailing, act) = if typed != yv_custom_saved {
+                        (Trailing::Button(Kind::Primary, if typed.is_empty() { "Remove" } else { "Save" }), "save")
                     } else {
-                        save_yv = clicked;
+                        match yv_source {
+                            ApiKeySource::BuiltIn => (Trailing::Button(Kind::Secondary, "Remove"), "remove_builtin"),
+                            ApiKeySource::DisabledBuiltIn => {
+                                (Trailing::Button(Kind::Secondary, "Restore Built-in"), "restore")
+                            }
+                            ApiKeySource::Custom => (Trailing::Badge("Connected"), ""),
+                            ApiKeySource::Missing => (Trailing::Button(Kind::Secondary, "Get App Key…"), "get"),
+                        }
+                    };
+                    let (x, clicked) = trailing.show(ui, p, right, cy, "youversion");
+                    if clicked {
+                        if act == "get" {
+                            crate::app::open_url("https://platform.youversion.com");
+                        } else if !act.is_empty() {
+                            yv_action = Some(act);
+                        }
                     }
+                    let hint = match yv_source {
+                        ApiKeySource::BuiltIn => "Using built-in key · paste yours to override",
+                        ApiKeySource::DisabledBuiltIn => "Built-in key removed · paste your own",
+                        _ => "Paste your YouVersion App Key",
+                    };
                     key_field(
                         ui,
                         p,
                         field_at(x),
                         &mut self.youversion_key,
-                        "Paste your YouVersion App Key",
+                        hint,
                         egui::Id::unique("youversion-key"),
                     );
                 }
@@ -1171,7 +1192,8 @@ impl SettingsUi {
                         Some("Language codes, e.g. en, fr, yo, ig, ha"),
                     );
                     let label = if self.loading_youversion { "Listing…" } else { "List Bibles…" };
-                    let enabled = !self.loading_youversion && !self.youversion_key.trim().is_empty();
+                    let has_key = !self.youversion_key.trim().is_empty() || !yv_effective.is_empty();
+                    let enabled = !self.loading_youversion && has_key;
                     let (btn_rect, resp) = Button::new(Kind::Secondary, label)
                         .small()
                         .icon(icons::list)
@@ -1196,15 +1218,36 @@ impl SettingsUi {
                 }
             }
         });
-        if save_yv {
-            match library.set_api_key("youversion-api-key", &self.youversion_key) {
+        match yv_action {
+            Some("save") => match library.set_api_key("youversion-api-key", &self.youversion_key) {
                 Ok(()) => self.message = None,
                 Err(e) => self.message = Some(format!("Couldn't save the key: {e:#}")),
-            }
+            },
+            Some("remove_builtin") => match library.set_api_key("youversion-api-key", "") {
+                Ok(()) => {
+                    self.youversion_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't remove the key: {e:#}")),
+            },
+            Some("restore") => match library.restore_builtin_api_key("youversion-api-key") {
+                Ok(()) => {
+                    self.youversion_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't restore the built-in key: {e:#}")),
+            },
+            _ => {}
         }
         if list_yv {
             self.loading_youversion = true;
-            let key = self.youversion_key.trim().to_string();
+            let typed = self.youversion_key.trim();
+            let key = if !typed.is_empty() {
+                let _ = library.set_api_key("youversion-api-key", typed);
+                typed.to_string()
+            } else {
+                yv_effective.clone()
+            };
             let base = library.youversion_base.clone();
             let langs: Vec<String> = self
                 .youversion_langs
@@ -1214,7 +1257,6 @@ impl SettingsUi {
                 .map(str::to_string)
                 .collect();
             let tx = tx.clone();
-            let _ = library.set_api_key("youversion-api-key", &key);
             std::thread::spawn(move || {
                 let refs: Vec<&str> = langs.iter().map(String::as_str).collect();
                 let r = bible_core::online::youversion::list_bibles(&base, &key, &refs)
@@ -1371,18 +1413,25 @@ impl SettingsUi {
 
         // Other online translations: the publishers' own APIs.
         group_title(ui, p, "Other online translations");
-        let esv_saved = library.api_key("esv-api-key").unwrap_or_default();
-        let nlt_saved = library.api_key("nlt-api-key").unwrap_or_default();
-        let bible_saved = library.api_key("api-bible-key").unwrap_or_default();
+        let esv_source = library.api_key_source("esv-api-key");
+        let esv_effective = library.api_key("esv-api-key").unwrap_or_default();
+        let esv_custom = if esv_source == ApiKeySource::Custom { esv_effective.clone() } else { String::new() };
+        let nlt_source = library.api_key_source("nlt-api-key");
+        let nlt_effective = library.api_key("nlt-api-key").unwrap_or_default();
+        let nlt_custom = if nlt_source == ApiKeySource::Custom { nlt_effective.clone() } else { String::new() };
+        let bible_source = library.api_key_source("api-bible-key");
+        let bible_effective = library.api_key("api-bible-key").unwrap_or_default();
+        let bible_custom =
+            if bible_source == ApiKeySource::Custom { bible_effective.clone() } else { String::new() };
         let added = |kind: &ProviderKind| {
             library.entries().iter().any(|e| e.online().is_some_and(|o| o.config.provider == *kind))
         };
         let (has_esv, has_nlt, has_net) =
             (added(&ProviderKind::Esv), added(&ProviderKind::Nlt), added(&ProviderKind::Net));
-        let mut esv_clicked = false;
-        let mut nlt_clicked = false;
+        let mut esv_action: Option<&'static str> = None;
+        let mut nlt_action: Option<&'static str> = None;
         let mut add_net = false;
-        let mut save_bible = false;
+        let mut bible_action: Option<&'static str> = None;
         let mut list_bibles = false;
         rows_card(ui, p, &[56.0, 56.0, 56.0, 56.0, 48.0], |ui, i, r| {
             let right = r.right() - 16.0;
@@ -1390,50 +1439,92 @@ impl SettingsUi {
             let field_at = |x: f32| Rect::from_min_size(pos2(x - 10.0 - 220.0, cy - 16.0), vec2(220.0, 32.0));
             match i {
                 0 => {
-                    row_label(ui, p, r, "ESV (Crossway)", Some("api.esv.org · free key, non-commercial"));
-                    // Without a key: where to get one. A pasted key adds the ESV in one click.
-                    let trailing = if self.esv_key.trim() != esv_saved {
-                        Trailing::Button(Kind::Primary, if has_esv { "Save" } else { "Add ESV" })
-                    } else if esv_saved.is_empty() {
-                        Trailing::Button(Kind::Secondary, "Get Free Key…")
-                    } else if !has_esv {
-                        Trailing::Button(Kind::Primary, "Add ESV")
-                    } else {
-                        Trailing::Badge("Connected")
+                    let sub = match esv_source {
+                        ApiKeySource::BuiltIn => "api.esv.org · built-in key active",
+                        ApiKeySource::DisabledBuiltIn => "api.esv.org · built-in key removed",
+                        _ => "api.esv.org · free key, non-commercial",
                     };
-                    let get_key = matches!(trailing, Trailing::Button(_, "Get Free Key…"));
-                    let (x, clicked) = trailing.show(ui, p, right, cy, "esv");
-                    if clicked && get_key {
-                        crate::app::open_url(bible_core::online::esv::SIGN_UP_URL);
+                    row_label(ui, p, r, "ESV (Crossway)", Some(sub));
+                    let typed = self.esv_key.trim();
+                    let (trailing, act) = if typed != esv_custom {
+                        let lbl = if typed.is_empty() {
+                            "Remove"
+                        } else if has_esv {
+                            "Save"
+                        } else {
+                            "Add ESV"
+                        };
+                        (Trailing::Button(Kind::Primary, lbl), "save")
+                    } else if !esv_effective.is_empty() && !has_esv {
+                        (Trailing::Button(Kind::Primary, "Add ESV"), "add")
                     } else {
-                        esv_clicked = clicked;
+                        match esv_source {
+                            ApiKeySource::BuiltIn => (Trailing::Button(Kind::Secondary, "Remove"), "remove_builtin"),
+                            ApiKeySource::DisabledBuiltIn => {
+                                (Trailing::Button(Kind::Secondary, "Restore Built-in"), "restore")
+                            }
+                            ApiKeySource::Custom => (Trailing::Badge("Connected"), ""),
+                            ApiKeySource::Missing => (Trailing::Button(Kind::Secondary, "Get Free Key…"), "get"),
+                        }
+                    };
+                    let (x, clicked) = trailing.show(ui, p, right, cy, "esv");
+                    if clicked {
+                        if act == "get" {
+                            crate::app::open_url(bible_core::online::esv::SIGN_UP_URL);
+                        } else if !act.is_empty() {
+                            esv_action = Some(act);
+                        }
                     }
+                    let hint = match esv_source {
+                        ApiKeySource::BuiltIn => "Using built-in key · paste yours to override",
+                        ApiKeySource::DisabledBuiltIn => "Built-in key removed · paste your own",
+                        _ => "Paste your ESV API key",
+                    };
                     key_field(
                         ui,
                         p,
                         field_at(x),
                         &mut self.esv_key,
-                        "Paste your ESV API key",
+                        hint,
                         egui::Id::unique("esv-key"),
                     );
                 }
                 1 => {
-                    row_label(ui, p, r, "NLT (Tyndale)", Some("api.nlt.to · free, no key needed"));
-                    let trailing = if !has_nlt {
-                        Trailing::Button(Kind::Primary, "Add NLT")
-                    } else if self.nlt_key.trim() != nlt_saved {
-                        Trailing::Button(Kind::Primary, "Save")
+                    let sub = match nlt_source {
+                        ApiKeySource::BuiltIn => "api.nlt.to · built-in key active",
+                        ApiKeySource::DisabledBuiltIn => "api.nlt.to · built-in key removed",
+                        _ => "api.nlt.to · free, no key needed",
+                    };
+                    row_label(ui, p, r, "NLT (Tyndale)", Some(sub));
+                    let typed = self.nlt_key.trim();
+                    let (trailing, act) = if !has_nlt {
+                        (Trailing::Button(Kind::Primary, "Add NLT"), "add")
+                    } else if typed != nlt_custom {
+                        (Trailing::Button(Kind::Primary, if typed.is_empty() { "Remove" } else { "Save" }), "save")
                     } else {
-                        Trailing::Badge("Added")
+                        match nlt_source {
+                            ApiKeySource::BuiltIn => (Trailing::Button(Kind::Secondary, "Remove"), "remove_builtin"),
+                            ApiKeySource::DisabledBuiltIn => {
+                                (Trailing::Button(Kind::Secondary, "Restore Built-in"), "restore")
+                            }
+                            _ => (Trailing::Badge("Added"), ""),
+                        }
                     };
                     let (x, clicked) = trailing.show(ui, p, right, cy, "nlt");
-                    nlt_clicked = clicked;
+                    if clicked && !act.is_empty() {
+                        nlt_action = Some(act);
+                    }
+                    let hint = match nlt_source {
+                        ApiKeySource::BuiltIn => "Using built-in key · paste yours to override",
+                        ApiKeySource::DisabledBuiltIn => "Built-in key removed · optional",
+                        _ => "Optional key (higher limits)",
+                    };
                     key_field(
                         ui,
                         p,
                         field_at(x),
                         &mut self.nlt_key,
-                        "Optional key (higher limits)",
+                        hint,
                         egui::Id::unique("nlt-key"),
                     );
                 }
@@ -1453,29 +1544,48 @@ impl SettingsUi {
                     add_net = trailing.show(ui, p, right, cy, "net").1;
                 }
                 3 => {
-                    row_label(ui, p, r, "API.Bible", Some("scripture.api.bible · your own key"));
-                    let trailing = if self.apibible_key != bible_saved {
-                        Trailing::Button(Kind::Primary, "Save")
-                    } else if !bible_saved.is_empty() {
-                        Trailing::Badge("Connected")
+                    let sub = match bible_source {
+                        ApiKeySource::BuiltIn => "scripture.api.bible · built-in key active",
+                        ApiKeySource::DisabledBuiltIn => "scripture.api.bible · built-in key removed",
+                        _ => "scripture.api.bible · your own key",
+                    };
+                    row_label(ui, p, r, "API.Bible", Some(sub));
+                    let typed = self.apibible_key.trim();
+                    let (trailing, act) = if typed != bible_custom {
+                        (Trailing::Button(Kind::Primary, if typed.is_empty() { "Remove" } else { "Save" }), "save")
                     } else {
-                        Trailing::None
+                        match bible_source {
+                            ApiKeySource::BuiltIn => (Trailing::Button(Kind::Secondary, "Remove"), "remove_builtin"),
+                            ApiKeySource::DisabledBuiltIn => {
+                                (Trailing::Button(Kind::Secondary, "Restore Built-in"), "restore")
+                            }
+                            ApiKeySource::Custom => (Trailing::Badge("Connected"), ""),
+                            ApiKeySource::Missing => (Trailing::None, ""),
+                        }
                     };
                     let (x, clicked) = trailing.show(ui, p, right, cy, "bible");
-                    save_bible = clicked;
+                    if clicked && !act.is_empty() {
+                        bible_action = Some(act);
+                    }
+                    let hint = match bible_source {
+                        ApiKeySource::BuiltIn => "Using built-in key · paste yours to override",
+                        ApiKeySource::DisabledBuiltIn => "Built-in key removed · paste your own",
+                        _ => "API.Bible key",
+                    };
                     key_field(
                         ui,
                         p,
                         field_at(x),
                         &mut self.apibible_key,
-                        "API.Bible key",
+                        hint,
                         egui::Id::unique("api-bible-key"),
                     );
                 }
                 _ => {
                     row_label(ui, p, r, "Available with your API.Bible key", None);
                     let label = if self.loading_bibles { "Listing…" } else { "List My Bibles…" };
-                    let enabled = !self.loading_bibles && !self.apibible_key.trim().is_empty();
+                    let has_key = !self.apibible_key.trim().is_empty() || !bible_effective.is_empty();
+                    let enabled = !self.loading_bibles && has_key;
                     let (_, resp) = Button::new(Kind::Secondary, label)
                         .small()
                         .icon(icons::list)
@@ -1487,37 +1597,81 @@ impl SettingsUi {
         });
         // At most one is clicked per frame.
         let mut add: Option<OnlineConfig> = None;
-        if esv_clicked {
-            let saved = library.set_api_key("esv-api-key", &self.esv_key);
-            self.message = saved.as_ref().err().map(|e| format!("Couldn't save the key: {e:#}"));
-            // Without its key the ESV couldn't load, so it's only added once the key is saved.
-            if saved.is_ok() && !has_esv && !self.esv_key.trim().is_empty() {
-                let cfg = OnlineConfig {
+        match esv_action {
+            Some("save") => {
+                let saved = library.set_api_key("esv-api-key", &self.esv_key);
+                self.message = saved.as_ref().err().map(|e| format!("Couldn't save the key: {e:#}"));
+                if saved.is_ok() && !has_esv && !self.esv_key.trim().is_empty() {
+                    add = Some(OnlineConfig {
+                        id: "esv".into(),
+                        abbrev: "ESV".into(),
+                        name: "English Standard Version".into(),
+                        provider: ProviderKind::Esv,
+                        copyright: bible_core::online::esv::COPYRIGHT.into(),
+                    });
+                }
+            }
+            Some("add") if !has_esv => {
+                add = Some(OnlineConfig {
                     id: "esv".into(),
                     abbrev: "ESV".into(),
                     name: "English Standard Version".into(),
                     provider: ProviderKind::Esv,
                     copyright: bible_core::online::esv::COPYRIGHT.into(),
-                };
-                add = Some(cfg);
+                });
             }
+            Some("remove_builtin") => match library.set_api_key("esv-api-key", "") {
+                Ok(()) => {
+                    self.esv_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't remove the key: {e:#}")),
+            },
+            Some("restore") => match library.restore_builtin_api_key("esv-api-key") {
+                Ok(()) => {
+                    self.esv_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't restore the built-in key: {e:#}")),
+            },
+            _ => {}
         }
-        if nlt_clicked {
-            if self.nlt_key.trim() != nlt_saved
-                && let Err(e) = library.set_api_key("nlt-api-key", &self.nlt_key)
-            {
-                self.message = Some(format!("Couldn't save the key: {e:#}"));
+        match nlt_action {
+            Some("add") => {
+                if self.nlt_key.trim() != nlt_custom
+                    && let Err(e) = library.set_api_key("nlt-api-key", &self.nlt_key)
+                {
+                    self.message = Some(format!("Couldn't save the key: {e:#}"));
+                }
+                if !has_nlt {
+                    add = Some(OnlineConfig {
+                        id: "nlt".into(),
+                        abbrev: "NLT".into(),
+                        name: "New Living Translation".into(),
+                        provider: ProviderKind::Nlt,
+                        copyright: bible_core::online::nlt::COPYRIGHT.into(),
+                    });
+                }
             }
-            if !has_nlt {
-                let cfg = OnlineConfig {
-                    id: "nlt".into(),
-                    abbrev: "NLT".into(),
-                    name: "New Living Translation".into(),
-                    provider: ProviderKind::Nlt,
-                    copyright: bible_core::online::nlt::COPYRIGHT.into(),
-                };
-                add = Some(cfg);
-            }
+            Some("save") => match library.set_api_key("nlt-api-key", &self.nlt_key) {
+                Ok(()) => self.message = None,
+                Err(e) => self.message = Some(format!("Couldn't save the key: {e:#}")),
+            },
+            Some("remove_builtin") => match library.set_api_key("nlt-api-key", "") {
+                Ok(()) => {
+                    self.nlt_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't remove the key: {e:#}")),
+            },
+            Some("restore") => match library.restore_builtin_api_key("nlt-api-key") {
+                Ok(()) => {
+                    self.nlt_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't restore the built-in key: {e:#}")),
+            },
+            _ => {}
         }
         if add_net {
             add = Some(OnlineConfig {
@@ -1534,18 +1688,38 @@ impl SettingsUi {
                 Err(e) => self.message = Some(format!("{e:#}")),
             }
         }
-        if save_bible {
-            match library.set_api_key("api-bible-key", &self.apibible_key) {
+        match bible_action {
+            Some("save") => match library.set_api_key("api-bible-key", &self.apibible_key) {
                 Ok(()) => self.message = None,
                 Err(e) => self.message = Some(format!("Couldn't save the key: {e:#}")),
-            }
+            },
+            Some("remove_builtin") => match library.set_api_key("api-bible-key", "") {
+                Ok(()) => {
+                    self.apibible_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't remove the key: {e:#}")),
+            },
+            Some("restore") => match library.restore_builtin_api_key("api-bible-key") {
+                Ok(()) => {
+                    self.apibible_key.clear();
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(format!("Couldn't restore the built-in key: {e:#}")),
+            },
+            _ => {}
         }
         if list_bibles {
             self.loading_bibles = true;
-            let key = self.apibible_key.trim().to_string();
+            let typed = self.apibible_key.trim();
+            let key = if !typed.is_empty() {
+                let _ = library.set_api_key("api-bible-key", typed);
+                typed.to_string()
+            } else {
+                bible_effective.clone()
+            };
             let base = library.api_bible_base.clone();
             let tx = tx.clone();
-            let _ = library.set_api_key("api-bible-key", &key);
             std::thread::spawn(move || {
                 let r = bible_core::online::apibible::list_bibles(&base, &key, Some("eng"))
                     .map_err(|e| format!("{e:#}"));

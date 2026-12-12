@@ -1,6 +1,6 @@
 //! Live speech tracking, voice command routing, 3-tier paraphrase projection, and STT console card.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use bible_core::VerseRef;
 use bible_core::books::BookId;
@@ -18,11 +18,19 @@ use crate::stt::SttController;
 use super::Presenter;
 use super::stage::{ResolvedVerse, StageContent, format_vref, truncate_utf8};
 
-/// In-flight async semantic paraphrase lookup queued from a finalized live transcript.
+/// Result of off-UI-thread multi-translation lexical quote & paraphrase scanning.
+pub(super) struct LexicalMatchResult {
+    pub best_quote: Option<(VerseRef, f32)>,
+    pub lex_sugs: Vec<speech_match::VerseSuggestion>,
+}
+
+/// In-flight async lexical + semantic paraphrase lookup queued from a finalized live transcript.
 pub(super) struct PendingVoiceParaphrase {
     pub window: String,
-    pub lex_sugs: Vec<speech_match::VerseSuggestion>,
-    pub matched_exact: bool,
+    pub heard: String,
+    pub lex_rx: Option<mpsc::Receiver<LexicalMatchResult>>,
+    pub lex_ready: Option<LexicalMatchResult>,
+    pub wait_semantic: bool,
     pub origin_verse: VerseRef,
     pub nav_gen: u64,
     pub translation_id: String,
@@ -775,84 +783,100 @@ impl Presenter {
             let window = self.rolling_words.join(" ");
             let locals = local_paraphrase_translations(library, &settings.translation);
 
-            // 3a. Multi-translation verbatim/near-verbatim quote matching.
-            let mut best_quote: Option<(VerseRef, f32)> = None;
-            for t in &locals {
-                if let Some(SpokenIntent::Quote { verse, confidence, .. }) =
-                    speech_match::match_spoken_quote(t, &window, Some(self.verse))
-                    && best_quote.is_none_or(|(_, c)| confidence > c)
-                {
-                    best_quote = Some((verse, confidence));
-                }
-            }
-            let mut matched_exact = false;
-            if let Some((verse, confidence)) = best_quote {
-                matched_exact = true;
-                let duplicate =
-                    self.last_spoken_jump.is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
-                if verse != self.verse && !duplicate {
-                    let label = format_vref(verse);
-                    if settings.stt_auto_jump && confidence >= 0.72 && !self.advance_locked {
-                        self.set_verse(verse, now);
-                        self.last_spoken_jump = Some((verse, now));
-                        self.clear_voice_banner();
-                        self.rolling_words.clear();
-                        self.live_status = Some(format!("Matched quote → {label}"));
-                    } else if !self.advance_locked {
-                        self.rolling_words.clear();
-                        self.voice_banner = VoiceBanner::PendingJump(PendingJump {
-                            vref: verse,
-                            label,
-                            reason: "Matched Scripture quote",
-                            heard: trimmed.to_string(),
-                            translation: None,
-                        });
-                    }
-                }
-            }
-
-            // 3b. Hybrid (lexical + local ONNX semantic) paraphrase ranking + 3-Tier Automation.
-            //     Dispatch ONNX semantic embedding asynchronously when `wake_ctx` is available so
-            //     live speech never stalls the presenter UI thread.
             if !locals.is_empty() {
-                let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
-                let lex_sugs = speech_match::suggest_verses(&refs, &window, Some(self.verse), 6);
-                let sem_hits_opt = match (semantic.as_mut(), wake_ctx) {
-                    (Some(sem), Some(ctx)) if sem.is_ready() => {
-                        let wake = ctx.clone();
-                        sem.search_voice_async(&window, 8, move || wake.request_repaint())
-                    }
-                    (Some(sem), None) if sem.is_ready() => Some(sem.search(&window, 8)),
-                    _ => Some(Vec::new()),
-                };
+                if let Some(ctx) = wake_ctx {
+                    // GUI path: offload BOTH full-Bible lexical scans (~93k verses across local
+                    // translations) and ONNX semantic embedding off the UI thread so live speech
+                    // never stalls rendering.
+                    let (tx, rx) = mpsc::channel();
+                    let bg_locals = locals;
+                    let bg_window = window.clone();
+                    let bg_origin = self.verse;
+                    let wake = ctx.clone();
+                    let _ = std::thread::Builder::new().name("voice-match".into()).spawn(move || {
+                        let res = run_lexical_match(&bg_locals, &bg_window, bg_origin);
+                        let _ = tx.send(res);
+                        wake.request_repaint();
+                    });
 
-                if let Some(sem_hits) = sem_hits_opt {
-                    self.pending_voice_paraphrase = None;
-                    self.apply_paraphrase_fusion(
-                        &refs,
-                        settings,
-                        &window,
-                        &lex_sugs,
-                        &sem_hits,
-                        matched_exact,
-                        now,
-                    );
-                } else {
+                    let wait_semantic = match semantic.as_mut() {
+                        Some(sem) if sem.is_ready() => {
+                            let wake = ctx.clone();
+                            sem.search_voice_async(&window, 8, move || wake.request_repaint()).is_none()
+                        }
+                        _ => false,
+                    };
+
                     self.pending_voice_paraphrase = Some(PendingVoiceParaphrase {
                         window,
-                        lex_sugs,
-                        matched_exact,
+                        heard: trimmed.to_string(),
+                        lex_rx: Some(rx),
+                        lex_ready: None,
+                        wait_semantic,
                         origin_verse: self.verse,
                         nav_gen: self.nav_generation,
                         translation_id: settings.translation.clone(),
                         queued_at: now,
                     });
+                } else {
+                    // Synchronous path (unit tests / headless without an egui context).
+                    let lex = run_lexical_match(&locals, &window, self.verse);
+                    let matched_exact = self.apply_quote_match(lex.best_quote, trimmed, settings, now);
+                    let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
+                    let sem_hits = match semantic.as_mut() {
+                        Some(sem) if sem.is_ready() => sem.search(&window, 8),
+                        _ => Vec::new(),
+                    };
+                    self.pending_voice_paraphrase = None;
+                    self.apply_paraphrase_fusion(
+                        &refs,
+                        settings,
+                        &window,
+                        &lex.lex_sugs,
+                        &sem_hits,
+                        matched_exact,
+                        now,
+                    );
                 }
             }
         }
     }
 
-    /// Completes any pending off-UI-thread semantic paraphrase lookup once `semantic` delivers hits.
+    fn apply_quote_match(
+        &mut self,
+        best_quote: Option<(VerseRef, f32)>,
+        heard: &str,
+        settings: &Settings,
+        now: f64,
+    ) -> bool {
+        let Some((verse, confidence)) = best_quote else {
+            return false;
+        };
+        let duplicate =
+            self.last_spoken_jump.is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
+        if verse != self.verse && !duplicate {
+            let label = format_vref(verse);
+            if settings.stt_auto_jump && confidence >= 0.72 && !self.advance_locked {
+                self.set_verse(verse, now);
+                self.last_spoken_jump = Some((verse, now));
+                self.clear_voice_banner();
+                self.rolling_words.clear();
+                self.live_status = Some(format!("Matched quote → {label}"));
+            } else if !self.advance_locked {
+                self.rolling_words.clear();
+                self.voice_banner = VoiceBanner::PendingJump(PendingJump {
+                    vref: verse,
+                    label,
+                    reason: "Matched Scripture quote",
+                    heard: heard.to_string(),
+                    translation: None,
+                });
+            }
+        }
+        true
+    }
+
+    /// Completes any pending off-UI-thread lexical + semantic paraphrase lookup once ready.
     /// Drops stale lookups immediately if navigation, translation, or session state has moved on.
     /// Returns `true` if a pending lookup was finalized this frame.
     pub(super) fn poll_pending_voice_paraphrase(
@@ -862,7 +886,7 @@ impl Presenter {
         semantic: &mut SemanticController,
         now: f64,
     ) -> bool {
-        let Some(pend) = self.pending_voice_paraphrase.as_ref() else {
+        let Some(pend) = self.pending_voice_paraphrase.as_mut() else {
             return false;
         };
         if pend.nav_gen != self.nav_generation
@@ -872,15 +896,38 @@ impl Presenter {
             self.pending_voice_paraphrase = None;
             return false;
         }
-        let ready_hits = semantic.cached_voice_result_for(&pend.window, 8);
-        let timed_out = !semantic.is_voice_searching() && (now - pend.queued_at) > 2.0;
-        if ready_hits.is_none() && !timed_out {
-            return false;
+        if pend.lex_ready.is_none()
+            && let Some(rx) = pend.lex_rx.as_ref()
+        {
+            match rx.try_recv() {
+                Ok(res) => {
+                    pend.lex_ready = Some(res);
+                    pend.lex_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    pend.lex_ready = Some(LexicalMatchResult { best_quote: None, lex_sugs: Vec::new() });
+                    pend.lex_rx = None;
+                }
+            }
         }
+        let sem_hits = if pend.wait_semantic {
+            let ready_hits = semantic.cached_voice_result_for(&pend.window, 8);
+            let timed_out = !semantic.is_voice_searching() && (now - pend.queued_at) > 2.0;
+            if ready_hits.is_none() && !timed_out {
+                return false;
+            }
+            ready_hits.unwrap_or_default()
+        } else {
+            semantic.cached_voice_result_for(&pend.window, 8).unwrap_or_default()
+        };
         let Some(pend) = self.pending_voice_paraphrase.take() else {
             return false;
         };
-        let sem_hits = ready_hits.unwrap_or_default();
+        let lex = pend
+            .lex_ready
+            .unwrap_or(LexicalMatchResult { best_quote: None, lex_sugs: Vec::new() });
+        let matched_exact = self.apply_quote_match(lex.best_quote, &pend.heard, settings, now);
         let locals = local_paraphrase_translations(library, &pend.translation_id);
         if locals.is_empty() {
             return true;
@@ -890,9 +937,9 @@ impl Presenter {
             &refs,
             settings,
             &pend.window,
-            &pend.lex_sugs,
+            &lex.lex_sugs,
             &sem_hits,
-            pend.matched_exact,
+            matched_exact,
             now,
         );
         true
@@ -996,6 +1043,11 @@ impl Presenter {
     /// whenever the active translation changes so live translation switches never retain stale tokens.
     pub(super) fn sync_tracker(&mut self, content: &StageContent) {
         if let StageContent::Ready { current, next, .. } = content {
+            if self.tracker_translation_id == current.translation_id
+                && self.tracker.current_ref() == Some(current.vref)
+            {
+                return;
+            }
             if !self.tracker_translation_id.is_empty()
                 && self.tracker_translation_id != current.translation_id
             {
@@ -1280,4 +1332,25 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
     }
 
     None
+}
+
+/// Runs multi-translation quote matching and lexical paraphrase scoring. Safe to invoke on a
+/// background worker thread with `Arc<Translation>` handles.
+fn run_lexical_match(
+    locals: &[Arc<Translation>],
+    window: &str,
+    origin_verse: VerseRef,
+) -> LexicalMatchResult {
+    let mut best_quote: Option<(VerseRef, f32)> = None;
+    for t in locals {
+        if let Some(SpokenIntent::Quote { verse, confidence, .. }) =
+            speech_match::match_spoken_quote(t, window, Some(origin_verse))
+            && best_quote.is_none_or(|(_, c)| confidence > c)
+        {
+            best_quote = Some((verse, confidence));
+        }
+    }
+    let refs: Vec<&Translation> = locals.iter().map(|t| t.as_ref()).collect();
+    let lex_sugs = speech_match::suggest_verses(&refs, window, Some(origin_verse), 6);
+    LexicalMatchResult { best_quote, lex_sugs }
 }

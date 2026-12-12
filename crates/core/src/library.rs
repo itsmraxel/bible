@@ -382,11 +382,25 @@ impl Library {
         map.entry(name).or_insert_with(|| self.secrets.get(name)).clone()
     }
 
-    /// Stores (or with an empty value, removes) an API key in the keychain.
+    /// Reports whether an API key is a user override, a build-time bundled default, disabled, or missing.
+    pub fn api_key_source(&self, name: &'static str) -> crate::secrets::ApiKeySource {
+        self.secrets.source(name)
+    }
+
+    /// Stores a custom API key (or with an empty value, removes/disables even a build-time bundled key).
     pub fn set_api_key(&self, name: &'static str, value: &str) -> Result<()> {
         self.secrets.put(name, value)?;
         let v = value.trim();
         self.keys.values.lock().unwrap().insert(name, (!v.is_empty()).then(|| v.to_string()));
+        (self.notify)();
+        Ok(())
+    }
+
+    /// Removes any user override or disabled marker so the build-time bundled key (if any) applies again.
+    pub fn restore_builtin_api_key(&self, name: &'static str) -> Result<()> {
+        self.secrets.restore_builtin(name)?;
+        let effective = self.secrets.get(name);
+        self.keys.values.lock().unwrap().insert(name, effective);
         (self.notify)();
         Ok(())
     }
