@@ -29,6 +29,50 @@ use super::voice::{
 };
 use super::{OperatorTab, Presenter};
 
+/// Bounded cache of shaped `egui::Galley`s for the Operator Desk (live transcript rows and verse
+/// cards). Uses `Color32::PLACEHOLDER` so theme/selection color changes reuse the same galley with
+/// zero per-frame text shaping.
+#[derive(Default)]
+pub(super) struct TextGalleyCache {
+    entries: std::collections::HashMap<(u64, i32, u16, bool), std::sync::Arc<egui::Galley>>,
+}
+
+impl TextGalleyCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn get_or_layout(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        max_width: f32,
+        font_id: FontId,
+        serif: bool,
+    ) -> std::sync::Arc<egui::Galley> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        let key = (h.finish(), (max_width * 0.5).round() as i32, (font_id.size * 10.0).round() as u16, serif);
+        if let Some(g) = self.entries.get(&key) {
+            return g.clone();
+        }
+        if self.entries.len() >= 128 {
+            self.entries.clear();
+        }
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = max_width;
+        job.append(
+            text,
+            0.0,
+            TextFormat { font_id, color: Color32::PLACEHOLDER, ..Default::default() },
+        );
+        let galley = painter.layout_job(job);
+        self.entries.insert(key, galley.clone());
+        galley
+    }
+}
+
 /// Cached per-chapter verse list + measured row geometry + shaped galleys for virtualized Operator
 /// Chapter rendering (zero per-frame text shaping on idle repaints).
 #[derive(Default)]
@@ -752,24 +796,16 @@ impl Presenter {
                 let mut copy_to_search: Option<String> = None;
                 for (idx, line) in lines.iter().enumerate() {
                     let row_w = (ui.available_width() - 24.0).max(140.0);
-                    let mut job = LayoutJob::default();
-                    job.wrap.max_width = (row_w - 64.0).max(80.0);
-                    job.append(
-                        line,
-                        0.0,
-                        TextFormat {
-                            font_id: theme::ui_font(if idx == 0 { 12.5 } else { 11.5 }),
-                            color: if idx == 0 { p.ink } else { p.ink_2 },
-                            ..Default::default()
-                        },
-                    );
-                    let galley = ui.painter().layout_job(job);
+                    let wrap_w = (row_w - 64.0).max(80.0);
+                    let font = theme::ui_font(if idx == 0 { 12.5 } else { 11.5 });
+                    let color = if idx == 0 { p.ink } else { p.ink_2 };
+                    let galley = self.console_galleys.get_or_layout(ui.painter(), line, wrap_w, font, false);
                     let h = (galley.size().y + 14.0).max(30.0);
                     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + 4.0), Sense::hover());
                     let card = outer.shrink2(vec2(10.0, 2.0));
                     ui.painter().rect_filled(card, 7.0, if idx == 0 { p.sidebar } else { p.paper });
                     ui.painter().rect_stroke(card, 7.0, Stroke::new(1.0, p.separator), egui::StrokeKind::Inside);
-                    ui.painter().galley(pos2(card.left() + 10.0, card.top() + 7.0), galley, p.ink);
+                    ui.painter().galley(pos2(card.left() + 10.0, card.top() + 7.0), galley, color);
                     let (_, fresp) = Button::new(Kind::Ghost, "Match")
                         .small()
                         .show_right(ui, p, card.right() - 6.0, card.center().y, Id::unique(("op-tr-fix", idx)));
@@ -802,6 +838,7 @@ impl Presenter {
                         if paint_verse_card(
                             ui,
                             p,
+                            &mut self.console_galleys,
                             &sug.label,
                             &meta,
                             &sug.snippet,
@@ -821,6 +858,7 @@ impl Presenter {
                     if paint_verse_card(
                         ui,
                         p,
+                        &mut self.console_galleys,
                         &lbl,
                         "Direct reference",
                         "Click to project immediately",
@@ -924,6 +962,7 @@ impl Presenter {
                         if paint_verse_card(
                             ui,
                             p,
+                            &mut self.console_galleys,
                             &sug.label,
                             &meta,
                             &sug.snippet,
@@ -968,6 +1007,7 @@ impl Presenter {
                     if paint_verse_card(
                         ui,
                         p,
+                        &mut self.console_galleys,
                         label,
                         "",
                         snippet,
@@ -1167,9 +1207,11 @@ pub(super) fn show_translation_popup(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_verse_card(
     ui: &mut Ui,
     p: &Palette,
+    galleys: &mut TextGalleyCache,
     title: &str,
     meta: &str,
     snippet: &str,
@@ -1177,14 +1219,14 @@ fn paint_verse_card(
     id: Id,
 ) -> bool {
     let row_w = (ui.available_width() - 20.0).max(160.0);
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = (row_w - 24.0).max(100.0);
-    job.append(
+    let wrap_w = (row_w - 24.0).max(100.0);
+    let galley = galleys.get_or_layout(
+        ui.painter(),
         snippet,
-        0.0,
-        TextFormat { font_id: FontId::new(12.5, theme::family(SERIF)), color: p.ink_2, ..Default::default() },
+        wrap_w,
+        FontId::new(12.5, theme::family(SERIF)),
+        true,
     );
-    let galley = ui.painter().layout_job(job);
     let card_h = (galley.size().y + 40.0).max(62.0);
     let (outer, resp) = ui.allocate_exact_size(vec2(ui.available_width(), card_h + 6.0), Sense::click());
     let card = outer.shrink2(vec2(10.0, 3.0));
@@ -1207,11 +1249,11 @@ fn paint_verse_card(
     );
 
     let header_y = card.top() + 15.0;
-    ui.painter().text(
-        pos2(card.left() + 10.0, header_y),
-        Align2::LEFT_CENTER,
-        title,
-        theme::ui_semibold(12.5),
+    let title_galley = galleys.get_or_layout(ui.painter(), title, f32::INFINITY, theme::ui_semibold(12.5), false);
+    let title_w = title_galley.size().x;
+    ui.painter().galley(
+        pos2(card.left() + 10.0, header_y - title_galley.size().y * 0.5),
+        title_galley,
         if is_live { p.accent } else { p.ink },
     );
     let (lr, lresp) = Button::new(Kind::Primary, "Project").small().show_right(
@@ -1222,10 +1264,7 @@ fn paint_verse_card(
         id.with("live"),
     );
     if !meta.is_empty() {
-        let meta_x = card.left()
-            + 10.0
-            + ui.painter().layout_no_wrap(title.into(), theme::ui_semibold(12.5), p.ink).size().x
-            + 8.0;
+        let meta_x = card.left() + 10.0 + title_w + 8.0;
         if meta_x + 36.0 < lr.left() - 6.0 {
             ui.painter().text(pos2(meta_x, header_y), Align2::LEFT_CENTER, meta, text::SMALL.font(), p.ink_3);
         }

@@ -2890,6 +2890,7 @@ impl eframe::App for BibleApp {
         }
         if self.presenter.active {
             let was_active = self.presenter.active;
+            self.presenter.set_online_gen(self.online_gen.load(Ordering::Relaxed));
             egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 self.presenter.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions);
             });
@@ -2905,7 +2906,10 @@ impl eframe::App for BibleApp {
         // Keep standalone sermon recording, staged batch transcription, model downloads, and
         // Settings audio checks polling smoothly outside Presentation Mode.
         if self.stt.needs_background_poll() {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            let busy = self.stt.download.is_some()
+                || self.stt.batch_progress().is_some()
+                || (self.stt.is_active() && self.stt.vad_speaking);
+            ctx.request_repaint_after(Duration::from_millis(if busy { 80 } else { 200 }));
         }
         // The sidebar slides in from the window's edge at its full width, so nothing in it is laid
         // out again, while the main area beside it narrows; a spring drives both.

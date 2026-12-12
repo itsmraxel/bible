@@ -101,6 +101,7 @@ pub struct ResolvedVerse {
 }
 
 /// What the stage currently holds (ready, loading from online API, or error).
+#[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum StageContent {
     Ready { prev: Option<ResolvedVerse>, current: ResolvedVerse, next: Option<ResolvedVerse> },

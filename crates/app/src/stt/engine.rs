@@ -65,39 +65,76 @@ pub trait LocalTranscriber: Send {
     fn transcribe_16k(&mut self, samples: &[f32]) -> Result<String>;
 }
 
+/// Fixed 2-second bucket quantum for hardware-accelerated ONNX inference (CoreML / DirectML).
+/// Rounding variable-length speech chunks up to 2s / 4s / 6s / 8s with trailing silence collapses
+/// thousands of arbitrary tensor shapes down to 4 cached graphs, preventing repeated CoreML
+/// subgraph recompilation pauses during live speech.
+const ACCEL_BUCKET_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 2;
+
+/// Computes the fixed-bucket length (multiple of 2 s at 16 kHz) for hardware-accelerated inference.
+pub(crate) fn bucket_padded_len(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    len.div_ceil(ACCEL_BUCKET_SAMPLES) * ACCEL_BUCKET_SAMPLES
+}
+
 struct SpeechModelAdapter {
     inner: Box<dyn SpeechModel>,
+    use_buckets: bool,
+    pad_buf: Vec<f32>,
 }
 
 impl LocalTranscriber for SpeechModelAdapter {
     fn transcribe_16k(&mut self, samples: &[f32]) -> Result<String> {
+        let input: &[f32] = if self.use_buckets {
+            let target = bucket_padded_len(samples.len());
+            if target > samples.len() {
+                self.pad_buf.clear();
+                self.pad_buf.reserve(target);
+                self.pad_buf.extend_from_slice(samples);
+                self.pad_buf.resize(target, 0.0);
+                &self.pad_buf
+            } else {
+                samples
+            }
+        } else {
+            samples
+        };
         let res = self
             .inner
-            .transcribe(samples, &TranscribeOptions::default())
+            .transcribe(input, &TranscribeOptions::default())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(res.text.trim().to_string())
     }
 }
 
-/// Configures the ONNX execution provider based on host hardware:
+/// Configures the ONNX execution provider based on host hardware and returns `true` when a
+/// hardware accelerator (CoreML / DirectML) is enabled:
+/// - `HEPHZIBAH_STT_CPU=1`: forces `CpuOnly`
 /// - macOS (≥ 8 GB RAM): `Auto` (tries CoreML Neural Engine/GPU first, automatic CPU fallback)
 /// - Windows (≥ 8 GB RAM, ≥ 4 cores): `DirectMl` (tries GPU first, automatic CPU fallback)
 /// - Older / low-RAM laptops (< 8 GB RAM): `CpuOnly` for rock-solid stability
-pub fn configure_accelerator() {
+pub fn configure_accelerator() -> bool {
+    if std::env::var("HEPHZIBAH_STT_CPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        transcribe_rs::accel::set_ort_accelerator(transcribe_rs::accel::OrtAccelerator::CpuOnly);
+        return false;
+    }
     let hw = super::hardware::current_profile();
-    let pref = if cfg!(target_os = "macos") && hw.total_ram_gb >= 8 {
-        transcribe_rs::accel::OrtAccelerator::Auto
+    let (pref, hw_accel) = if cfg!(target_os = "macos") && hw.total_ram_gb >= 8 {
+        (transcribe_rs::accel::OrtAccelerator::Auto, true)
     } else if cfg!(windows) && hw.total_ram_gb >= 8 && hw.logical_cores >= 4 {
-        transcribe_rs::accel::OrtAccelerator::DirectMl
+        (transcribe_rs::accel::OrtAccelerator::DirectMl, true)
     } else {
-        transcribe_rs::accel::OrtAccelerator::CpuOnly
+        (transcribe_rs::accel::OrtAccelerator::CpuOnly, false)
     };
     transcribe_rs::accel::set_ort_accelerator(pref);
+    hw_accel
 }
 
 /// Loads the requested ONNX model from `<data_dir>/models/<model-dir>`.
 pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result<Box<dyn LocalTranscriber>> {
-    configure_accelerator();
+    let use_buckets = configure_accelerator();
     let dir = models::model_dir(data_dir, model);
     if !models::is_installed(data_dir, model) {
         anyhow::bail!(
@@ -118,7 +155,11 @@ pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result
             Box::new(m)
         }
     };
-    Ok(Box::new(SpeechModelAdapter { inner: speech }))
+    Ok(Box::new(SpeechModelAdapter {
+        inner: speech,
+        use_buckets,
+        pad_buf: Vec::with_capacity(MAX_SEGMENT_SAMPLES),
+    }))
 }
 
 /// Creates a smoothed VAD (Silero ONNX when present, else built-in EnergyVad).
@@ -464,5 +505,17 @@ mod tests {
         q.push(vec![5.0], false); // ignored while final is waiting
         assert_eq!(q.pop_next(), Some((vec![4.0], true)));
         assert_eq!(q.pop_next(), None);
+    }
+
+    #[test]
+    fn bucket_padding_quantizes_arbitrary_lengths_to_fixed_shapes() {
+        assert_eq!(bucket_padded_len(0), 0);
+        assert_eq!(bucket_padded_len(16_000), 32_000); // 1.0s -> 2.0s bucket
+        assert_eq!(bucket_padded_len(32_000), 32_000); // exact 2.0s
+        assert_eq!(bucket_padded_len(41_600), 64_000); // 2.6s -> 4.0s bucket
+        assert_eq!(bucket_padded_len(67_200), 96_000); // 4.2s -> 6.0s bucket
+        assert_eq!(bucket_padded_len(96_000), 96_000); // exact 6.0s
+        assert_eq!(bucket_padded_len(112_000), 128_000); // 7.0s -> 8.0s bucket
+        assert_eq!(bucket_padded_len(MAX_SEGMENT_SAMPLES), 128_000); // exact 8.0s
     }
 }

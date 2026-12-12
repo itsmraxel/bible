@@ -55,7 +55,9 @@ use crate::stt::engine::SttStatus;
 use crate::theme;
 use crate::widgets::{self, Button, CapsuleButton, Kind};
 
-use console::{ChapterListCache, SearchCache, show_recording_pill_left, show_translation_popup};
+use console::{
+    ChapterListCache, SearchCache, TextGalleyCache, show_recording_pill_left, show_translation_popup,
+};
 use stage::{StageColors, StageGalleyCache, blend_color, paint_stage, truncate_utf8};
 use voice::{VoiceCommandKey, plain_verse_text};
 
@@ -171,8 +173,15 @@ pub struct Presenter {
     pub confirm_exit_open: bool,
     /// Cached stage galleys (main/projector stage + operator preview monitor).
     stage_cache: StageGalleyCache,
-    /// Cached virtualized chapter cue-list measurements.
+    /// Cached virtualized chapter cue-list measurements & galleys.
     chapter_cache: ChapterListCache,
+    /// Cached shaped galleys for operator live transcript & verse cards.
+    console_galleys: TextGalleyCache,
+    /// Cached resolved stage content keyed by `(verse, translation_id, online_gen)` so idle
+    /// repaints skip library locks and chapter lookups.
+    cached_stage: Option<(VerseRef, String, u64, StageContent)>,
+    /// Latest async online-fetch generation observed from `BibleApp`.
+    online_gen: u64,
     /// Cached lexical & debounced semantic search results.
     search_cache: SearchCache,
 }
@@ -230,6 +239,9 @@ impl Default for Presenter {
             confirm_exit_open: false,
             stage_cache: StageGalleyCache::default(),
             chapter_cache: ChapterListCache::default(),
+            console_galleys: TextGalleyCache::default(),
+            cached_stage: None,
+            online_gen: 0,
             search_cache: SearchCache::default(),
         }
     }
@@ -388,6 +400,8 @@ impl Presenter {
         self.focus_jump_requested = false;
         self.stage_cache.clear();
         self.chapter_cache.clear();
+        self.console_galleys.clear();
+        self.cached_stage = None;
         self.search_cache.clear();
         if self.entered_fullscreen && !crate::offscreen() {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -702,10 +716,37 @@ impl Presenter {
         false
     }
 
+    /// Updates the latest online-fetch generation counter so cached stage resolutions refresh
+    /// automatically whenever an online chapter finishes downloading.
+    pub fn set_online_gen(&mut self, generation: u64) {
+        self.online_gen = generation;
+    }
+
     /// Resolves the previous, active, and next verses for the centered focus wheel.
     /// Proactively prefetches adjacent chapters for online translations near chapter boundaries.
     pub fn resolve(&self, library: &Library, translation_id: &str) -> StageContent {
         resolve_stage(library, translation_id, self.verse)
+    }
+
+    /// Cached version of [`resolve`] used on every UI frame: reuses `StageContent::Ready` while
+    /// `(verse, translation_id, online_gen)` are unchanged so idle listening repaints avoid
+    /// library locks and string formatting.
+    fn resolve_cached(&mut self, library: &Library, translation_id: &str) -> StageContent {
+        if let Some((v, tid, cached_gen, content)) = &self.cached_stage
+            && *v == self.verse
+            && tid == translation_id
+            && *cached_gen == self.online_gen
+            && matches!(content, StageContent::Ready { .. })
+        {
+            return content.clone();
+        }
+        let content = resolve_stage(library, translation_id, self.verse);
+        if matches!(content, StageContent::Ready { .. }) {
+            self.cached_stage = Some((self.verse, translation_id.to_string(), self.online_gen, content.clone()));
+        } else {
+            self.cached_stage = None;
+        }
+        content
     }
 
     /// Renders Presentation Mode for the current frame.
@@ -755,8 +796,8 @@ impl Presenter {
             return;
         }
 
-        // Resolve stage first so ReadingTracker has the exact current + faded next verse text.
-        let mut content = self.resolve(library, &settings.translation);
+        // Resolve stage first (cached across idle frames) so ReadingTracker has the exact current + next verse.
+        let mut content = self.resolve_cached(library, &settings.translation);
         self.sync_tracker(&content);
 
         // Drain live local STT transcripts, staged batch progress, & download updates.
@@ -779,7 +820,7 @@ impl Presenter {
                 verse_changed = true;
                 before = self.verse;
                 trans_before = settings.translation.clone();
-                let updated = self.resolve(library, &settings.translation);
+                let updated = self.resolve_cached(library, &settings.translation);
                 self.sync_tracker(&updated);
                 content = updated;
             }
@@ -793,7 +834,7 @@ impl Presenter {
             && self.poll_vad_breath(library, settings, stt.vad_speaking, stt.vad_silence_ms, now)
         {
             verse_changed = true;
-            let updated = self.resolve(library, &settings.translation);
+            let updated = self.resolve_cached(library, &settings.translation);
             self.sync_tracker(&updated);
             content = updated;
         }
@@ -802,7 +843,7 @@ impl Presenter {
             && self.verse != before
         {
             verse_changed = true;
-            let updated = self.resolve(library, &settings.translation);
+            let updated = self.resolve_cached(library, &settings.translation);
             self.sync_tracker(&updated);
             content = updated;
         }
@@ -893,7 +934,7 @@ impl Presenter {
                 || self.projector_fullscreen_cmd.is_some();
             if console_mutated {
                 if self.verse != pre_verse || settings.translation != pre_trans {
-                    content = self.resolve(library, &settings.translation);
+                    content = self.resolve_cached(library, &settings.translation);
                     self.sync_tracker(&content);
                 }
                 if self.blackout != pre_blackout {
