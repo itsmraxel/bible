@@ -33,10 +33,10 @@ native() { if [[ $on_windows == 1 ]]; then cygpath -w "$1"; else echo "$1"; fi; 
 
 if [[ -z "${BIN:-}" ]]; then
   if [[ $on_windows == 1 ]]; then
-    cargo build --release --locked -p bible-rs --target "$TARGET"
+    cargo build --release --locked -p hephzibah-bible --target "$TARGET"
   else
     command -v cargo-xwin >/dev/null || { echo "cargo-xwin is needed off Windows (cargo install cargo-xwin)" >&2; exit 2; }
-    cargo xwin build --release --locked -p bible-rs --target "$TARGET"
+    cargo xwin build --release --locked -p hephzibah-bible --target "$TARGET"
   fi
   BIN="$ROOT/target/$TARGET/release/hephzibah-bible.exe"
 fi

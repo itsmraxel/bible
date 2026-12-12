@@ -3,7 +3,7 @@
 //! frame is the floor set by the platform (window + GPU context creation, first present);
 //! bible-rs's extra cost is the difference.
 //!
-//! `cargo run --release -p bible-rs --example startup_floor`
+//! `cargo run --release -p hephzibah-bible --example startup_floor`
 
 use std::time::Instant;
 
@@ -41,10 +41,10 @@ fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default().with_title("floor").with_inner_size([1280.0, 860.0]);
     let options = eframe::NativeOptions {
         viewport,
-        renderer: bible_rs::renderer(),
-        wgpu_options: bible_rs::wgpu_options(),
+        renderer: hephzibah_bible::renderer(),
+        wgpu_options: hephzibah_bible::wgpu_options(),
         centered: true,
-        event_loop_builder: bible_rs::background_launch(),
+        event_loop_builder: hephzibah_bible::background_launch(),
         ..Default::default()
     };
     eframe::run_native("floor", options, Box::new(move |_| Ok(Box::new(Floor { t0, frames: 0, built: 0.0 }))))

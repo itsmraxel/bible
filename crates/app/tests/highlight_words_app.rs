@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx, VerseRef};
 use bible_core::study::{HighlightColor, TextSpan};
-use bible_rs::app::{BibleApp, Startup, initialize, online_counter};
-use bible_rs::reader::TextPos;
-use bible_rs::theme;
+use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
+use hephzibah_bible::reader::TextPos;
+use hephzibah_bible::theme;
 use eframe::egui::{self, Event, Key, Modifiers, OutputCommand, PointerButton, Pos2};
 use egui_kittest::Harness;
 

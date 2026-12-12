@@ -40,14 +40,14 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-  cargo build --release -p bible-rs --bin hephzibah-bible \
+  cargo build --release -p hephzibah-bible --bin hephzibah-bible \
     --target aarch64-apple-darwin --target x86_64-apple-darwin
   BIN="$(mktemp -d)/hephzibah-bible"
   lipo -create -output "$BIN" \
     target/aarch64-apple-darwin/release/hephzibah-bible \
     target/x86_64-apple-darwin/release/hephzibah-bible
 else
-  cargo build --release -p bible-rs --bin hephzibah-bible
+  cargo build --release -p hephzibah-bible --bin hephzibah-bible
   BIN="target/release/hephzibah-bible"
 fi
 

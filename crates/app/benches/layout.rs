@@ -4,8 +4,8 @@
 use std::hint::black_box;
 
 use bible_core::books::{BookId, ChapterIdx};
-use bible_rs::reader::layout::{self, ColumnText, Ctx, Mode, Typography};
-use bible_rs::theme::{self, Theme};
+use hephzibah_bible::reader::layout::{self, ColumnText, Ctx, Mode, Typography};
+use hephzibah_bible::theme::{self, Theme};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use eframe::egui;
 

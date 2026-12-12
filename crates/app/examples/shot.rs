@@ -25,8 +25,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bible_rs::app::{BibleApp, Startup, bump, initialize, online_counter};
-use bible_rs::theme;
+use hephzibah_bible::app::{BibleApp, Startup, bump, initialize, online_counter};
+use hephzibah_bible::theme;
 use eframe::egui;
 use egui_kittest::Harness;
 
@@ -50,7 +50,7 @@ fn main() {
         let online = online.clone();
         Arc::new(move || bump(&online)) as Arc<dyn Fn() + Send + Sync>
     };
-    let init = initialize(bible_rs::data_dir(), notify).expect("loading data");
+    let init = initialize(hephzibah_bible::data_dir(), notify).expect("loading data");
     let startup =
         Startup { t0: Instant::now(), probe: false, init: Duration::ZERO, first_ui: None, frames: 0 };
     let filmstrip: Option<usize> = std::env::var("BIBLE_RS_SHOT_FILMSTRIP").ok().and_then(|s| s.parse().ok());
@@ -173,7 +173,7 @@ fn text_point(harness: &Harness<'_, BibleApp>, s: &str) -> Option<egui::Pos2> {
     let reader = &harness.state().reader;
     let c = reader.location.0;
     let verse = bible_core::VerseRef::new(c.book(), c.chapter(), verse.trim().parse().ok()?);
-    reader.point_at(bible_rs::reader::TextPos { verse, offset: offset.trim().parse().ok()?, column: 0 })
+    reader.point_at(hephzibah_bible::reader::TextPos { verse, offset: offset.trim().parse().ok()?, column: 0 })
 }
 
 fn press(harness: &mut Harness<'_, BibleApp>, pos: egui::Pos2, modifiers: egui::Modifiers) {

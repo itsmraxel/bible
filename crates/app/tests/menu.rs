@@ -1,8 +1,8 @@
 //! Menu geometry: a menu built with `menu::popup` keeps its rows' highlights the `menu` padding
 //! from its edges, and starts row content (text, checkboxes) one text column inside them.
 
-use bible_rs::menu::{self, ITEM_HEIGHT, PADDING_X, PADDING_Y};
-use bible_rs::theme::{self, Theme, menu as tokens};
+use hephzibah_bible::menu::{self, ITEM_HEIGHT, PADDING_X, PADDING_Y};
+use hephzibah_bible::theme::{self, Theme, menu as tokens};
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;

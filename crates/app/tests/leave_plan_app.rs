@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx};
-use bible_rs::app::{BibleApp, Startup, initialize, online_counter};
-use bible_rs::pages::Page;
-use bible_rs::theme;
+use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
+use hephzibah_bible::pages::Page;
+use hephzibah_bible::theme;
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Shape};
 use egui_kittest::Harness;
 
@@ -84,7 +84,7 @@ fn app(dir: &std::path::Path, size: egui::Vec2, sidebar_open: bool) -> Harness<'
 }
 
 fn start_plan(h: &mut Harness<'_, BibleApp>) {
-    let today = bible_rs::time::day_start(bible_core::study::now());
+    let today = hephzibah_bible::time::day_start(bible_core::study::now());
     h.state_mut().study.start_plan(PLAN, today).unwrap();
     h.state_mut().study.set_plan_read(PLAN, 1, 0, true).unwrap();
     h.state_mut().pages.open(Page::Plans);

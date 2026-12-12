@@ -30,11 +30,11 @@ jobs:
       - name: Tests
         run: cargo test --workspace
       - name: Search smoke test (release)
-        run: cargo run --release -p bible-rs -- search "love one another" --limit 3
+        run: cargo run --release -p hephzibah-bible -- search "love one another" --limit 3
       - name: Benchmarks (quick)
         run: |
           cargo bench -p bible-core --bench search -- --warm-up-time 1 --measurement-time 2
-          cargo bench -p bible-rs --bench layout -- --warm-up-time 1 --measurement-time 2
+          cargo bench -p hephzibah-bible --bench layout -- --warm-up-time 1 --measurement-time 2
       - name: Startup and scrolling under Xvfb (software OpenGL)
         run: RUNS=5 scripts/bench-startup.sh
 
@@ -58,60 +58,60 @@ jobs:
       - name: Local time east of UTC
         run: |
           tzutil //s "AUS Eastern Standard Time"
-          cargo test -p bible-rs --lib time::
+          cargo test -p hephzibah-bible --lib time::
       - name: Search smoke test (release)
-        run: cargo run --release -p bible-rs -- search "love one another" --limit 3
+        run: cargo run --release -p hephzibah-bible -- search "love one another" --limit 3
       # Opens the window, renders the first frame with Direct3D 12 (the runner has no GPU, so
       # Windows' software renderer) and exits.
       - name: Startup (Direct3D 12)
         run: |
           BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
-            timeout 120 target/release/bible-rs.exe 2>&1 | tail -20
+            timeout 120 target/release/hephzibah-bible.exe 2>&1 | tail -20
       - name: NSIS
         run: choco install nsis --version=3.13.0 --no-progress -y
       - name: Installer (unsigned; release.yml can sign, WINDOWS.md)
-        run: BIN=target/release/bible-rs.exe MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe" scripts/package-windows.sh
+        run: BIN=target/release/hephzibah-bible.exe MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe" scripts/package-windows.sh
       - name: Installer contents
-        run: 7z l dist/bible-rs-*-windows-x64-setup.exe
+        run: 7z l dist/hephzibah-bible-*-windows-x64-setup.exe
       - name: Install, open and uninstall (silently)
         run: |
           set -x
-          key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\bible-rs'
-          dir="$(cygpath -u "$LOCALAPPDATA")/Programs/Bible"
-          link="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Bible.lnk"
-          setup=(dist/bible-rs-*-windows-x64-setup.exe)
+          key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hephzibah Bible'
+          dir="$(cygpath -u "$LOCALAPPDATA")/Programs/Hephzibah Bible"
+          link="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs/Hephzibah Bible.lnk"
+          setup=(dist/hephzibah-bible-*-windows-x64-setup.exe)
           # `//S` is /S once Git Bash has turned it back from a path.
           "${setup[0]}" //S
           ls -l "$dir" "$link"
           reg query "$key" | tee reg.txt
-          grep -q 'Publisher.*Fabrika LLC' reg.txt
-          BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_STARTUP_PROBE=1 timeout 120 "$dir/bible-rs.exe" | tail -1
+          grep -q 'Publisher.*Hephzibah Bible' reg.txt
+          BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_STARTUP_PROBE=1 timeout 120 "$dir/hephzibah-bible.exe" | tail -1
           # The app's own update (WINDOWS.md, "Updates"): it starts the installer with /S /RELAUNCH
           # and quits; the installer waits for it to close, replaces it and opens it again.
-          running() { tasklist //FI "IMAGENAME eq bible-rs.exe" //NH | grep -c '^bible-rs.exe' || true; }
+          running() { tasklist //FI "IMAGENAME eq hephzibah-bible.exe" //NH | grep -c '^hephzibah-bible.exe' || true; }
           export BIBLE_RS_HOME="$(mktemp -d)"
-          "$dir/bible-rs.exe" &
+          "$dir/hephzibah-bible.exe" &
           for _ in $(seq 30); do [ "$(running)" = 1 ] && break; sleep 1; done
           MSYS_NO_PATHCONV=1 "${setup[0]}" /S /RELAUNCH "/D=$(cygpath -w "$dir")" &
           installer=$!
           sleep 5
           kill -0 "$installer" # still waiting for the open app
-          taskkill //IM bible-rs.exe # asks the window to close, as quitting does
+          taskkill //IM hephzibah-bible.exe # asks the window to close, as quitting does
           wait "$installer"
           for _ in $(seq 30); do [ "$(running)" = 1 ] && break; sleep 1; done
           [ "$(running)" = 1 ] # opened again
-          taskkill //F //IM bible-rs.exe
+          taskkill //F //IM hephzibah-bible.exe
           for _ in $(seq 30); do [ "$(running)" = 0 ] && break; sleep 1; done
-          "$dir/Uninstall Bible.exe" //S
+          "$dir/Uninstall Hephzibah Bible.exe" //S
           # The uninstaller runs from a copy in %TEMP% and returns at once.
           for _ in $(seq 60); do [ -e "$dir" ] || break; sleep 1; done
           [ ! -e "$dir" ] && [ ! -e "$link" ] && ! reg query "$key" 2>/dev/null
       - uses: actions/upload-artifact@v4
         with:
-          name: bible-rs-windows-x64-unsigned
+          name: hephzibah-bible-windows-x64-unsigned
           path: |
-            dist/bible-rs-*-windows-x64-setup.exe
-            dist/bible-rs-*-windows-x64-SHA256SUMS.txt
+            dist/hephzibah-bible-*-windows-x64-setup.exe
+            dist/hephzibah-bible-*-windows-x64-SHA256SUMS.txt
           if-no-files-found: error
 
   objects:
@@ -167,18 +167,18 @@ jobs:
       - name: Universal app, DMG and zip (ad-hoc signed; release.yml signs and notarizes)
         run: scripts/release-macos.sh --ad-hoc
       - name: Startup and scrolling (glow)
-        run: BIN=dist/Bible.app/Contents/MacOS/Bible BIBLE_RS_RENDERER=glow RUNS=10 scripts/bench-startup.sh || true
+        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" BIBLE_RS_RENDERER=glow RUNS=10 scripts/bench-startup.sh || true
       - name: Startup and scrolling (wgpu / Metal)
-        run: BIN=dist/Bible.app/Contents/MacOS/Bible BIBLE_RS_RENDERER=wgpu RUNS=10 scripts/bench-startup.sh || true
+        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" BIBLE_RS_RENDERER=wgpu RUNS=10 scripts/bench-startup.sh || true
       - name: Startup phases
         run: |
           for r in glow wgpu; do
             echo "== $r"
             BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_RENDERER=$r BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
-              dist/Bible.app/Contents/MacOS/Bible 2>&1 | tail -20 || true
+              "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: bible-rs-macos
+          name: hephzibah-bible-macos
           path: |
-            dist/bible-rs-*-universal.dmg
+            dist/hephzibah-bible-*-universal.dmg

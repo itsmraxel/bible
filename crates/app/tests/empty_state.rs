@@ -1,9 +1,9 @@
 //! The empty state paints every row (glyph, title, each line of the body, the buttons, each row
 //! of hints) centred on one axis, within the room it is given, and as tall as it says it is.
 
-use bible_rs::pages::{Empty, Tone};
-use bible_rs::theme::{self, Theme};
-use bible_rs::widgets::{Button, Kind};
+use hephzibah_bible::pages::{Empty, Tone};
+use hephzibah_bible::theme::{self, Theme};
+use hephzibah_bible::widgets::{Button, Kind};
 use eframe::egui::{self, Pos2, Rect, Shape, vec2};
 
 const HINTS: &[(&[&str], &str)] =
@@ -89,7 +89,7 @@ fn assert_centred(empty: &Empty<'_>, room: f32, min_bands: usize) {
 fn notes_empty_state_is_centred_at_any_width() {
     let buttons = notes();
     let empty = Empty {
-        glyph: bible_rs::icons::note,
+        glyph: hephzibah_bible::icons::note,
         tone: Tone::Accent,
         title: "Your notes will live here",
         body: "Select a verse and press N, or right-click it and choose Add Note. Notes stay on this Mac and \
@@ -107,7 +107,7 @@ fn notes_empty_state_is_centred_at_any_width() {
 fn quiet_and_danger_states_are_centred() {
     let clear = [Button::new(Kind::Ghost, "Clear filters")];
     let search = Empty {
-        glyph: bible_rs::icons::search_thin,
+        glyph: hephzibah_bible::icons::search_thin,
         tone: Tone::Quiet,
         title: "No results for “bethsaida pool”",
         body: "Every word has to appear in the same verse.\nTry fewer words or search the whole Bible.",
@@ -118,7 +118,7 @@ fn quiet_and_danger_states_are_centred() {
     assert_centred(&search, 336.0, 5);
     let retry = [Button::new(Kind::Secondary, "Retry"), Button::new(Kind::Ghost, "Read in KJV instead")];
     let offline = Empty {
-        glyph: bible_rs::icons::cloud_slash,
+        glyph: hephzibah_bible::icons::cloud_slash,
         tone: Tone::Danger,
         title: "ESV can’t load John 1 right now",
         body: "Chapters from api.esv.org need a connection. Your highlights and notes on this chapter are safe \
@@ -134,7 +134,7 @@ fn quiet_and_danger_states_are_centred() {
 #[test]
 fn hints_wrap_into_centred_rows_when_the_room_is_narrow() {
     let empty = Empty {
-        glyph: bible_rs::icons::note,
+        glyph: hephzibah_bible::icons::note,
         tone: Tone::Accent,
         title: "Your notes will live here",
         body: "Notes stay on this Mac.",
@@ -150,7 +150,7 @@ fn hints_wrap_into_centred_rows_when_the_room_is_narrow() {
 
 #[test]
 fn optical_top_sits_a_little_above_the_middle() {
-    use bible_rs::pages::optical_top;
+    use hephzibah_bible::pages::optical_top;
     let area = egui::Rangef::new(52.0, 800.0);
     let top = optical_top(area, 200.0, 0.0);
     let middle = (top + top + 200.0) / 2.0;
@@ -163,12 +163,12 @@ fn optical_top_sits_a_little_above_the_middle() {
 /// it scrolls like the other pages, so its last hint row can be brought into view.
 #[test]
 fn the_empty_notes_page_scrolls_to_its_last_row_in_a_short_window() {
-    use bible_rs::pages::{Page, PageEnv, Pages};
+    use hephzibah_bible::pages::{Page, PageEnv, Pages};
     let dir = std::env::temp_dir().join(format!("bible-rs-empty-notes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let library = bible_core::library::Library::open(&dir, std::sync::Arc::new(|| {}));
     let study = bible_core::study::StudyStore::open_in_memory().unwrap();
-    let settings = bible_rs::app::Settings::default();
+    let settings = hephzibah_bible::app::Settings::default();
     let note_saves = std::collections::HashMap::new();
     let env = PageEnv {
         library: &library,

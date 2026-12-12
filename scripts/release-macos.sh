@@ -83,7 +83,7 @@ if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then NOTARY_AUTH+=(--keychain "$NOTARY_KEYCH
 
 # --- Preflight: everything that can fail before a two-minute build -------------------------
 
-step "Preflight (bible-rs $VERSION)"
+step "Preflight (hephzibah-bible $VERSION)"
 if [[ -n "$(git status --porcelain 2>/dev/null)" && "${ALLOW_DIRTY:-0}" != "1" ]]; then
   die "the working tree has uncommitted changes; commit them first (or set ALLOW_DIRTY=1)"
 fi
@@ -213,7 +213,7 @@ check_plist() {
   printf '%-30s %s\n' "$1" "$got"
   [[ "$got" == "$2" ]] || die "Info.plist $1 is '$got', expected '$2'"
 }
-check_plist CFBundleIdentifier dev.bible-rs.app
+check_plist CFBundleIdentifier app.hephzibah.bible
 check_plist CFBundleName "Hephzibah Bible"
 check_plist CFBundleExecutable Bible
 check_plist SUFeedURL "$REPO_URL/releases/latest/download/appcast.xml"

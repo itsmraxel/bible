@@ -3,7 +3,7 @@
 //! page throws, so a bundle missing a chunk is caught before the app ships with it.
 //!
 //! ```sh
-//! cargo run -p bible-rs --example webview_check -- [translation] [seconds]
+//! cargo run -p hephzibah-bible --example webview_check -- [translation] [seconds]
 //! ```
 //!
 //! macOS only, like the webview; it needs a logged-in session (the window is never shown).
@@ -18,7 +18,7 @@ fn main() {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use bible_rs::webview::{self, Message};
+    use hephzibah_bible::webview::{self, Message};
     use winit::application::ApplicationHandler;
     use winit::event::WindowEvent;
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -55,12 +55,12 @@ addEventListener('securitypolicyviolation', (e) => __blocked.push(e.blockedURI))
             let window = el.create_window(attrs).expect("window");
             let dir = std::env::temp_dir().join(format!("bible-rs-webview-check-{}", std::process::id()));
             let library = bible_core::library::Library::open(&dir, Arc::new(|| {}));
-            let ark = bible_rs::objects::ark();
+            let ark = hephzibah_bible::objects::ark();
             let verses =
                 Arc::new(Mutex::new(Arc::new(webview::verses_json(ark, &library, &self.translation))));
             let (messages, started) = (self.messages.clone(), self.started);
             let requests = self.requests.clone();
-            let url = webview::page_url(ark, &self.translation, bible_rs::theme::Theme::Light);
+            let url = webview::page_url(ark, &self.translation, hephzibah_bible::theme::Theme::Light);
             println!(
                 "loading {url} ({} bundled files, {} KB)",
                 webview::bundled_files(),

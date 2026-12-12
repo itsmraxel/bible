@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx, VerseRef};
-use bible_rs::app::{BibleApp, Startup, initialize, online_counter};
-use bible_rs::{book_picker, theme};
+use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
+use hephzibah_bible::{book_picker, theme};
 use eframe::egui::{self, Key, Modifiers, OutputCommand};
 use egui_kittest::Harness;
 

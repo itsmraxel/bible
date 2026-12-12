@@ -2,8 +2,8 @@
 //! return chooses, so a book is a few keys away.
 
 use bible_core::books::BookId;
-use bible_rs::book_filter::{self, Books, Pick};
-use bible_rs::theme::{self, Theme};
+use hephzibah_bible::book_filter::{self, Books, Pick};
+use hephzibah_bible::theme::{self, Theme};
 use eframe::egui::{self, Key};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
