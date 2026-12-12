@@ -14,12 +14,15 @@ use crate::search::{Query, Scope, Term};
 /// What a spoken transcript snippet resolved to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpokenIntent {
-    /// Explicit Bible reference announced by the speaker (e.g. "John 3:16", "First Corinthians 13").
+    /// Explicit Bible reference announced by the speaker (e.g. "John 3:16", "First Corinthians 13",
+    /// "Matthew 1 verse 3 in NLT").
     Reference {
         reference: Reference,
         confidence: f32,
         /// Whether this came from a relative phrase ("verse 18") using the active passage.
         contextual: bool,
+        /// Optional translation code requested alongside the reference (e.g. `"nlt"`).
+        translation: Option<String>,
     },
     /// A quoted Scripture verse detected by matching spoken text against the Bible index.
     Quote {
@@ -92,19 +95,21 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
     //    navigation phrases so utterances like "next scripture John 3:16" jump directly to John 3:16
     //    rather than stepping one verse forward. Prefer the LAST reference mentioned ("not John 3,
     //    go to Romans 8:28").
-    let mut best_explicit: Option<(usize, usize, Reference, f32)> = None;
+    let mut best_explicit: Option<(usize, usize, usize, Reference, f32)> = None;
     let n = raw_tokens.len();
 
     for start in 0..n {
         // Never allow an inner token of an already-matched multi-token book name (e.g. "john"
         // inside "one john 3:16" or "corinthians" inside "two corinthians 5:17") to overwrite it
         // with the unnumbered book.
-        if best_explicit.as_ref().is_some_and(|&(_, prev_book_end, _, _)| start < prev_book_end) {
+        if best_explicit.as_ref().is_some_and(|&(_, prev_book_end, _, _, _)| start < prev_book_end) {
             continue;
         }
         if let Some((book, book_end, book_score, ambiguous_alias)) = match_book_at(&raw_tokens, start) {
             let after = &raw_tokens[book_end..];
-            if let Some((reference, num_bonus, has_number_cue)) = parse_numbers_for_book(book, after) {
+            if let Some((reference, num_bonus, has_number_cue, consumed)) =
+                parse_numbers_for_book(book, after)
+            {
                 // Ambiguous common-word aliases ("number", "act", "judge", "root", "king", "palm", "sam")
                 // require either an explicit Scripture lead-in cue ("turn to", "book of", "read", ...)
                 // or an explicit chapter/verse/colon marker so ordinary commentary ("point number one",
@@ -116,34 +121,39 @@ pub fn parse_spoken_reference(transcript: &str, current: Option<VerseRef>) -> Op
                 // Prefer later references when confidence is similar; require >= 0.72.
                 if conf >= 0.72 {
                     match &best_explicit {
-                        Some((_, _, _, prev_conf)) if conf + 0.08 < *prev_conf => {}
-                        _ => best_explicit = Some((start, book_end, reference, conf)),
+                        Some((_, _, _, _, prev_conf)) if conf + 0.08 < *prev_conf => {}
+                        _ => best_explicit = Some((start, book_end, book_end + consumed, reference, conf)),
                     }
                 }
             }
         }
     }
 
-    if let Some((_, _, reference, confidence)) = best_explicit {
-        return Some(SpokenIntent::Reference { reference, confidence, contextual: false });
+    if let Some((ref_start, _, ref_end, reference, confidence)) = best_explicit {
+        let translation = detect_translation_around_span(&raw_tokens, ref_start, ref_end);
+        return Some(SpokenIntent::Reference { reference, confidence, contextual: false, translation });
     }
 
     // Also handle "twenty third psalm" / "23rd psalm" / "ninety first psalm".
-    if let Some(reference) = parse_ordinal_psalm(&raw_tokens) {
-        return Some(SpokenIntent::Reference { reference, confidence: 0.92, contextual: false });
+    if let Some((ref_start, ref_end, reference)) = parse_ordinal_psalm(&raw_tokens) {
+        let translation = detect_translation_around_span(&raw_tokens, ref_start, ref_end);
+        return Some(SpokenIntent::Reference { reference, confidence: 0.92, contextual: false, translation });
     }
 
-    // 2. Check explicit short navigation commands (anchored at word boundaries near utterance end).
+    // 2. Contextual follow-ups relative to the currently projected verse BEFORE standalone
+    //    translation switches so utterances like "verse 3 in NLT" or "chapter 4 verse 1 in ESV"
+    //    apply both the verse jump and the translation switch together.
+    if let Some(cur) = current
+        && let Some((ref_start, ref_end, reference)) = parse_contextual(&raw_tokens, cur)
+    {
+        let translation = detect_translation_around_span(&raw_tokens, ref_start, ref_end);
+        return Some(SpokenIntent::Reference { reference, confidence: 0.88, contextual: true, translation });
+    }
+
+    // 3. Check explicit short navigation commands & live translation switches (anchored at word
+    //    boundaries near utterance end).
     if let Some(cmd) = detect_nav_command(&raw_tokens) {
         return Some(cmd);
-    }
-
-    // 3. Contextual follow-ups relative to the currently projected verse:
-    //    "chapter 4 verse 1", "verse 18", "verses 16 to 18", "go back to verse 3".
-    if let Some(cur) = current
-        && let Some(reference) = parse_contextual(&raw_tokens, cur)
-    {
-        return Some(SpokenIntent::Reference { reference, confidence: 0.88, contextual: true });
     }
 
     // 4. Book-only return commands ("go back to John", "back to Romans") when no chapter/verse was stated.
@@ -160,13 +170,16 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         return None;
     }
 
-    // Consider tail up to 7 tokens so old words in a rolling buffer don't keep re-firing.
-    let tail = if n > 7 { &tokens[n - 7..] } else { tokens };
-
-    // 1. Live translation switch ("switch to NIV", "read that in KJV", "put it in NLT").
-    if let Some(abbrev) = detect_translation_switch(tail) {
+    // 1. Live translation switch ("switch to NIV", "give me NLT", "read that in the New Living
+    //    Translation please", standalone "NLT"). Uses a wider 12-token tail so multi-word triggers
+    //    + full translation names aren't clipped, while keeping standalone matching full-utterance gated.
+    let trans_tail = if n > 12 { &tokens[n - 12..] } else { tokens };
+    if let Some(abbrev) = detect_translation_switch(trans_tail, n <= 6) {
         return Some(SpokenIntent::SwitchTranslation(abbrev));
     }
+
+    // Consider tail up to 7 tokens so old words in a rolling buffer don't keep re-firing.
+    let tail = if n > 7 { &tokens[n - 7..] } else { tokens };
 
     // 2. Main sermon text return ("go back to our main text", "back to our text", "back to the main text").
     for phrase in [
@@ -396,31 +409,212 @@ pub fn has_scripture_cue(transcript: &str) -> bool {
     false
 }
 
-fn detect_translation_switch(tail: &[String]) -> Option<String> {
-    let joined = tail.join(" ");
-    let triggers: &[(&str, bool)] = &[
-        ("switch to ", true),
-        ("change to ", true),
-        ("read in ", true),
-        ("read that in ", true),
-        ("put it in ", true),
-        ("show in ", true),
-        ("show it in ", true),
-        ("use the ", false),
-        ("use ", false),
-    ];
-    for &(trig, strong_trigger) in triggers {
+/// Strips polite trailing fillers ("please", "now", "thanks", "thank you", "for me", "for us")
+/// from a token slice so natural spoken commands like `"give me NLT please"` or
+/// `"read that in the New Living Translation for me"` match cleanly.
+fn strip_trailing_polite(mut tokens: &[String]) -> &[String] {
+    loop {
+        if tokens.len() >= 2 {
+            let a = tokens[tokens.len() - 2].as_str();
+            let b = tokens[tokens.len() - 1].as_str();
+            if (a == "thank" && b == "you") || (a == "for" && matches!(b, "me" | "us")) {
+                tokens = &tokens[..tokens.len() - 2];
+                continue;
+            }
+        }
+        if let Some(last) = tokens.last().map(String::as_str)
+            && matches!(last, "please" | "now" | "thanks")
+        {
+            tokens = &tokens[..tokens.len() - 1];
+            continue;
+        }
+        break;
+    }
+    tokens
+}
+
+/// Strips a single leading article (`"the"`, `"a"`, `"an"`) from a candidate translation phrase.
+fn strip_leading_article(s: &str) -> &str {
+    s.strip_prefix("the ")
+        .or_else(|| s.strip_prefix("an "))
+        .or_else(|| s.strip_prefix("a "))
+        .unwrap_or(s)
+        .trim()
+}
+
+/// Returns `(cleaned_phrase, has_explicit_bible_suffix)` after stripping trailing `"version"`,
+/// `"translation"`, `"bible"`, or `"edition"`.
+fn strip_translation_suffix(s: &str) -> (&str, bool) {
+    let mut cur = s.trim();
+    let mut had_suffix = false;
+    loop {
+        let next = cur
+            .strip_suffix(" version")
+            .or_else(|| cur.strip_suffix(" translation"))
+            .or_else(|| cur.strip_suffix(" bible"))
+            .or_else(|| cur.strip_suffix(" edition"));
+        if let Some(stripped) = next {
+            cur = stripped.trim();
+            had_suffix = true;
+        } else {
+            break;
+        }
+    }
+    (cur, had_suffix)
+}
+
+/// Trigger phrases that introduce a translation switch: `(prefix, is_strong_trigger)`.
+///
+/// Strong triggers (`true`) unambiguously mean a Bible translation switch even for common-word
+/// translation names (`"switch to the message"`, `"read that in the net"`). Natural/medium
+/// triggers (`false`) work immediately for unambiguous codes/names (`"give me NLT"`, `"show me
+/// NIV"`, `"in ESV"`, `"open KJV"`) while requiring an explicit suffix (`"version"`/`"translation"`/
+/// `"bible"`) for ambiguous English words (`"message"`, `"web"`, `"net"`, `"good news"`, `"passion"`).
+const TRANSLATION_TRIGGERS: &[(&str, bool)] = &[
+    // Strong explicit translation-switch triggers
+    ("switch it to ", true),
+    ("switch that to ", true),
+    ("switch over to ", true),
+    ("switch to ", true),
+    ("change it to ", true),
+    ("change that to ", true),
+    ("change to ", true),
+    ("read that in ", true),
+    ("read this in ", true),
+    ("read it in ", true),
+    ("read in ", true),
+    ("read that from ", true),
+    ("read this from ", true),
+    ("read it from ", true),
+    ("read from ", true),
+    ("put that in ", true),
+    ("put this in ", true),
+    ("put it in ", true),
+    ("show that in ", true),
+    ("show this in ", true),
+    ("show it in ", true),
+    ("show in ", true),
+    ("display it in ", true),
+    ("display in ", true),
+    ("translate it to ", true),
+    ("translate to ", true),
+    ("let us read in ", true),
+    ("lets read in ", true),
+    // Natural spoken request triggers
+    ("give me ", false),
+    ("give us ", false),
+    ("show me ", false),
+    ("show us ", false),
+    ("bring up ", false),
+    ("pull up ", false),
+    ("open up ", false),
+    ("open ", false),
+    ("go to ", false),
+    ("let us see ", false),
+    ("lets see ", false),
+    ("let me see ", false),
+    ("let us check ", false),
+    ("lets check ", false),
+    ("check ", false),
+    ("try ", false),
+    ("use ", false),
+    ("from ", false),
+    ("in ", false),
+];
+
+/// Extracts a raw candidate translation phrase from a spoken transcript (e.g. for matching custom
+/// or non-English translations installed in `Library` that aren't in the built-in English alias table).
+///
+/// Returns `(candidate_phrase, is_strong_trigger, has_explicit_suffix)`.
+pub fn extract_translation_target(transcript: &str) -> Option<(String, bool, bool)> {
+    let tokens = tokenize_spoken(transcript);
+    if tokens.is_empty() {
+        return None;
+    }
+    let tail = if tokens.len() > 12 { &tokens[tokens.len() - 12..] } else { &tokens[..] };
+    let clean = strip_trailing_polite(tail);
+    if clean.is_empty() {
+        return None;
+    }
+    let joined = clean.join(" ");
+    // Prefer the rightmost trigger (longest prefix when tied at the same end position).
+    let mut best: Option<(usize, usize, bool)> = None;
+    for &(trig, strong) in TRANSLATION_TRIGGERS {
         if let Some(pos) = joined.rfind(trig) {
-            // Require word boundary before trigger so e.g. "refuse the message" never triggers "use the ".
             if pos > 0 && joined.as_bytes()[pos - 1] != b' ' {
                 continue;
             }
-            let after = joined[pos + trig.len()..].trim();
-            let after = after.strip_prefix("the ").unwrap_or(after);
-            let has_explicit_suffix = after.ends_with(" version")
-                || after.ends_with(" translation")
-                || after.ends_with(" bible");
-            if let Some((code, ambiguous)) = match_translation_name(after) {
+            let after_idx = pos + trig.len();
+            if after_idx >= joined.len() {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((prev_after, prev_len, prev_strong)) => {
+                    after_idx > prev_after
+                        || (after_idx == prev_after && (trig.len() > prev_len || (strong && !prev_strong)))
+                }
+            };
+            if replace {
+                best = Some((after_idx, trig.len(), strong));
+            }
+        }
+    }
+    if let Some((after_idx, _, strong)) = best {
+        let after = strip_leading_article(&joined[after_idx..]);
+        let (candidate, has_suffix) = strip_translation_suffix(after);
+        if !candidate.is_empty() {
+            return Some((candidate.to_string(), strong, has_suffix));
+        }
+    }
+    // Short standalone utterance ("NLT", "NLT please", "Louis Segond Bible").
+    if tokens.len() <= 5 {
+        let after = strip_leading_article(&joined);
+        let (candidate, has_suffix) = strip_translation_suffix(after);
+        if !candidate.is_empty() {
+            return Some((candidate.to_string(), false, has_suffix));
+        }
+    }
+    None
+}
+
+fn detect_translation_around_span(
+    tokens: &[String],
+    ref_start: usize,
+    ref_end: usize,
+) -> Option<String> {
+    if ref_end < tokens.len() {
+        let after = &tokens[ref_end..];
+        let after_tail = if after.len() > 12 { &after[after.len() - 12..] } else { after };
+        if let Some(code) = detect_translation_switch(after_tail, after.len() <= 5) {
+            return Some(code);
+        }
+    }
+    if ref_start > 0 {
+        let before = &tokens[..ref_start];
+        let before_tail = if before.len() > 12 { &before[before.len() - 12..] } else { before };
+        if let Some(code) = detect_translation_switch(before_tail, before.len() <= 5) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn detect_translation_switch(tail: &[String], allow_standalone: bool) -> Option<String> {
+    let clean_tokens = strip_trailing_polite(tail);
+    if clean_tokens.is_empty() {
+        return None;
+    }
+    let joined = clean_tokens.join(" ");
+    for &(trig, strong_trigger) in TRANSLATION_TRIGGERS {
+        if let Some(pos) = joined.rfind(trig) {
+            // Require word boundary before trigger so e.g. "refuse the message" never triggers "use ".
+            if pos > 0 && joined.as_bytes()[pos - 1] != b' ' {
+                continue;
+            }
+            let after = strip_leading_article(&joined[pos + trig.len()..]);
+            let (stripped, has_explicit_suffix) = strip_translation_suffix(after);
+            if let Some((code, ambiguous)) = match_translation_name(stripped) {
                 if ambiguous && !strong_trigger && !has_explicit_suffix {
                     continue;
                 }
@@ -428,39 +622,74 @@ fn detect_translation_switch(tail: &[String]) -> Option<String> {
             }
         }
     }
+    // Standalone short translation callout ("NLT", "NLT please", "New Living Translation",
+    // "the Message version"). Ambiguous English words still require an explicit suffix.
+    if allow_standalone && clean_tokens.len() <= 5 {
+        let after = strip_leading_article(&joined);
+        let (stripped, has_explicit_suffix) = strip_translation_suffix(after);
+        if let Some((code, ambiguous)) = match_translation_name(stripped)
+            && (!ambiguous || has_explicit_suffix)
+        {
+            return Some(code.to_string());
+        }
+    }
     None
 }
 
-/// Returns `(translation_code, is_ambiguous_common_word)`.
-fn match_translation_name(s: &str) -> Option<(&'static str, bool)> {
-    let clean = s
-        .trim_end_matches(" version")
-        .trim_end_matches(" translation")
-        .trim_end_matches(" bible")
-        .trim();
+/// Returns `true` if `phrase` is a common English word/phrase that also names a Bible translation
+/// (`"web"`, `"net"`, `"message"`, `"good news"`, `"passion"`, `"gods word"`, `"tree of life"`) and
+/// therefore requires a strong switch trigger or explicit `"version"`/`"translation"`/`"bible"` suffix.
+pub fn is_ambiguous_translation_phrase(phrase: &str) -> bool {
+    matches!(match_translation_name(phrase), Some((_, true)))
+}
+
+/// Returns `(translation_code, is_ambiguous_common_word)` for a normalized translation phrase
+/// (already stripped of trailing `"version"`/`"translation"`/`"bible"`/`"edition"`).
+fn match_translation_name(clean: &str) -> Option<(&'static str, bool)> {
     match clean {
-        "niv" | "n i v" | "new international" => Some(("niv", false)),
+        "niv" | "n i v" | "niv11" | "niv 11" | "niv84" | "niv 2011" | "niv 1984" | "niv 84"
+        | "new international" => Some(("niv", false)),
+        "nirv" | "n i r v" | "new international readers" => Some(("nirv", false)),
         "kjv" | "k j v" | "king james" => Some(("kjv", false)),
         "nkjv" | "n k j v" | "new king james" => Some(("nkjv", false)),
         "nlt" | "n l t" | "new living" => Some(("nlt", false)),
-        "esv" | "e s v" | "english standard" => Some(("esv", false)),
+        "esv" | "e s v" | "esvuk" | "esv uk" | "english standard" => Some(("esv", false)),
         "csb" | "c s b" | "christian standard" => Some(("csb", false)),
-        "nasb" | "n a s b" | "new american standard" => Some(("nasb", false)),
-        "amp" | "amplified" => Some(("amp", false)),
-        "world english" => Some(("web", false)),
+        "hcsb" | "h c s b" | "holman christian standard" | "holman" => Some(("hcsb", false)),
+        "nasb" | "n a s b" | "nasb95" | "nasb 95" | "nasb 1995" | "nasb 2020" | "nasb20"
+        | "nasb 20" | "new american standard" => Some(("nasb", false)),
+        "amp" | "a m p" | "amplified" => Some(("amp", false)),
+        "ampc" | "amplified classic" => Some(("ampc", false)),
+        "world english" | "w e b" => Some(("web", false)),
         "web" => Some(("web", true)),
         "bsb" | "b s b" | "berean standard" | "berean" => Some(("bsb", false)),
         "asv" | "a s v" | "american standard" => Some(("asv", false)),
-        "msg" => Some(("msg", false)),
+        "msg" | "m s g" => Some(("msg", false)),
         "message" => Some(("msg", true)),
-        "new english" => Some(("net", false)),
+        "new english" | "n e t" => Some(("net", false)),
         "net" => Some(("net", true)),
         "rsv" | "r s v" | "revised standard" => Some(("rsv", false)),
-        "nrsv" | "n r s v" => Some(("nrsv", false)),
-        "cev" | "c e v" => Some(("cev", false)),
+        "nrsv" | "n r s v" | "nrsvue" | "new revised standard" => Some(("nrsv", false)),
+        "cev" | "c e v" | "contemporary english" => Some(("cev", false)),
         "gnt" | "g n t" => Some(("gnt", false)),
         "good news" => Some(("gnt", true)),
         "lsb" | "l s b" | "legacy standard" => Some(("lsb", false)),
+        "tpt" | "t p t" => Some(("tpt", false)),
+        "passion" => Some(("tpt", true)),
+        "erv" | "e r v" | "easy to read" => Some(("erv", false)),
+        "ylt" | "y l t" | "youngs literal" | "young literal" => Some(("ylt", false)),
+        "darby" => Some(("darby", false)),
+        "dra" | "d r a" | "douay rheims" => Some(("dra", false)),
+        "gw" | "g w" => Some(("gw", false)),
+        "gods word" => Some(("gw", true)),
+        "gnv" | "geneva" => Some(("gnv", false)),
+        "mev" | "m e v" | "modern english" => Some(("mev", false)),
+        "tlv" | "t l v" => Some(("tlv", false)),
+        "tree of life" => Some(("tlv", true)),
+        "isv" | "i s v" | "international standard" => Some(("isv", false)),
+        "ncv" | "n c v" | "new century" => Some(("ncv", false)),
+        "icb" | "i c b" | "international childrens" => Some(("icb", false)),
+        "cjb" | "c j b" | "complete jewish" => Some(("cjb", false)),
         _ => None,
     }
 }
@@ -489,7 +718,8 @@ fn detect_return_to_book(tokens: &[String]) -> Option<BookId> {
 }
 
 /// Parses `"the twenty third psalm"` or `"23rd psalm"` (and optional `"verse 4"`).
-fn parse_ordinal_psalm(tokens: &[String]) -> Option<Reference> {
+/// Returns `(start_token_idx, end_token_idx, Reference)`.
+fn parse_ordinal_psalm(tokens: &[String]) -> Option<(usize, usize, Reference)> {
     for i in 1..tokens.len() {
         let t = tokens[i].as_str();
         if !matches!(t, "psalm" | "psalms" | "salm" | "salms" | "sam") {
@@ -501,28 +731,33 @@ fn parse_ordinal_psalm(tokens: &[String]) -> Option<Reference> {
         if let Some(&ch) = nums.last()
             && (1..=150).contains(&ch)
         {
-            let verse = parse_trailing_verse(&tokens[i + 1..]);
-            return Some(Reference { book: BookId::PSALMS, chapter: ch as u8, verse, verse_end: None });
+            let (verse, trailing_consumed) = parse_trailing_verse(&tokens[i + 1..]);
+            let end = i + 1 + trailing_consumed;
+            return Some((
+                start,
+                end,
+                Reference { book: BookId::PSALMS, chapter: ch as u8, verse, verse_end: None },
+            ));
         }
     }
     None
 }
 
-fn parse_trailing_verse(after: &[String]) -> Option<u8> {
+fn parse_trailing_verse(after: &[String]) -> (Option<u8>, usize) {
     for i in 0..after.len().min(4) {
         if is_verse_word(&after[i]) {
-            let nums = extract_numbers(&after[i + 1..after.len().min(i + 5)], false);
-            if let Some(&v) = nums.first()
+            let rest = &after[i + 1..after.len().min(i + 5)];
+            if let Some((v, consumed)) = consume_one_number(rest, false)
                 && (1..=200).contains(&v)
             {
-                return Some(v as u8);
+                return (Some(v as u8), i + 1 + consumed);
             }
         }
     }
-    None
+    (None, 0)
 }
 
-fn parse_contextual(tokens: &[String], current: VerseRef) -> Option<Reference> {
+fn parse_contextual(tokens: &[String], current: VerseRef) -> Option<(usize, usize, Reference)> {
     // Check explicit "chapter N [verse M]" first so "chapter 4 verse 1" isn't shadowed by "verse 1".
     for i in (0..tokens.len()).rev() {
         if is_chapter_word(&tokens[i]) {
@@ -531,8 +766,13 @@ fn parse_contextual(tokens: &[String], current: VerseRef) -> Option<Reference> {
                 && ch >= 1
                 && ch <= current.book.chapters() as u32
             {
-                let verse = parse_trailing_verse(&rest[consumed..]);
-                return Some(Reference { book: current.book, chapter: ch as u8, verse, verse_end: None });
+                let (verse, trailing_consumed) = parse_trailing_verse(&rest[consumed..]);
+                let end = i + 1 + consumed + trailing_consumed;
+                return Some((
+                    i,
+                    end,
+                    Reference { book: current.book, chapter: ch as u8, verse, verse_end: None },
+                ));
             }
         }
     }
@@ -544,20 +784,26 @@ fn parse_contextual(tokens: &[String], current: VerseRef) -> Option<Reference> {
                 && (1..=176).contains(&v)
             {
                 let mut verse_end = None;
+                let mut end = i + 1 + consumed;
                 let after = &rest[consumed..];
                 if after.first().is_some_and(|w| matches!(w.as_str(), "to" | "through" | "thru" | "and"))
-                    && let Some((ve, _)) = consume_one_number(&after[1..], false)
+                    && let Some((ve, c2)) = consume_one_number(&after[1..], false)
                     && ve > v
                     && ve <= 176
                 {
                     verse_end = Some(ve as u8);
+                    end += 1 + c2;
                 }
-                return Some(Reference {
-                    book: current.book,
-                    chapter: current.chapter,
-                    verse: Some(v as u8),
-                    verse_end,
-                });
+                return Some((
+                    i,
+                    end,
+                    Reference {
+                        book: current.book,
+                        chapter: current.chapter,
+                        verse: Some(v as u8),
+                        verse_end,
+                    },
+                ));
             }
         }
     }
@@ -999,8 +1245,8 @@ fn spoken_aliases(book: BookId) -> &'static [&'static str] {
 }
 
 /// Parses chapter, verse, and optional verse_end right after a matched book name.
-/// Returns `(Reference, bonus_confidence, has_explicit_number_cue)`.
-fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, f32, bool)> {
+/// Returns `(Reference, bonus_confidence, has_explicit_number_cue, consumed_tokens)`.
+fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, f32, bool, usize)> {
     let window = &after[..after.len().min(14)];
     if window.is_empty() {
         return None;
@@ -1027,8 +1273,10 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
         if !(1..=176).contains(&v) {
             return None;
         }
-        let verse_end = parse_verse_end(&window[idx + consumed..], v);
-        return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0, true));
+        idx += consumed;
+        let (verse_end, end_consumed) = parse_verse_end(&window[idx..], v);
+        idx += end_consumed;
+        return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0, true, idx));
     }
 
     let (first_num, c1) = consume_one_number(&window[idx..], book == BookId::PSALMS)?;
@@ -1036,19 +1284,34 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
 
     // Single-chapter book with bare number ("Jude 3", "Philemon 6"): treat >1 as verse.
     if book.chapters() == 1 && !explicit_chapter {
-        if first_num >= 1 && first_num <= 176 {
+        if (1..=176).contains(&first_num) {
             // Check if "1:3" or "1 verse 3".
             if first_num == 1 && idx < window.len() && (window[idx] == ":" || is_verse_word(&window[idx])) {
+                let saved = idx;
                 idx += 1;
                 if let Some((v, c2)) = consume_one_number(&window[idx..], false)
                     && (1..=176).contains(&v)
                 {
-                    let verse_end = parse_verse_end(&window[idx + c2..], v);
-                    return Some((Reference { book, chapter: 1, verse: Some(v as u8), verse_end }, 1.0, true));
+                    idx += c2;
+                    let (verse_end, end_consumed) = parse_verse_end(&window[idx..], v);
+                    idx += end_consumed;
+                    return Some((
+                        Reference { book, chapter: 1, verse: Some(v as u8), verse_end },
+                        1.0,
+                        true,
+                        idx,
+                    ));
                 }
+                idx = saved;
             }
-            let verse_end = parse_verse_end(&window[idx..], first_num);
-            return Some((Reference { book, chapter: 1, verse: Some(first_num as u8), verse_end }, 0.92, false));
+            let (verse_end, end_consumed) = parse_verse_end(&window[idx..], first_num);
+            idx += end_consumed;
+            return Some((
+                Reference { book, chapter: 1, verse: Some(first_num as u8), verse_end },
+                0.92,
+                false,
+                idx,
+            ));
         }
         return None;
     }
@@ -1062,6 +1325,7 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
     // when chapter wasn't introduced with the word "chapter").
     let mut verse: Option<u8> = None;
     let mut verse_end: Option<u8> = None;
+    let saved_after_chapter = idx;
 
     if idx < window.len() && window[idx] == ":" {
         has_colon = true;
@@ -1091,7 +1355,12 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
     {
         verse = Some(v as u8);
         idx += c2;
-        verse_end = parse_verse_end(&window[idx..], v);
+        let (ve, end_consumed) = parse_verse_end(&window[idx..], v);
+        verse_end = ve;
+        idx += end_consumed;
+    } else if has_colon || explicit_verse {
+        // Don't swallow a stray ":" or "verse" token if no verse number followed it.
+        idx = saved_after_chapter;
     }
 
     let has_cue = explicit_chapter || explicit_verse || has_colon;
@@ -1103,18 +1372,18 @@ fn parse_numbers_for_book(book: BookId, after: &[String]) -> Option<(Reference, 
         0.82
     };
 
-    Some((Reference { book, chapter, verse, verse_end }, bonus, has_cue))
+    Some((Reference { book, chapter, verse, verse_end }, bonus, has_cue, idx))
 }
 
-fn parse_verse_end(rest: &[String], start_verse: u32) -> Option<u8> {
+fn parse_verse_end(rest: &[String], start_verse: u32) -> (Option<u8>, usize) {
     if rest.first().is_some_and(|w| matches!(w.as_str(), "to" | "through" | "thru"))
-        && let Some((ve, _)) = consume_one_number(&rest[1..], false)
+        && let Some((ve, c)) = consume_one_number(&rest[1..], false)
         && ve > start_verse
         && ve <= 176
     {
-        return Some(ve as u8);
+        return (Some(ve as u8), 1 + c);
     }
-    None
+    (None, 0)
 }
 
 /// Consumes ONE spoken or numeric integer from the start of `tokens`, returning `(value, tokens_consumed)`.
@@ -3017,5 +3286,118 @@ mod tests {
             0.0,
             "commentary reusing isolated verse words must still disengage ReadingTracker"
         );
+    }
+
+    #[test]
+    fn ruc216_natural_translation_switching_and_combined_verse_translation() {
+        let mat1_3 = Some(VerseRef::new(BookId(39), 1, 3));
+
+        // 1. Natural standalone & triggered translation requests keep current verse via SwitchTranslation.
+        for (phrase, expected) in [
+            ("give me NLT", "nlt"),
+            ("give me the NLT", "nlt"),
+            ("give me the New Living Translation", "nlt"),
+            ("give me NLT please", "nlt"),
+            ("give us NIV now", "niv"),
+            ("show me ESV", "esv"),
+            ("open NKJV for me", "nkjv"),
+            ("go to KJV", "kjv"),
+            ("in NLT", "nlt"),
+            ("in the New Living Translation please", "nlt"),
+            ("put that in CSB", "csb"),
+            ("read this in BSB", "bsb"),
+            ("read that in the New American Standard Bible please", "nasb"),
+            ("NLT", "nlt"),
+            ("NLT please", "nlt"),
+            ("New Living Translation", "nlt"),
+            ("the Message version", "msg"),
+            ("give me the good news translation", "gnt"),
+            ("give me the passion translation", "tpt"),
+            ("switch to the message", "msg"),
+            ("switch it to NIV11", "niv"),
+            ("change that to NASB 1995", "nasb"),
+        ] {
+            assert_eq!(
+                parse_spoken_reference(phrase, mat1_3),
+                Some(SpokenIntent::SwitchTranslation(expected.into())),
+                "expected SwitchTranslation({expected:?}) for {phrase:?}"
+            );
+        }
+
+        // 2. Combined verse + translation utterances return Reference with `translation: Some(...)`.
+        let Some(SpokenIntent::Reference { reference, translation, contextual, .. }) =
+            parse_spoken_reference("Matthew 1 verse 3 in NLT", mat1_3)
+        else {
+            panic!("expected Matthew 1:3 in NLT");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(39), 1, Some(3)));
+        assert!(!contextual);
+        assert_eq!(translation.as_deref(), Some("nlt"));
+
+        let Some(SpokenIntent::Reference { reference, translation, .. }) =
+            parse_spoken_reference("Matthew 1:3 NLT please", mat1_3)
+        else {
+            panic!("expected Matthew 1:3 NLT please");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(39), 1, Some(3)));
+        assert_eq!(translation.as_deref(), Some("nlt"));
+
+        let Some(SpokenIntent::Reference { reference, translation, .. }) =
+            parse_spoken_reference("give me NLT Matthew 1 verse 3", mat1_3)
+        else {
+            panic!("expected give me NLT Matthew 1:3");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(39), 1, Some(3)));
+        assert_eq!(translation.as_deref(), Some("nlt"));
+
+        // 3. Contextual verse/chapter + translation applies both instead of dropping the verse.
+        let Some(SpokenIntent::Reference { reference, translation, contextual, .. }) =
+            parse_spoken_reference("verse 5 in NLT", mat1_3)
+        else {
+            panic!("expected contextual verse 5 in NLT");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(39), 1, Some(5)));
+        assert!(contextual);
+        assert_eq!(translation.as_deref(), Some("nlt"));
+
+        let Some(SpokenIntent::Reference { reference, translation, contextual, .. }) =
+            parse_spoken_reference("chapter 2 verse 1 in ESV", mat1_3)
+        else {
+            panic!("expected contextual chapter 2 verse 1 in ESV");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(39), 2, Some(1)));
+        assert!(contextual);
+        assert_eq!(translation.as_deref(), Some("esv"));
+
+        // 4. Anti-false-positive guards: ambiguous common English words without strong triggers or
+        //    explicit version/translation/bible suffixes MUST NOT switch translation.
+        for chatter in [
+            "give me the message",
+            "in the net",
+            "cast it in the net",
+            "in the web",
+            "share the good news",
+            "open the good news",
+            "the passion of christ",
+            "give me passion",
+            "read gods word",
+            "give me a minute",
+            "the message today is faith",
+        ] {
+            assert_eq!(
+                parse_spoken_reference(chatter, mat1_3),
+                None,
+                "expected no false translation switch for {chatter:?}"
+            );
+        }
+
+        // Reference followed by ambiguous common English word keeps translation = None.
+        let Some(SpokenIntent::Reference { reference, translation, .. }) =
+            parse_spoken_reference("John 3:16 has a great message", mat1_3)
+        else {
+            panic!("expected John 3:16");
+        };
+        assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(42), 3, Some(16)));
+        assert_eq!(translation, None);
     }
 }
