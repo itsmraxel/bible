@@ -22,6 +22,15 @@ pub fn projector_viewport_id() -> ViewportId {
     ViewportId::from_hash_of("projector")
 }
 
+/// Requests a repaint of the secondary Projector Window viewport along with a one-shot
+/// `RequestPaintWhileHidden` command so macOS Spaces / occluded-window pauses never leave the
+/// projected verse stale while sharing the fullscreen stage on a call.
+pub(crate) fn request_projector_repaint(ctx: &egui::Context) {
+    let id = projector_viewport_id();
+    ctx.send_viewport_cmd_to(id, ViewportCommand::RequestPaintWhileHidden);
+    ctx.request_repaint_of(id);
+}
+
 use std::collections::HashMap;
 
 use bible_core::books::BookId;
@@ -707,7 +716,7 @@ impl Presenter {
         if self.verse_anim.moving() {
             ctx.request_repaint();
             if self.projector_window {
-                ctx.request_repaint_of(projector_viewport_id());
+                request_projector_repaint(&ctx);
             }
         }
 
@@ -783,7 +792,7 @@ impl Presenter {
         if verse_changed {
             ctx.request_repaint();
             if self.projector_window {
-                ctx.request_repaint_of(projector_viewport_id());
+                request_projector_repaint(&ctx);
             }
         }
         // Lazily load cached local ONNX semantic index on background thread when installed.
@@ -813,7 +822,7 @@ impl Presenter {
             if settings.reduce_motion { 0.0 } else { 0.22 },
         );
         if self.projector_window && blackout_t > 0.001 && blackout_t < 0.999 {
-            ctx.request_repaint_of(projector_viewport_id());
+            request_projector_repaint(&ctx);
         }
 
         let mut stage_colors = self.stage_theme.colors(settings.theme);
@@ -860,7 +869,7 @@ impl Presenter {
                 transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
                 ctx.request_repaint();
                 if self.projector_window {
-                    ctx.request_repaint_of(projector_viewport_id());
+                    request_projector_repaint(&ctx);
                 }
             }
             // Snapshot translation after console interactions as well.
@@ -909,9 +918,11 @@ impl Presenter {
             };
             let stage_resp = ui.interact(click_rect, Id::unique("presenter-stage-click"), Sense::click());
 
-            // In Clean Stage mode (default), never auto-show the top bar, bottom-left transcript
-            // caption, or floating voice HUD pills over the shared fullscreen stage. Press `H` to
-            // toggle controls on demand.
+            // In Clean Stage mode (default), never auto-show the top bar, recording dot/timer,
+            // bottom-left transcript caption, or floating voice HUD pills over the shared
+            // fullscreen stage so attendees see zero distractions. Press `H` to reveal controls
+            // and recording status on demand; `Esc` still opens the guarded exit modal when
+            // recording is active.
             let blocked_rects = if hide_stage_chrome {
                 Vec::new()
             } else {
@@ -1061,7 +1072,7 @@ impl Presenter {
             if toggle_fullscreen {
                 if self.projector_window {
                     self.projector_fullscreen_cmd = Some(!self.projector_fullscreen);
-                    ctx.request_repaint_of(projector_viewport_id());
+                    request_projector_repaint(ctx);
                 } else if !crate::offscreen() {
                     let cur_fs = ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.entered_fullscreen);
                     let want = !cur_fs;
@@ -1372,7 +1383,7 @@ impl Presenter {
         {
             ctx.request_repaint();
             if self.projector_window {
-                ctx.request_repaint_of(projector_viewport_id());
+                request_projector_repaint(ctx);
             }
         }
     }

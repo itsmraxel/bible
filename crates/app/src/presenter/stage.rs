@@ -105,7 +105,7 @@ pub struct ResolvedVerse {
 pub enum StageContent {
     Ready { prev: Option<ResolvedVerse>, current: ResolvedVerse, next: Option<ResolvedVerse> },
     Pending { reference_label: String, translation_abbrev: String },
-    Error { reference_label: String, translation_abbrev: String, message: String },
+    Error { reference_label: String, message: String },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -194,16 +194,11 @@ pub(super) fn paint_stage(
                 colors.ink_muted,
             );
         }
-        StageContent::Error { reference_label, translation_abbrev, message } => {
-            let title = if translation_abbrev.is_empty() {
-                reference_label.to_uppercase()
-            } else {
-                format!("{}  ·  {}", reference_label.to_uppercase(), translation_abbrev)
-            };
+        StageContent::Error { reference_label, message } => {
             painter.text(
                 pos2(cx, rect.center().y - 16.0 * scale),
                 Align2::CENTER_CENTER,
-                title,
+                reference_label,
                 theme::ui_semibold((18.0 * scale).clamp(11.0, 26.0)),
                 colors.accent,
             );
@@ -675,15 +670,7 @@ pub(super) fn find_pos(entries: &[(u32, u8, u8)], verse_num: u8) -> Option<usize
     Some(entries.len() - 1)
 }
 
-pub(super) fn library_abbrev(library: &Library, translation_id: &str) -> String {
-    library
-        .get(translation_id)
-        .map(|e| e.meta.abbrev.trim().to_string())
-        .filter(|a| !a.is_empty())
-        .unwrap_or_else(|| translation_id.to_uppercase())
-}
-
-pub(super) fn make_resolved(
+fn make_resolved(
     library: &Library,
     translation_id: &str,
     t: Arc<Translation>,
@@ -692,14 +679,7 @@ pub(super) fn make_resolved(
     end_verse: u8,
 ) -> ResolvedVerse {
     let reference_label = format_ref(&t, vref, end_verse);
-    let translation_abbrev = {
-        let trimmed = t.meta.abbrev.trim();
-        if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else {
-            library_abbrev(library, translation_id)
-        }
-    };
+    let translation_abbrev = t.meta.abbrev.clone();
     let copyright = library.get(translation_id).map(|e| e.copyright()).unwrap_or_default();
     ResolvedVerse {
         vref,
@@ -716,7 +696,10 @@ pub(super) fn make_resolved(
 /// Resolves the previous, active, and next verses (across chapter/book boundaries) with online prefetch.
 pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) -> StageContent {
     let cur_ch = target.chapter_idx();
-    let abbrev = library_abbrev(library, translation_id);
+    let abbrev = library
+        .get(translation_id)
+        .map(|e| e.meta.abbrev.clone())
+        .unwrap_or_else(|| translation_id.to_uppercase());
     let fallback_label = format!("{} {}:{}", target.book.ref_name(), target.chapter, target.verse);
 
     match library.chapter(translation_id, cur_ch) {
@@ -725,25 +708,18 @@ pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) 
         }
         Chapter::NoKey => StageContent::Error {
             reference_label: fallback_label,
-            translation_abbrev: abbrev,
             message: "API key required — configure in Settings › Translations.".into(),
         },
         Chapter::Missing => StageContent::Error {
             reference_label: fallback_label,
-            translation_abbrev: abbrev,
             message: "This chapter is not present in the selected translation.".into(),
         },
-        Chapter::Failed(e) => StageContent::Error {
-            reference_label: fallback_label,
-            translation_abbrev: abbrev,
-            message: e,
-        },
+        Chapter::Failed(e) => StageContent::Error { reference_label: fallback_label, message: e },
         Chapter::Ready(t) => {
             let entries = chapter_entries(&t, cur_ch);
             let Some(pos) = find_pos(&entries, target.verse) else {
                 return StageContent::Error {
                     reference_label: fallback_label,
-                    translation_abbrev: abbrev,
                     message: "No verses found in this chapter.".into(),
                 };
             };
@@ -853,127 +829,5 @@ pub fn prev_verse_ref(library: &Library, translation_id: &str, cur: VerseRef) ->
         Chapter::NoKey | Chapter::Missing | Chapter::Failed(_) => {
             Some(VerseRef::new(prev_ch.book(), prev_ch.chapter(), 1))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bible_core::books::BookId;
-    use bible_core::model::{TranslationBuilder, TranslationMeta};
-    use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    struct EmptyMetaOnline;
-    impl Source for EmptyMetaOnline {
-        fn policy(&self) -> CachePolicy {
-            CachePolicy {
-                max_verses: 500,
-                book_share: BookShare::Any,
-                max_age_secs: 3600,
-                min_request_interval: Duration::ZERO,
-            }
-        }
-        fn needs_key(&self) -> bool {
-            false
-        }
-        fn fetch(&self, _key: &str, c: ChapterIdx) -> anyhow::Result<FetchedChapter> {
-            let mut b = TranslationBuilder::new(TranslationMeta::default());
-            b.begin_book(c.book());
-            b.begin_chapter(c.chapter() as u32);
-            b.begin_verse(1, 1);
-            b.text("The book of the generation of Jesus Christ, the son of David, the son of Abraham.");
-            Ok(FetchedChapter { chapter: b.finish(), copyright: Some("© Test".into()), fums_token: None })
-        }
-    }
-
-    #[test]
-    fn resolve_stage_populates_translation_abbrev_for_online_translations() {
-        let dir = std::env::temp_dir().join(format!(
-            "bible-rs-stage-online-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (tx, rx) = mpsc::channel();
-        let mut lib = Library::open(
-            &dir,
-            Arc::new(move || {
-                let _ = tx.send(());
-            }),
-        );
-        let id = lib.add_online_with_source(
-            OnlineConfig {
-                id: "nlt".into(),
-                abbrev: "NLT".into(),
-                name: "New Living Translation".into(),
-                provider: ProviderKind::Nlt,
-                copyright: String::new(),
-            },
-            Arc::new(EmptyMetaOnline),
-        );
-
-        let mat1_1 = VerseRef::new(BookId(39), 1, 1);
-        let mut resolved = None;
-        for _ in 0..50 {
-            match resolve_stage(&lib, &id, mat1_1) {
-                StageContent::Ready { current, .. } => {
-                    resolved = Some(current);
-                    break;
-                }
-                StageContent::Pending { translation_abbrev, .. } => {
-                    assert_eq!(translation_abbrev, "NLT");
-                    let _ = rx.recv_timeout(Duration::from_millis(100));
-                }
-                StageContent::Error { message, .. } => panic!("unexpected stage error: {message}"),
-            }
-        }
-        let current = resolved.expect("online stage should become ready");
-        assert_eq!(current.reference_label, "Matthew 1:1");
-        assert_eq!(current.translation_abbrev, "NLT");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn make_resolved_falls_back_to_library_abbrev_and_uppercase_id_when_chapter_abbrev_empty() {
-        let dir = std::env::temp_dir().join(format!(
-            "bible-rs-stage-fallback-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut lib = Library::open(&dir, Arc::new(|| {}));
-        lib.add_online_with_source(
-            OnlineConfig {
-                id: "custom-net".into(),
-                abbrev: String::new(),
-                name: "Custom Online".into(),
-                provider: ProviderKind::Net,
-                copyright: String::new(),
-            },
-            Arc::new(EmptyMetaOnline),
-        );
-
-        let mat1_1 = VerseRef::new(BookId(39), 1, 1);
-        let mut b = TranslationBuilder::new(TranslationMeta::default());
-        b.begin_book(mat1_1.book);
-        b.begin_chapter(mat1_1.chapter as u32);
-        b.begin_verse(1, 1);
-        b.text("The book of the generation of Jesus Christ.");
-        let empty_meta_chapter = Arc::new(b.finish());
-        assert!(empty_meta_chapter.meta.abbrev.is_empty());
-
-        let resolved_lib = make_resolved(&lib, "kjv", empty_meta_chapter.clone(), 0, mat1_1, 1);
-        assert_eq!(resolved_lib.translation_abbrev, "KJV");
-
-        let resolved_empty_entry = make_resolved(&lib, "custom-net", empty_meta_chapter.clone(), 0, mat1_1, 1);
-        assert_eq!(resolved_empty_entry.translation_abbrev, "CUSTOM-NET");
-        assert_eq!(library_abbrev(&lib, "custom-net"), "CUSTOM-NET");
-
-        let resolved_unknown = make_resolved(&lib, "esv", empty_meta_chapter, 0, mat1_1, 1);
-        assert_eq!(resolved_unknown.translation_abbrev, "ESV");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

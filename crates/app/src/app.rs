@@ -862,8 +862,12 @@ impl BibleApp {
                     self.settings.parallel.retain(|p| *p != id);
                     self.library.warm(&[id]);
                     self.sidebar.invalidate_search();
-                    if self.presenter.active && self.presenter.projector_window {
-                        ctx.request_repaint_of(crate::presenter::projector_viewport_id());
+                    if self.presenter.active {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                        ctx.request_repaint();
+                        if self.presenter.projector_window {
+                            crate::presenter::request_projector_repaint(ctx);
+                        }
                     }
                 }
             }
@@ -990,9 +994,7 @@ impl BibleApp {
                     return;
                 }
                 let refs = self.reader.selected_refs();
-                if let Some(first) = refs.first()
-                    && let Some(t) = self.chapter_text(&self.settings.translation, first.chapter_idx())
-                {
+                if let Ok(t) = self.library.load(&self.settings.translation) {
                     let text: Vec<String> =
                         refs.iter().filter_map(|v| t.find(*v)).map(|v| v.plain_text()).collect();
                     if !text.is_empty() {
@@ -1025,8 +1027,7 @@ impl BibleApp {
                 if refs.is_empty() {
                     return;
                 }
-                if let Some(first) = refs.first()
-                    && let Some(t) = self.chapter_text(&self.settings.translation, first.chapter_idx())
+                if let Ok(t) = self.library.load(&self.settings.translation)
                     && let Some(text) = bible_core::copy::format_verses(&t, &refs)
                 {
                     ctx.copy_text(text);
@@ -2810,7 +2811,7 @@ impl eframe::App for BibleApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
             if self.presenter.active && self.presenter.projector_window {
-                ctx.request_repaint_of(crate::presenter::projector_viewport_id());
+                crate::presenter::request_projector_repaint(ctx);
             }
         }
     }
@@ -3216,14 +3217,9 @@ impl eframe::App for BibleApp {
                 }
             }
         }
-        let share_t = self.share_sheet.as_ref().and_then(|sheet| {
-            sheet
-                .chapter()
-                .and_then(|c| self.chapter_text(&self.settings.translation, c))
-                .or_else(|| self.library.load(&self.settings.translation).ok())
-        });
         if let Some(sheet) = &mut self.share_sheet {
-            match sheet.show(&ctx, p, share_t.as_ref(), &mut self.settings.share) {
+            let t = self.library.load(&self.settings.translation).ok();
+            match sheet.show(&ctx, p, t.as_ref(), &mut self.settings.share) {
                 crate::share_sheet::Outcome::Open => {
                     if sheet.waiting() {
                         ctx.request_repaint();
