@@ -43,7 +43,7 @@ use crate::widgets::{self, Button, CapsuleButton, Kind};
 
 use console::{ChapterListCache, SearchCache, show_recording_pill_left, show_translation_popup};
 use stage::{StageColors, StageGalleyCache, blend_color, paint_stage, truncate_utf8};
-use voice::{VoiceCommandKey, find_installed_translation, plain_verse_text};
+use voice::{VoiceCommandKey, plain_verse_text};
 
 /// Active tab in the Operator Console right-hand desk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1240,16 +1240,7 @@ impl Presenter {
                     p.ink,
                 );
                 if jresp.clicked() {
-                    self.set_verse(pending.vref, now);
-                    if let Some(code) = pending.translation
-                        && let Some(entry) = find_installed_translation(library, &code)
-                    {
-                        let id = entry.meta.id.clone();
-                        settings.translation = id.clone();
-                        actions.push(Action::SetTranslation(id));
-                    }
-                    self.clear_voice_banner();
-                    self.rolling_words.clear();
+                    self.accept_pending_jump(pending.vref, pending.translation, library, settings, now, actions);
                 } else if dresp.clicked() {
                     self.clear_voice_banner();
                 }
@@ -2339,6 +2330,16 @@ mod tests {
         );
         lib.add_online_with_source(
             OnlineConfig {
+                id: "yv-2692".into(),
+                abbrev: "NASB2020".into(),
+                name: "New American Standard Bible 2020".into(),
+                provider: ProviderKind::YouVersion { bible_id: 2692 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        lib.add_online_with_source(
+            OnlineConfig {
                 id: "yv-93".into(),
                 abbrev: "LSG".into(),
                 name: "Louis Segond 1910".into(),
@@ -2388,19 +2389,40 @@ mod tests {
         assert_eq!(p.verse, jn3_16);
         assert_eq!(settings.translation, "nlt");
 
-        // 5. Custom/non-English installed translation matched dynamically ("switch to LSG").
+        // 5. Custom/non-English installed translation matched dynamically (standalone AND combined
+        //    with a spoken reference: "Matthew 1:3 in Louis Segond").
         p.process_transcript(&lib, &mut settings, "switch to LSG", true, 20.0, &mut actions);
         assert_eq!(p.verse, jn3_16);
         assert_eq!(settings.translation, "yv-93");
 
-        // 6. Confirm mode preserves requested translation on PendingJump without mutating live stage.
+        p.process_transcript(&lib, &mut settings, "give me NASB 2020", true, 22.0, &mut actions);
+        assert_eq!(settings.translation, "yv-2692", "edition-specific request should select NASB2020");
+
+        p.process_transcript(&lib, &mut settings, "give me NASB 1995", true, 24.0, &mut actions);
+        assert_eq!(settings.translation, "yv-100", "edition-specific request should select NASB1995");
+
+        p.process_transcript(&lib, &mut settings, "Matthew 1 verse 3 in Louis Segond", true, 26.0, &mut actions);
+        assert_eq!(p.verse, mat1_3);
+        assert_eq!(settings.translation, "yv-93", "combined reference + custom translation should apply both");
+
+        // 6. Confirm mode preserves requested translation on PendingJump without mutating live stage,
+        //    and accepting a PendingJump with a missing translation reports status feedback.
         settings.stt_auto_jump = false;
-        p.process_transcript(&lib, &mut settings, "Psalm 23 verse 1 in KJV", true, 25.0, &mut actions);
-        assert_eq!(p.verse, jn3_16);
+        p.process_transcript(&lib, &mut settings, "Psalm 23 verse 1 in ESV", true, 30.0, &mut actions);
+        assert_eq!(p.verse, mat1_3);
         assert_eq!(settings.translation, "yv-93");
-        let pending = p.pending_jump().expect("expected PendingJump in confirm mode");
+        let pending = p.pending_jump().cloned().expect("expected PendingJump in confirm mode");
         assert_eq!(pending.vref, VerseRef::new(BookId(18), 23, 1));
-        assert_eq!(pending.translation.as_deref(), Some("kjv"));
+        assert_eq!(pending.translation.as_deref(), Some("esv"));
+
+        p.accept_pending_jump(pending.vref, pending.translation, &lib, &mut settings, 31.0, &mut actions);
+        assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
+        assert_eq!(settings.translation, "yv-93");
+        assert!(
+            p.live_status.as_deref().is_some_and(|s| s.contains("ESV not installed")),
+            "expected missing translation status, got {:?}",
+            p.live_status
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

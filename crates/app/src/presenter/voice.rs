@@ -171,6 +171,41 @@ impl Presenter {
         self.voice_banner = VoiceBanner::None;
     }
 
+    /// Accepts a confirmed `PendingJump` banner, jumping to its target verse and applying any
+    /// requested translation (reporting in `live_status` if that translation is not installed).
+    pub(super) fn accept_pending_jump(
+        &mut self,
+        vref: VerseRef,
+        translation: Option<String>,
+        library: &Library,
+        settings: &mut Settings,
+        now: f64,
+        actions: &mut Vec<Action>,
+    ) {
+        self.set_verse(vref, now);
+        let base_label = format_vref(vref);
+        if let Some(code) = translation {
+            if let Some(entry) = find_installed_translation(library, &code) {
+                let id = entry.meta.id.clone();
+                let abbrev = if !entry.meta.abbrev.is_empty() {
+                    entry.meta.abbrev.clone()
+                } else {
+                    id.to_uppercase()
+                };
+                if settings.translation != id {
+                    settings.translation = id.clone();
+                    actions.push(Action::SetTranslation(id));
+                }
+                self.live_status = Some(format!("Jumped → {base_label} ({abbrev})"));
+            } else {
+                self.live_status =
+                    Some(format!("Jumped → {base_label} ({} not installed)", code.to_uppercase()));
+            }
+        }
+        self.clear_voice_banner();
+        self.rolling_words.clear();
+    }
+
     /// Undoes a recent Tier-1 automatic paraphrase projection (restoring the verse that was on stage).
     pub fn undo_auto_paraphrase(&mut self, now: f64) -> bool {
         if matches!(self.voice_banner, VoiceBanner::AutoRecovery(_))
@@ -375,23 +410,28 @@ impl Presenter {
         };
 
         // 1. Explicit spoken references & voice commands.
-        let intent = speech_match::parse_spoken_reference(trimmed, Some(self.verse))
-            .or_else(|| speech_match::parse_spoken_reference(&rolling_tail, Some(self.verse)))
-            .or_else(|| {
+        let (mut intent, matched_rolling) =
+            if let Some(i) = speech_match::parse_spoken_reference(trimmed, Some(self.verse)) {
+                (Some(i), false)
+            } else if let Some(i) = speech_match::parse_spoken_reference(&rolling_tail, Some(self.verse)) {
+                (Some(i), true)
+            } else {
                 // Dynamic fallback for custom / non-English installed translations outside the
                 // built-in English alias table (e.g. "give me Louis Segond", "switch to Kinyarwanda").
-                let extracted = speech_match::extract_translation_target(trimmed)
-                    .or_else(|| speech_match::extract_translation_target(&rolling_tail));
-                let (candidate, strong, has_suffix) = extracted?;
-                if speech_match::is_ambiguous_translation_phrase(&candidate) && !strong && !has_suffix {
-                    return None;
-                }
-                if !strong && !has_suffix && candidate.len() < 3 {
-                    return None;
-                }
-                find_installed_translation(library, &candidate)
-                    .map(|e| SpokenIntent::SwitchTranslation(e.meta.id.clone()))
-            });
+                let dyn_intent = extract_installed_translation_id(library, trimmed)
+                    .or_else(|| extract_installed_translation_id(library, &rolling_tail))
+                    .map(SpokenIntent::SwitchTranslation);
+                (dyn_intent, false)
+            };
+
+        // Enrich combined reference utterances targeting a custom / non-English installed
+        // translation outside the built-in alias table (e.g. "Matthew 1:3 in Louis Segond").
+        if let Some(SpokenIntent::Reference { ref mut translation, .. }) = intent
+            && translation.is_none()
+        {
+            let src = if matched_rolling { rolling_tail.as_str() } else { trimmed };
+            *translation = extract_installed_translation_id(library, src);
+        }
 
         if let Some(intent) = intent {
             match intent {
@@ -1206,16 +1246,7 @@ impl Presenter {
             match banner_action {
                 BannerAction::None => {}
                 BannerAction::AcceptJump(vref, trans) => {
-                    self.set_verse(vref, now);
-                    if let Some(code) = trans
-                        && let Some(entry) = find_installed_translation(library, &code)
-                    {
-                        let id = entry.meta.id.clone();
-                        settings.translation = id.clone();
-                        actions.push(Action::SetTranslation(id));
-                    }
-                    self.clear_voice_banner();
-                    self.rolling_words.clear();
+                    self.accept_pending_jump(vref, trans, library, settings, now, actions);
                 }
                 BannerAction::Dismiss => self.clear_voice_banner(),
                 BannerAction::UndoRecovery => {
@@ -1472,32 +1503,86 @@ fn normalize_translation_label(raw: &str) -> String {
     cur.to_string()
 }
 
+/// Attempts to resolve a spoken transcript's translation target directly against installed
+/// `Library` entries (for custom/non-English translations outside `speech_match`'s built-in table).
+fn extract_installed_translation_id(library: &Library, transcript: &str) -> Option<String> {
+    let (candidate, strong, has_suffix) = speech_match::extract_translation_target(transcript)?;
+    if speech_match::is_ambiguous_translation_phrase(&candidate) && !strong && !has_suffix {
+        return None;
+    }
+    if !strong && !has_suffix && candidate.len() < 3 {
+        return None;
+    }
+    find_installed_translation(library, &candidate).map(|e| e.meta.id.clone())
+}
+
+/// Alternate edition abbreviation spellings for canonical edition codes (e.g. `niv11` <-> `niv2011`).
+fn edition_aliases(code: &str) -> &'static [&'static str] {
+    match code {
+        "niv11" => &["niv11", "niv2011"],
+        "niv84" => &["niv84", "niv1984"],
+        "nasb1995" => &["nasb1995", "nasb95"],
+        "nasb2020" => &["nasb2020", "nasb20"],
+        "esvuk" => &["esvuk"],
+        "nrsvue" => &["nrsvue"],
+        _ => &[],
+    }
+}
+
+/// Base translation family for an edition-specific code (e.g. `"nasb1995"` -> `"nasb"`,
+/// `"niv84"` -> `"niv"`, `"esvuk"` -> `"esv"`), used only when the exact requested edition is not
+/// installed.
+fn edition_base_family(code: &str) -> Option<&str> {
+    if let Some(base) = code.strip_suffix("uk").or_else(|| code.strip_suffix("ue"))
+        && base.len() >= 2
+    {
+        return Some(base);
+    }
+    let trimmed = code.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.len() >= 2 && trimmed.len() < code.len() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 /// Resolves a spoken translation code or name against installed library entries:
-/// 1. Exact case-insensitive `meta.id` or `meta.abbrev` match.
+/// 1. Exact case-insensitive `meta.id` or `meta.abbrev` match (including edition aliases such as
+///    `nasb1995` <-> `nasb95` and `niv11` <-> `niv2011`).
 /// 2. Edition-suffixed `meta.abbrev` match (e.g. `"nasb"` -> `NASB1995`/`NASB2020`, `"niv"` ->
 ///    `NIV11`, `"esv"` -> `ESVUK`, `"amp"` -> `AMPC`, `"nrsv"` -> `NRSVUE`), picking the shortest
 ///    matching abbreviation deterministically.
-/// 3. Normalized full `meta.name` match (so custom/non-English installed translations also match).
+/// 3. If an edition-specific code was requested (`"niv11"`, `"nasb1995"`, `"esvuk"`) and that exact
+///    edition isn't installed, fall back to its base family (`"niv"`, `"nasb"`, `"esv"`).
+/// 4. Normalized full `meta.name` match (so custom/non-English installed translations also match).
 pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str) -> Option<&'a Arc<Entry>> {
     let wanted_trim = wanted.trim();
     if wanted_trim.is_empty() {
         return None;
     }
 
-    // 1. Exact id or abbrev match (case-insensitive).
+    // 1. Exact id or abbrev match (case-insensitive), plus canonical edition aliases.
+    let wanted_lower = wanted_trim.to_ascii_lowercase();
+    let aliases = edition_aliases(&wanted_lower);
     if let Some(entry) = library.entries().iter().find(|e| {
-        e.meta.id.eq_ignore_ascii_case(wanted_trim) || e.meta.abbrev.eq_ignore_ascii_case(wanted_trim)
+        e.meta.id.eq_ignore_ascii_case(wanted_trim)
+            || e.meta.abbrev.eq_ignore_ascii_case(wanted_trim)
+            || aliases.iter().any(|a| {
+                e.meta.id.eq_ignore_ascii_case(a) || e.meta.abbrev.eq_ignore_ascii_case(a)
+            })
     }) {
         return Some(entry);
     }
 
     // 2. Edition-suffixed abbrev match (e.g. NASB -> NASB1995/NASB2020, NIV -> NIV11, ESV -> ESVUK).
-    let wanted_lower = wanted_trim.to_ascii_lowercase();
-    if wanted_lower.len() >= 2 && wanted_lower.chars().all(|c| c.is_ascii_alphanumeric()) {
-        let mut best_edition: Option<(&Arc<Entry>, usize)> = None;
+    let match_edition_prefix = |prefix: &str| -> Option<&'a Arc<Entry>> {
+        if prefix.len() < 2 || !prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let mut best_edition: Option<(&'a Arc<Entry>, usize)> = None;
         for entry in library.entries() {
             let abbrev_lc = entry.meta.abbrev.to_ascii_lowercase();
-            if let Some(suffix) = abbrev_lc.strip_prefix(&wanted_lower)
+            if let Some(suffix) = abbrev_lc.strip_prefix(prefix)
                 && !suffix.is_empty()
             {
                 let valid_edition_suffix = suffix.starts_with(|c: char| {
@@ -1511,18 +1596,38 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
                 }
             }
         }
-        if let Some((entry, _)) = best_edition {
+        best_edition.map(|(entry, _)| entry)
+    };
+
+    if let Some(entry) = match_edition_prefix(&wanted_lower) {
+        return Some(entry);
+    }
+
+    // 3. Edition-specific fallback to base family when exact edition isn't installed.
+    if let Some(base) = edition_base_family(&wanted_lower) {
+        if let Some(entry) = library.entries().iter().find(|e| {
+            e.meta.id.eq_ignore_ascii_case(base) || e.meta.abbrev.eq_ignore_ascii_case(base)
+        }) {
+            return Some(entry);
+        }
+        if let Some(entry) = match_edition_prefix(base) {
             return Some(entry);
         }
     }
 
-    // 3. Normalized full-name match (e.g. "new living" / "louis segond" / "kinyarwanda").
+    // 4. Normalized full-name match (e.g. "new living" / "louis segond" / "kinyarwanda").
     let wanted_norm = normalize_translation_label(wanted_trim);
     if !wanted_norm.is_empty()
-        && let Some(entry) = library
-            .entries()
-            .iter()
-            .find(|e| normalize_translation_label(&e.meta.name) == wanted_norm)
+        && let Some(entry) = library.entries().iter().find(|e| {
+            let entry_norm = normalize_translation_label(&e.meta.name);
+            entry_norm == wanted_norm
+                || entry_norm
+                    .strip_prefix(&wanted_norm)
+                    .is_some_and(|rest| {
+                        let r = rest.trim();
+                        !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+                    })
+        })
     {
         return Some(entry);
     }
