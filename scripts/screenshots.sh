@@ -10,7 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${OUT:-$ROOT/docs/screenshots}"
-BIN="${BIN:-$ROOT/target/release/bible-rs}"
+BIN="${BIN:-$ROOT/target/release/hephzibah-bible}"
 export DISPLAY="${DISPLAY_NUM:-:98}"
 export LIBGL_ALWAYS_SOFTWARE=1
 
@@ -20,10 +20,10 @@ if ! xdpyinfo >/dev/null 2>&1; then
   XVFB_PID=$!
   sleep 1
 fi
-[[ -x "$BIN" ]] || (cd "$ROOT" && cargo build --release -p bible-rs)
+[[ -x "$BIN" ]] || (cd "$ROOT" && cargo build --release -p hephzibah-bible)
 WORK="$(mktemp -d /tmp/bible-rs-shots.XXXXXX)"
 cleanup() {
-  pkill -x bible-rs 2>/dev/null || true
+  pkill -x hephzibah-bible 2>/dev/null || true
   [[ -n "${XVFB_PID:-}" ]] && kill "$XVFB_PID" 2>/dev/null || true
   rm -rf "$WORK"
 }
@@ -63,7 +63,7 @@ prepare() {
 }
 
 launch() {
-  pkill -x bible-rs 2>/dev/null || true
+  pkill -x hephzibah-bible 2>/dev/null || true
   sleep 0.4
   BIBLE_RS_HOME="$APP_HOME" setsid "$BIN" >"$WORK/app.log" 2>&1 </dev/null &
   disown

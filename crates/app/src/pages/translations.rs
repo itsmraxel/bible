@@ -171,20 +171,10 @@ impl State {
         let subtitle = format!("{} installed · {}", entries.len(), parts.join(", "));
         super::title(&painter, p, left, top, "Translations", &subtitle);
         let cy = top + 26.0 + 16.0;
-        let (import, resp) = Button::new(Kind::Primary, "Import…").icon(icons::download).show_right(
+        let (_, resp) = Button::new(Kind::Primary, "Add API Key…").icon(icons::key).show_right(
             ui,
             p,
             right,
-            cy,
-            ui.scope_id().with("import"),
-        );
-        if resp.clicked() {
-            actions.push(Action::ImportTranslation);
-        }
-        let (_, resp) = Button::new(Kind::Secondary, "Add API Key…").icon(icons::key).show_right(
-            ui,
-            p,
-            import.left() - 8.0,
             cy,
             ui.scope_id().with("api-key"),
         );

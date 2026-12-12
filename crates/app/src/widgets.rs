@@ -93,31 +93,6 @@ pub fn toolbar_button(
     resp.on_hover_text(crate::keymap::shown(tooltip).as_ref())
 }
 
-/// A round icon button (28 pt) with a 16 pt glyph in secondary ink, for panels and popovers.
-pub fn icon_button(
-    ui: &mut Ui,
-    p: &Palette,
-    tooltip: &str,
-    on: bool,
-    paint: fn(&Painter, Rect, Color32),
-) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-    if on {
-        ui.painter().circle_filled(rect.center(), 14.0, p.accent_soft);
-    } else if let Some(fill) = hover_fill(ui, &resp, p, false) {
-        ui.painter().circle_filled(rect.center(), 14.0, fill);
-    }
-    let color = if !ui.is_enabled() {
-        p.ink_3
-    } else if on {
-        p.accent
-    } else {
-        p.ink_2
-    };
-    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(metrics::ICON_SM)), color);
-    resp.on_hover_text(crate::keymap::shown(tooltip).as_ref())
-}
-
 /// A capsule of icon buttons separated by hairlines (`dividers`) or not, at `left`.
 /// Returns the capsule's rectangle and each button's response.
 pub struct CapsuleButton<'a> {
@@ -253,12 +228,6 @@ pub fn search_field(
         cleared = cr.clicked();
     }
     (resp, cleared)
-}
-
-/// The disclosure icon for egui combo boxes (instead of egui's triangle).
-pub fn combo_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
-    let r = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
-    crate::icons::chevron_down(ui.painter(), r, visuals.fg_stroke.color.gamma_multiply(0.7));
 }
 
 /// A segmented control; returns the newly selected index if it changed.

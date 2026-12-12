@@ -2,10 +2,10 @@
 //! book and chapter being read are selected, and the keyboard alone can choose a chapter.
 
 use bible_core::books::{BookId, ChapterIdx};
-use bible_rs::actions::Action;
-use bible_rs::book_picker;
-use bible_rs::menu::{ITEM_HEIGHT, PADDING_X, PADDING_Y};
-use bible_rs::theme::{self, Theme, menu as tokens};
+use hephzibah_bible::actions::Action;
+use hephzibah_bible::book_picker;
+use hephzibah_bible::menu::{ITEM_HEIGHT, PADDING_X, PADDING_Y};
+use hephzibah_bible::theme::{self, Theme, menu as tokens};
 use eframe::egui::{self, Key};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};

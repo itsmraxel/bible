@@ -1,25 +1,8 @@
-//! Optional online translations fetched from publishers' own APIs.
+//! Online translations fetched on demand from YouVersion Platform (1,200+ languages).
 //!
-//! Licensed translations (ESV, NLT, NASB, LSB, …) are never bundled. Instead chapters are fetched
-//! on demand by a background worker from an API the publisher provides, shown with the
-//! publisher's attribution, and cached locally only as far as each API's terms allow:
-//!
-//! * **ESV API** (user's free key): at most 500 verses stored and never more than half of any
-//!   book; at most 60 requests a minute (we space requests ≥ 1 s apart).
-//! * **NLT API** (no key needed; an optional free key raises the limits): at most 500 verses
-//!   stored and never a complete book; 50 verses a request and 500 requests a day without a key,
-//!   500 and 5,000 with one; requests ≥ 1 s apart.
-//! * **NET Bible API** (bible.org, no key): the NET's terms set no storage limit; requests ≥ 1 s
-//!   apart.
-//! * **API.Bible** (user's key): fewer than 500 consecutive verses cached, refreshed within 14
-//!   days, and every displayed chapter reported through FUMS (Fair Use Management System).
-//!
-//! The memory cache obeys the same verse limits as the disk cache.
+//! Chapters are fetched on demand by a background worker, shown with the publisher's attribution,
+//! and cached locally within the provider's terms.
 
-pub mod apibible;
-pub mod esv;
-pub mod net;
-pub mod nlt;
 pub mod youversion;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -28,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -49,54 +32,24 @@ pub struct OnlineConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderKind {
-    Esv,
-    ApiBible { bible_id: String },
-    Nlt,
-    Net,
     YouVersion { bible_id: u32 },
 }
 
 impl ProviderKind {
     pub fn secret_name(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "esv-api-key",
-            ProviderKind::ApiBible { .. } => "api-bible-key",
-            ProviderKind::Nlt => "nlt-api-key",
-            ProviderKind::Net => "net-api-key",
-            ProviderKind::YouVersion { .. } => "youversion-api-key",
-        }
+        "youversion-api-key"
     }
 
-    /// The server chapters come from, as shown to the reader.
     pub fn host(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "api.esv.org",
-            ProviderKind::ApiBible { .. } => "api.scripture.api.bible",
-            ProviderKind::Nlt => "api.nlt.to",
-            ProviderKind::Net => "labs.bible.org",
-            ProviderKind::YouVersion { .. } => "api.youversion.com",
-        }
+        "api.youversion.com"
     }
 
     pub fn label(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "ESV API (Crossway)",
-            ProviderKind::ApiBible { .. } => "API.Bible",
-            ProviderKind::Nlt => "NLT API (Tyndale)",
-            ProviderKind::Net => "NET Bible API (bible.org)",
-            ProviderKind::YouVersion { .. } => "YouVersion Platform",
-        }
+        "YouVersion Platform"
     }
 
-    /// The site the attribution under the text links to, as each provider's terms ask.
     pub fn website(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "https://www.esv.org",
-            ProviderKind::ApiBible { .. } => "https://api.bible",
-            ProviderKind::Nlt => "https://www.newlivingtranslation.com",
-            ProviderKind::Net => "http://netbible.org",
-            ProviderKind::YouVersion { .. } => youversion::WEBSITE,
-        }
+        youversion::WEBSITE
     }
 }
 
@@ -197,18 +150,8 @@ impl OnlineTranslation {
             copyright: config.copyright.clone(),
             source: config.provider.label().into(),
             origin: Origin::Online {
-                provider: match &config.provider {
-                    ProviderKind::Esv => "esv".into(),
-                    ProviderKind::ApiBible { .. } => "api.bible".into(),
-                    ProviderKind::Nlt => "nlt".into(),
-                    ProviderKind::Net => "net".into(),
-                    ProviderKind::YouVersion { .. } => "youversion".into(),
-                },
+                provider: "youversion".into(),
                 remote_id: match &config.provider {
-                    ProviderKind::Esv => "ESV".into(),
-                    ProviderKind::ApiBible { bible_id } => bible_id.clone(),
-                    ProviderKind::Nlt => "NLT".into(),
-                    ProviderKind::Net => "NET".into(),
                     ProviderKind::YouVersion { bible_id } => bible_id.to_string(),
                 },
             },
@@ -247,16 +190,9 @@ impl OnlineTranslation {
         s.copyright.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| self.config.copyright.clone())
     }
 
-    /// The attribution shown under each chapter: the copyright notice, and for API.Bible the
-    /// citation its free plan asks for.
+    /// The attribution shown under each chapter.
     pub fn notice(&self) -> String {
-        let copyright = self.copyright();
-        match self.config.provider {
-            ProviderKind::ApiBible { .. } => {
-                format!("{copyright} Provided by API.Bible (api.bible).").trim().to_string()
-            }
-            _ => copyright,
-        }
+        self.copyright()
     }
 
     pub fn has_key(&self) -> bool {
@@ -640,23 +576,6 @@ fn read_count(p: &Path) -> Option<(i64, u32)> {
     Some((day.parse().ok()?, n.parse().ok()?))
 }
 
-/// Reads a response body as text, turning HTTP errors into readable messages.
-pub(crate) fn read_body(
-    resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    what: &str,
-) -> Result<String> {
-    let mut resp = resp.with_context(|| format!("{what}: network error"))?;
-    let status = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().unwrap_or_default();
-    match status {
-        200..=299 => Ok(body),
-        401 | 403 => anyhow::bail!("{what}: the API key was rejected (HTTP {status})"),
-        404 => anyhow::bail!("{what}: not found (HTTP 404)"),
-        429 => anyhow::bail!("{what}: rate limit reached; try again later (HTTP 429)"),
-        _ => anyhow::bail!("{what}: HTTP {status}: {}", body.chars().take(200).collect::<String>()),
-    }
-}
-
 /// Random anonymous identifier (FUMS device/session ids).
 pub fn random_id() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -871,7 +790,7 @@ pub(crate) mod tests {
             id: "nlt".into(),
             abbrev: "NLT".into(),
             name: "New Living Translation".into(),
-            provider: ProviderKind::Nlt,
+            provider: ProviderKind::YouVersion { bible_id: 116 },
             copyright: "Default NLT Notice".into(),
         };
         let ot = OnlineTranslation::new(
@@ -921,7 +840,7 @@ pub(crate) mod tests {
                 id: "nlt".into(),
                 abbrev: "NLT".into(),
                 name: "New Living Translation".into(),
-                provider: ProviderKind::Nlt,
+                provider: ProviderKind::YouVersion { bible_id: 116 },
                 copyright: "Default NLT Notice".into(),
             },
             Arc::new(StubSource { policy: pol, red_letters: true }),

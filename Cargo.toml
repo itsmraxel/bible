@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/app", "crates/ffi", "crates/web", "xtask"]
-default-members = ["crates/core", "crates/app", "crates/ffi"]
+members = ["crates/core", "crates/app", "xtask"]
+default-members = ["crates/core", "crates/app"]
 
 [workspace.package]
 version = "0.2.0"
@@ -9,12 +9,10 @@ edition = "2024"
 # egui 0.37's minimum (the core crate's file locking needs 1.89).
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/michaelshimeles/bible"
 
 [workspace.dependencies]
 bible-core = { path = "crates/core", default-features = false }
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 memchr = "2"
@@ -31,13 +29,10 @@ panic = "abort"
 inherits = "release"
 strip = false
 
-# The web reader's WebAssembly (scripts/build-web.sh): whole-program optimization makes the module
-# the browser downloads smaller, at no cost in speed.
-[profile.wasm]
-inherits = "release"
-lto = "fat"
-codegen-units = 1
-
-
 [profile.dev.package."*"]
+opt-level = 2
+
+# Optimize bible-core in dev builds too so `cargo run` stays fast for text layout, Bible search,
+# and live speech matching without slowing down UI recompiles.
+[profile.dev.package.bible-core]
 opt-level = 2

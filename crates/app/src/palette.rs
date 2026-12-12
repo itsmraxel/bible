@@ -101,7 +101,6 @@ fn command_list(settings: &Settings) -> Vec<(&'static str, IconFn, Vec<&'static 
         ("Toggle sidebar", icons::sidebar, vec!["⌘", "B"], Action::ToggleSidebar),
         ("Export notes as Markdown…", icons::note, vec!["⌘", "E"], Action::Export(ExportKind::Markdown)),
         ("Export notes as JSON…", icons::note, vec!["⇧", "⌘", "E"], Action::Export(ExportKind::Json)),
-        ("Import a translation…", icons::book, vec!["⌘", "I"], Action::ImportTranslation),
         (
             "Manage translations & API keys",
             icons::book,

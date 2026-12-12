@@ -58,8 +58,6 @@ pub struct Settings {
     pub shortcuts: std::collections::BTreeMap<String, String>,
     /// The share sheet's style and options, as last used.
     pub share: crate::share_sheet::ShareOptions,
-    /// Remind about the day's plan reading at 7:00 while the app is open.
-    pub plan_reminder: bool,
     /// The first-launch screens are done. Settings saved before they existed count as done.
     #[serde(default = "yes")]
     pub onboarded: bool,
@@ -67,8 +65,6 @@ pub struct Settings {
     pub pinned_books: Vec<u8>,
     /// The sidebar's books in their testaments, or in the canon's sections.
     pub book_grouping: BookGrouping,
-    /// Data → Study Library (beta): the folder the study syncs with, if any.
-    pub study_library: Option<String>,
     /// Presentation Mode: local ONNX speech recognition model & preferences.
     pub stt_model: crate::stt::models::SttModelId,
     #[serde(default)]
@@ -80,9 +76,9 @@ pub struct Settings {
     pub stt_auto_advance: bool,
     #[serde(default)]
     pub stt_paraphrase_mode: crate::presenter::ParaphraseMode,
-    /// Remember whether Presentation Mode prefers Dual-Screen Operator + Projector (`true`)
-    /// or Single Screen (`false`).
-    #[serde(default)]
+    /// Remember whether Presentation Mode opens the Operator Desk + chromeless Projector Window
+    /// (`true`, default) or Single-Screen fullscreen stage (`false`).
+    #[serde(default = "yes")]
     pub presenter_projector_mode: bool,
     /// Persisted Presentation Mode stage colour theme.
     #[serde(default)]
@@ -90,40 +86,9 @@ pub struct Settings {
     /// Persisted Presentation Mode previous/next wheel context toggle.
     #[serde(default = "yes")]
     pub presenter_show_next_preview: bool,
-    /// Hide the floating top control bar and stage overlays in Single-Screen fullscreen presentation
-    /// (ideal when screen-sharing on calls; press `H` to reveal controls on demand).
-    #[serde(default = "yes")]
-    pub presenter_clean_stage: bool,
-    /// Persisted pinned Main Sermon Text in Presentation Mode.
-    #[serde(default)]
-    pub presenter_main_text: Option<SavedVerse>,
-    /// Persisted Service Playlist / Sermon Passages queue in Presentation Mode.
-    #[serde(default)]
-    pub presenter_service_queue: Vec<SavedVerse>,
     /// Automatically launch staged clean offline transcription after stopping a sermon recording.
     #[serde(default)]
     pub sermon_auto_clean_transcribe: bool,
-}
-
-/// Serde-friendly persisted verse reference `(book, chapter, verse)` for Presentation Mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedVerse {
-    pub book: u8,
-    pub chapter: u8,
-    pub verse: u8,
-}
-
-impl From<VerseRef> for SavedVerse {
-    fn from(v: VerseRef) -> Self {
-        Self { book: v.book.0, chapter: v.chapter, verse: v.verse }
-    }
-}
-
-impl SavedVerse {
-    pub fn to_verse_ref(self) -> Option<VerseRef> {
-        let ch = ChapterIdx::new(BookId(self.book), self.chapter)?;
-        Some(VerseRef::new(ch.book(), ch.chapter(), self.verse.max(1)))
-    }
 }
 
 fn yes() -> bool {
@@ -145,7 +110,6 @@ impl Default for Settings {
             chapter: ChapterIdx::new(BookId(42), 1).unwrap().0,
             verse: 1,
             whole_words: false,
-            plan_reminder: false,
             accent: theme::Accent::Ink,
             toolbar_translation: true,
             sidebar_attached: false,
@@ -160,19 +124,15 @@ impl Default for Settings {
             onboarded: false,
             pinned_books: Vec::new(),
             book_grouping: BookGrouping::Testament,
-            study_library: None,
-            stt_model: crate::stt::models::SttModelId::ParakeetV3Int8,
+            stt_model: crate::stt::hardware::recommended_model(),
             stt_source_mode: crate::stt::audio::AudioSourceMode::Microphone,
             stt_device: None,
             stt_auto_jump: true,
             stt_auto_advance: true,
-            stt_paraphrase_mode: crate::presenter::ParaphraseMode::AutoSmart,
-            presenter_projector_mode: false,
+            stt_paraphrase_mode: crate::presenter::ParaphraseMode::ConfirmOnly,
+            presenter_projector_mode: true,
             presenter_stage_theme: crate::presenter::StageTheme::PureBlack,
             presenter_show_next_preview: true,
-            presenter_clean_stage: true,
-            presenter_main_text: None,
-            presenter_service_queue: Vec::new(),
             sermon_auto_clean_transcribe: false,
         }
     }
@@ -244,32 +204,6 @@ pub fn initialize(data_dir: PathBuf, notify: Arc<dyn Fn() + Send + Sync>) -> Res
     Ok(Init { data_dir, study, library, settings, elapsed: t.elapsed() })
 }
 
-/// iCloud Drive's folder on this Mac, when there is one: where the folder picker starts.
-fn icloud_drive() -> Option<PathBuf> {
-    let dir = dirs::home_dir()?.join("Library/Mobile Documents/com~apple~CloudDocs");
-    dir.is_dir().then_some(dir)
-}
-
-/// The study library folder for a folder the reader picked: that folder when it's empty or
-/// already a library, else a `Bible Study Library` folder made in it. Never the app's own
-/// data folder (that holds the SQLite file, which isn't synced as a file).
-pub fn study_library_in(picked: &std::path::Path, data_dir: &std::path::Path) -> Result<PathBuf> {
-    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let (picked_c, data_c) = (canon(picked), canon(data_dir));
-    if picked_c.starts_with(&data_c) || data_c.starts_with(&picked_c) {
-        anyhow::bail!("Choose a folder outside the app's own data folder");
-    }
-    let is_library = picked.join("library.json").is_file();
-    let empty =
-        std::fs::read_dir(picked)?.flatten().all(|e| e.file_name().to_string_lossy().starts_with('.'));
-    if is_library || empty {
-        return Ok(picked.to_path_buf());
-    }
-    let inner = picked.join("Bible Study Library");
-    std::fs::create_dir_all(&inner)?;
-    Ok(inner)
-}
-
 /// Back/forward navigation history.
 #[derive(Default)]
 pub struct History {
@@ -314,7 +248,6 @@ impl History {
 }
 
 pub enum TaskResult {
-    Bibles(Result<Vec<bible_core::online::apibible::RemoteBible>, String>),
     YouVersionBibles(Result<Vec<bible_core::online::youversion::YouVersionBible>, String>),
 }
 
@@ -406,8 +339,6 @@ pub struct BibleApp {
     compare: Option<crate::compare_popover::ComparePopover>,
     /// Sharing the selected verses as an image or text (frame 22).
     share_sheet: Option<crate::share_sheet::ShareSheet>,
-    /// Importing a translation (frames 13–15).
-    import_sheet: Option<crate::import_sheet::ImportSheet>,
     /// Focus mode (frame 30): full screen, the chrome hidden, larger type.
     focus: bool,
     /// Presentation / Projection mode with faded next-verse preview.
@@ -421,17 +352,10 @@ pub struct BibleApp {
     focus_reveal: bool,
     /// When an automatic backup was last considered (egui time).
     backup_checked: Option<f64>,
-    /// Syncing with the study library folder, when one is set.
-    study_sync: crate::study_sync::StudySync,
-    /// The last note save for each verse, so open editors can tell success from a later remote edit.
+    /// The last note save for each verse.
     note_saves: HashMap<VerseRef, crate::pages::NoteSaveResult>,
-    /// The day the plan reminder last showed.
-    reminded: Option<i64>,
     /// The page in the main area (the reader unless a library or study page is open).
     pub pages: crate::pages::Pages,
-    /// The Ark page's webview, and the area it covers this frame (under the toolbar).
-    pub object_view: crate::webview::ObjectView,
-    object_rect: Option<egui::Rect>,
     /// `BIBLE_RS_DEMO`: steps that put the window into a given state (screenshots), one per frame.
     demo: std::collections::VecDeque<String>,
     chrome: Chrome,
@@ -551,21 +475,16 @@ impl BibleApp {
             verse_menu: None,
             note_popover: None,
             onboarding,
-            import_sheet: None,
             share_sheet: None,
             compare: None,
-            reminded: None,
             focus: false,
             presenter: crate::presenter::Presenter::from_settings(&settings),
             hidden_paint_requested: false,
             stt: crate::stt::SttController::default(),
             focus_reveal: false,
             backup_checked: None,
-            study_sync: Default::default(),
             note_saves: HashMap::new(),
             pages: Default::default(),
-            object_view: Default::default(),
-            object_rect: None,
             demo: std::env::var("BIBLE_RS_DEMO")
                 .map(|s| s.split(';').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
                 .unwrap_or_default(),
@@ -646,11 +565,6 @@ impl BibleApp {
         }
         while let Ok(r) = self.task_rx.try_recv() {
             match r {
-                TaskResult::Bibles(r) => {
-                    if let Some(s) = &mut self.settings_ui {
-                        s.bibles_loaded(r);
-                    }
-                }
                 TaskResult::YouVersionBibles(r) => {
                     if let Some(s) = &mut self.settings_ui {
                         s.youversion_bibles_loaded(r);
@@ -709,7 +623,6 @@ impl BibleApp {
             key(cmd, Key::T, Action::TextFormat);
             key(cmd, Key::D, Action::ToggleBookmark);
             key(cmd, Key::E, Action::Export(ExportKind::Markdown));
-            key(cmd, Key::I, Action::ImportTranslation);
             for (n, k) in [
                 Key::Num1,
                 Key::Num2,
@@ -1108,9 +1021,6 @@ impl BibleApp {
             Action::ToggleRedLetters => self.settings.typo.red_letters = !self.settings.typo.red_letters,
             Action::Export(kind) => self.export(ctx, kind),
             Action::ImportStudy => self.import_study(ctx),
-            Action::ImportTranslation => {
-                self.import_sheet = Some(crate::import_sheet::ImportSheet::new());
-            }
             Action::RemoveTranslation(id) => match self.library.remove(&id) {
                 Ok(()) => {
                     if self.settings.translation == id {
@@ -1143,42 +1053,6 @@ impl BibleApp {
                 };
                 self.note_saves.insert(v, crate::pages::NoteSaveResult { body, ok });
             }
-            Action::StartPlan(id) => {
-                let today = crate::time::day_start(bible_core::study::now());
-                if let Err(e) = self.study.start_plan(&id, today) {
-                    self.toast(ctx, format!("{e:#}"));
-                }
-            }
-            Action::StopPlan(id) => {
-                if let Err(e) = self.study.stop_plan(&id) {
-                    self.toast(ctx, format!("{e:#}"));
-                }
-            }
-            Action::SaveCustomPlan(plan) => {
-                let title = plan.title.clone();
-                match self.study.save_custom_plan(plan.clone()) {
-                    Ok(()) => self.toast(ctx, format!("Saved {title}")),
-                    Err(e) => {
-                        self.pages.plans.restore_editor(plan);
-                        self.toast(ctx, format!("{e:#}"));
-                    }
-                }
-            }
-            Action::DeleteCustomPlan(id) => {
-                if let Err(e) = self.study.delete_custom_plan(&id) {
-                    self.toast(ctx, format!("{e:#}"));
-                }
-            }
-            Action::DuplicateCustomPlan(id) => match self.study.duplicate_custom_plan(&id) {
-                Ok(copy) => self.toast(ctx, format!("Copied “{}”", copy.title)),
-                Err(e) => self.toast(ctx, format!("{e:#}")),
-            },
-            Action::SetPlanRead { plan, day, passage, read } => {
-                if let Err(e) = self.study.set_plan_read(&plan, day, passage, read) {
-                    self.toast(ctx, format!("{e:#}"));
-                }
-            }
-            Action::SetPlanReminder(on) => self.settings.plan_reminder = on,
             Action::EraseStudy => {
                 // A backup first, so it can be undone.
                 match self
@@ -1194,21 +1068,6 @@ impl BibleApp {
                 }
             }
             Action::RevealDataDir => reveal(&self.data_dir),
-            Action::ChooseStudyLibrary => self.choose_study_library(ctx),
-            Action::StopStudyLibrary => {
-                self.settings.study_library = None;
-                self.toast(ctx, "Stopped syncing. Your study stays here, and in the folder.");
-            }
-            Action::SyncStudyLibrary => self.study_sync.sync_soon(),
-            Action::UseConflict(v, stamp) => match self.study.use_conflict(v, &stamp) {
-                Ok(_) => self.reader.invalidate(),
-                Err(e) => self.toast(ctx, format!("Couldn't use that version: {e:#}")),
-            },
-            Action::DismissConflict(v, stamp) => {
-                if let Err(e) = self.study.dismiss_conflict(v, &stamp) {
-                    self.toast(ctx, format!("Couldn't dismiss it: {e:#}"));
-                }
-            }
             Action::TextFormat => egui::Popup::open_id(ctx, Id::unique(TEXT_POPUP)),
             Action::ToggleFocus => {
                 self.focus = !self.focus;
@@ -1363,73 +1222,9 @@ impl BibleApp {
                 }
             }
             "pick" => self.pages.translations.selected = Some(arg.to_string()),
-            "plans-tab" => self.pages.plans.set_tab(arg),
-            "plan-new" => self.pages.plans.open_new_plan(),
-            // `custom-plan:<title>|<source>` or `title|description|source`.
-            "custom-plan" => {
-                let parts: Vec<&str> = arg.split('|').collect();
-                let (title, description, source) = match parts.as_slice() {
-                    [title, source] => (*title, "", *source),
-                    [title, description, source, ..] => (*title, *description, *source),
-                    _ => ("", "", ""),
-                };
-                match bible_core::plans::parse_passages(source) {
-                    Ok(passages) => match bible_core::plans::schedule(
-                        &passages,
-                        bible_core::plans::Pace::ChaptersPerDay(1),
-                    ) {
-                        Ok(days) => {
-                            let plan = bible_core::plans::CustomPlan {
-                                id: String::new(),
-                                title: title.trim().into(),
-                                description: description.trim().into(),
-                                days,
-                                created: 0,
-                            };
-                            if let Err(e) = self.study.save_custom_plan(plan) {
-                                eprintln!("BIBLE_RS_DEMO custom-plan: {e:#}");
-                            } else {
-                                self.pages.plans.set_tab("mine");
-                            }
-                        }
-                        Err(e) => eprintln!("BIBLE_RS_DEMO custom-plan: {e}"),
-                    },
-                    Err(e) => eprintln!("BIBLE_RS_DEMO custom-plan: {e}"),
-                }
-            }
-            // `plan-day:<plan>@<day>`: a plan's day view.
-            "plan-day" => {
-                let (id, day) = arg.split_once('@').unwrap_or((arg, "1"));
-                self.pages.plans.open = Some((id.to_string(), day.parse().unwrap_or(1)));
-            }
             "note-select" => {
                 if let Some(r) = bible_core::reference::parse(arg) {
                     self.pages.notes.select(r.verse_ref());
-                }
-            }
-            // `import`, `import:<path>`, then `import-progress:<books>` or
-            // `import-review:<error>|<key tried>` (empty error: import the file for real).
-            "import" => {
-                self.import_sheet = Some(if arg.is_empty() {
-                    crate::import_sheet::ImportSheet::new()
-                } else {
-                    crate::import_sheet::ImportSheet::with_path(arg.into())
-                });
-            }
-            "import-drag" => {
-                if let Some(s) = &mut self.import_sheet {
-                    s.demo_drag = true;
-                }
-            }
-            "import-progress" => {
-                if let Some(s) = &mut self.import_sheet {
-                    s.demo_converting(arg.parse().unwrap_or(47));
-                }
-            }
-            "import-review" => {
-                if let Some(s) = &mut self.import_sheet {
-                    let (err, key) = arg.split_once('|').unwrap_or((arg, ""));
-                    s.demo_review(Some(err).filter(|e| !e.is_empty()), Some(key).filter(|k| !k.is_empty()));
                 }
             }
             "onboarding" => {
@@ -1492,10 +1287,6 @@ impl BibleApp {
             "op-tab" => {
                 self.presenter.set_operator_tab(arg);
             }
-            "service-queue" => {
-                self.presenter.add_service_passages(arg);
-                self.presenter.sync_to_settings(&mut self.settings);
-            }
             "stt-error" => {
                 self.stt.status = crate::stt::engine::SttStatus::Error(arg.to_string());
             }
@@ -1528,21 +1319,6 @@ impl BibleApp {
                 self.pages.sermons.selected = Some(s1);
             }
             _ => eprintln!("BIBLE_RS_DEMO: unknown step {step:?}"),
-        }
-    }
-
-    /// Adds an import to the library, reads it, and selects it on the library page.
-    fn install_import(&mut self, ctx: &egui::Context, imported: bible_core::import::Imported) {
-        let name = imported.translation.meta.name.clone();
-        let verses = imported.translation.verse_count();
-        match self.library.install(imported) {
-            Ok(id) => {
-                self.toast(ctx, format!("Imported {name} ({verses} verses)"));
-                self.pages.translations.selected = Some(id.clone());
-                self.settings.translation = id;
-                self.reader.invalidate();
-            }
-            Err(e) => self.toast(ctx, format!("Couldn't save the import: {e:#}")),
         }
     }
 
@@ -1623,44 +1399,6 @@ impl BibleApp {
         }
     }
 
-    /// Study Library (beta): asks for the folder to keep the study in. A folder with other things
-    /// in it gets a `Bible Study Library` folder of its own inside.
-    fn choose_study_library(&mut self, ctx: &egui::Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose a folder for your study library");
-        if let Some(dir) = icloud_drive() {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(picked) = dialog.pick_folder() else { return };
-        match study_library_in(&picked, &self.data_dir) {
-            Ok(folder) => {
-                self.settings.study_library = Some(folder.to_string_lossy().into_owned());
-                self.study_sync.sync_soon();
-                self.toast(ctx, format!("Syncing your study with {}", folder.display()));
-            }
-            Err(e) => self.toast(ctx, format!("{e:#}")),
-        }
-    }
-
-    /// Syncs with the study library folder when it's due, and shows what came in.
-    fn sync_study_library(&mut self, ctx: &egui::Context) {
-        if self.startup.frames < 10 {
-            return;
-        }
-        let folder = self.settings.study_library.clone();
-        let Some(report) = self.study_sync.tick(ctx, folder.as_deref(), &mut self.study) else { return };
-        if report.merged.changed() > 0 {
-            self.reader.invalidate();
-        }
-        if report.merged.conflicts > 0 {
-            let n = report.merged.conflicts;
-            let what = if n == 1 { "A note was" } else { "Notes were" };
-            self.toast(
-                ctx,
-                format!("{what} edited on two devices. Both versions are kept in Settings › Data."),
-            );
-        }
-    }
-
     fn import_study(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new().add_filter("Bible export", &["json"]).pick_file() else {
             return;
@@ -1671,34 +1409,6 @@ impl BibleApp {
         match r {
             Ok((h, n, b)) => self.toast(ctx, format!("Imported {h} highlights, {n} notes, {b} bookmarks")),
             Err(e) => self.toast(ctx, format!("Import failed: {e:#}")),
-        }
-    }
-
-    /// Saves settings (including the reading position) when they change, at most every 1.5 s
-    /// so scrolling never waits on the database.
-    /// The daily plan reminder: once a day from 7:00, while a plan has today's reading to do.
-    fn plan_reminder(&mut self, ctx: &egui::Context) {
-        if !self.settings.plan_reminder || self.startup.frames < 3 {
-            return;
-        }
-        let now = bible_core::study::now();
-        let today = crate::time::day_start(now);
-        if self.reminded == Some(today) || now - today < 7 * 3600 {
-            return;
-        }
-        self.reminded = Some(today);
-        let due = self.study.plans().into_iter().filter(|p| p.finished.is_none()).find_map(|p| {
-            let plan = self.study.resolve_plan(&p.id)?;
-            let day = ((today - p.started) / 86_400 + 1) as usize;
-            let reads = self.study.plan_reads(&p.id);
-            let todo = (0..plan.day(day).len()).any(|i| !reads.contains(&(day as u16, i as u8)));
-            todo.then(|| {
-                let name = |b: bible_core::BookId| b.ref_name().to_string();
-                format!("Today's reading: {}", bible_core::plans::label(plan.day(day), name))
-            })
-        });
-        if let Some(msg) = due {
-            self.toast(ctx, msg);
         }
     }
 
@@ -1811,12 +1521,7 @@ impl BibleApp {
         }
         items.push(nav_rect);
 
-        // On a page: a wider field that filters it, and nothing else (the Ark has nothing to filter).
-        if self.pages.page == crate::pages::Page::Ark {
-            #[cfg(target_os = "macos")]
-            self.toolbar_items.extend(items);
-            return;
-        }
+        // On a page: a wider field that filters it, and nothing else.
         if !self.pages.reader() {
             let w = PAGE_SEARCH_WIDTH;
             let search = egui::Rect::from_min_size(
@@ -2341,58 +2046,6 @@ impl BibleApp {
         }
     }
 
-    /// Places the Ark page's webview over its page, or closes it once another page is open, and
-    /// turns what the page asks for into actions.
-    fn object_view(&mut self, ctx: &egui::Context, frame: &eframe::Frame, actions: &mut Vec<Action>) {
-        let Some(rect) = self.object_rect.take().filter(|_| crate::webview::AVAILABLE) else {
-            self.object_view.close();
-            return;
-        };
-        // egui draws everything in one layer under the native view, so anything it shows over the
-        // page (the palette, a sheet, a menu) needs the view out of the way. Tooltips and toasts
-        // are left under it rather than make the page blink.
-        let over_page = ctx.memory(|m| {
-            m.areas().visible_layer_ids().into_iter().any(|layer| {
-                !matches!(layer.order, egui::Order::Background | egui::Order::Tooltip)
-                    && m.area_rect(layer.id).is_some_and(|r| r.intersects(rect))
-            })
-        });
-        let covered = over_page
-            || self.palette.is_some()
-            || self.shortcuts_open
-            || self.import_sheet.is_some()
-            || self.share_sheet.is_some()
-            || crate::updater::sheet_open();
-        self.object_view.show(
-            frame,
-            ctx,
-            crate::objects::ark(),
-            rect,
-            covered,
-            self.settings.theme,
-            &self.settings.translation,
-            &self.library,
-        );
-        if !covered && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            actions.push(Action::Back);
-        }
-        for m in self.object_view.messages() {
-            match m {
-                crate::webview::Message::Read(v) => {
-                    actions.push(Action::Jump { chapter: v.chapter_idx(), verse: Some(v.verse), flash: true })
-                }
-                crate::webview::Message::Close => actions.push(Action::Back),
-                crate::webview::Message::Ready => {
-                    if let Some(t) = self.object_view.first_draw
-                        && std::env::var_os("BIBLE_RS_TRACE_WEBVIEW").is_some()
-                    {
-                        eprintln!("webview: first draw {:.0} ms", t.as_secs_f64() * 1000.0);
-                    }
-                }
-            }
-        }
-    }
-
     /// Toasts at the bottom centre of the main area, 24 pt above the window edge: inverse
     /// capsules 40 high (design notes §7). Messages go after 4 s, fading out over the last
     /// 0.2 s while the ones above slide down into place; the error toast of a chapter that can't
@@ -2878,7 +2531,7 @@ impl eframe::App for BibleApp {
         if let Some(onboarding) = &mut self.onboarding {
             let done = egui::CentralPanel::default()
                 .frame(Frame::NONE)
-                .show(ui, |ui| onboarding.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions))
+                .show(ui, |ui| onboarding.show(ui, &self.library, &mut self.settings, &mut actions))
                 .inner;
             if done {
                 self.onboarding = None;
@@ -2890,6 +2543,7 @@ impl eframe::App for BibleApp {
         }
         if self.presenter.active {
             let was_active = self.presenter.active;
+            self.presenter.set_online_gen(self.online_gen.load(Ordering::Relaxed));
             egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 self.presenter.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions);
             });
@@ -2905,7 +2559,10 @@ impl eframe::App for BibleApp {
         // Keep standalone sermon recording, staged batch transcription, model downloads, and
         // Settings audio checks polling smoothly outside Presentation Mode.
         if self.stt.needs_background_poll() {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            let busy = self.stt.download.is_some()
+                || self.stt.batch_progress().is_some()
+                || (self.stt.is_active() && self.stt.vad_speaking);
+            ctx.request_repaint_after(Duration::from_millis(if busy { 80 } else { 200 }));
         }
         // The sidebar slides in from the window's edge at its full width, so nothing in it is laid
         // out again, while the main area beside it narrows; a spring drives both.
@@ -3008,12 +2665,6 @@ impl eframe::App for BibleApp {
                         note_saves: &self.note_saves,
                     };
                     self.pages.show(ui, full, &env, &mut actions);
-                }
-                if self.pages.page == crate::pages::Page::Ark {
-                    self.object_rect = Some(egui::Rect::from_min_max(
-                        egui::pos2(full.left(), full.top() + self.chrome.height),
-                        full.max,
-                    ));
                 }
                 let material = ctx.animate_bool_with_time(
                     Id::unique("toolbar-material"),
@@ -3176,9 +2827,7 @@ impl eframe::App for BibleApp {
             }
         }
         if let Some(s) = &mut self.settings_ui {
-            s.sync = self.study_sync.view();
             let tx = self.task_tx.clone();
-            let mut import: Option<(PathBuf, Option<String>)> = None;
             let open = s.show(
                 &ctx,
                 &mut self.library,
@@ -3187,34 +2836,9 @@ impl eframe::App for BibleApp {
                 &mut self.stt,
                 &mut actions,
                 &tx,
-                &mut import,
             );
-            if let Some((path, key)) = import {
-                let mut sheet = crate::import_sheet::ImportSheet::with_path(path);
-                sheet.set_key(key.unwrap_or_default());
-                self.import_sheet = Some(sheet);
-            }
             if !open {
                 self.settings_ui = None;
-            }
-        }
-        // A file dragged onto the window opens the import sheet, whose drop zone takes it.
-        if self.import_sheet.is_none() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            self.import_sheet = Some(crate::import_sheet::ImportSheet::new());
-        }
-        if self.import_sheet.is_none()
-            && let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
-        {
-            self.import_sheet = Some(crate::import_sheet::ImportSheet::with_path(path));
-        }
-        if let Some(sheet) = &mut self.import_sheet {
-            match sheet.show(&ctx, p) {
-                crate::import_sheet::Outcome::Open => {}
-                crate::import_sheet::Outcome::Close => self.import_sheet = None,
-                crate::import_sheet::Outcome::Install(imported) => {
-                    self.import_sheet = None;
-                    self.install_import(&ctx, *imported);
-                }
             }
         }
         if let Some(sheet) = &mut self.share_sheet {
@@ -3239,11 +2863,8 @@ impl eframe::App for BibleApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.shortcuts_help(&ctx, &mut actions);
-        self.plan_reminder(&ctx);
         self.auto_backup(&ctx);
-        self.sync_study_library(&ctx);
         self.toasts(&ctx);
-        self.object_view(&ctx, frame, &mut actions);
         self.end_frame(&ctx, frame, frame_start, actions);
     }
 

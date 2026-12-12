@@ -9,11 +9,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${BIN:-$ROOT/target/release/bible-rs}"
+BIN="${BIN:-$ROOT/target/release/hephzibah-bible}"
 FLOOR="$ROOT/target/release/examples/startup_floor"
 RUNS="${RUNS:-10}"
-[[ -x "$BIN" ]] || (cd "$ROOT" && cargo build --release -p bible-rs)
-[[ -x "$FLOOR" ]] || (cd "$ROOT" && cargo build --release -p bible-rs --example startup_floor)
+[[ -x "$BIN" ]] || (cd "$ROOT" && cargo build --release -p hephzibah-bible)
+[[ -x "$FLOOR" ]] || (cd "$ROOT" && cargo build --release -p hephzibah-bible --example startup_floor)
 if [[ "$(uname -s)" == "Linux" ]]; then
   export DISPLAY="${DISPLAY:-:98}"
   export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"

@@ -53,24 +53,20 @@ cd "$ROOT"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 MIN_MACOS=11.0
-APP="dist/Bible.app"
-BIN="$APP/Contents/MacOS/Bible"
-NAME="bible-rs-${VERSION}-universal"
+APP="dist/Hephzibah Bible.app"
+BIN="$APP/Contents/MacOS/Hephzibah Bible"
+NAME="hephzibah-bible-${VERSION}-universal"
 DMG="dist/$NAME.dmg"
-# The website's download buttons link to releases/latest/download/bible-rs-universal.dmg,
-# so every release needs this unversioned copy too.
-LATEST_DMG="dist/bible-rs-universal.dmg"
+LATEST_DMG="dist/hephzibah-bible-universal.dmg"
 ZIP="dist/$NAME.zip"
-SUMS="dist/bible-rs-${VERSION}-SHA256SUMS.txt"
-# Installed copies read releases/latest/download/appcast.xml (SUFeedURL), which points them at
-# this release's zip.
+SUMS="dist/hephzibah-bible-${VERSION}-SHA256SUMS.txt"
 APPCAST="dist/appcast.xml"
-REPO_URL="https://github.com/michaelshimeles/bible"
-SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-bible-rs}"
-SPARKLE_PUBLIC_KEY="$(sed -n 's/^SPARKLE_PUBLIC_KEY="\(.*\)"$/\1/p' scripts/bundle-macos.sh)"
-SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Fabrika LLC (5S3KCRYBD2)}"
+REPO_URL="https://github.com/itsmraxel/bible"
+SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-hephzibah-bible}"
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-}"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 TEAM_ID="$(sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p' <<<"$SIGN_IDENTITY")"
-NOTARY_PROFILE="${NOTARY_PROFILE:-bible-notary}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-hephzibah-notary}"
 TMP="$(cd "$(mktemp -d)" && pwd -P)" # /private/var/…, the path `mount` reports
 MOUNT="$TMP/dmg"
 cleanup() {
@@ -87,7 +83,7 @@ if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then NOTARY_AUTH+=(--keychain "$NOTARY_KEYCH
 
 # --- Preflight: everything that can fail before a two-minute build -------------------------
 
-step "Preflight (bible-rs $VERSION)"
+step "Preflight (hephzibah-bible $VERSION)"
 if [[ -n "$(git status --porcelain 2>/dev/null)" && "${ALLOW_DIRTY:-0}" != "1" ]]; then
   die "the working tree has uncommitted changes; commit them first (or set ALLOW_DIRTY=1)"
 fi
@@ -95,6 +91,8 @@ command -v xcrun >/dev/null || die "the Xcode command line tools are missing (xc
 command -v rustup >/dev/null || die "rustup is missing (https://rustup.rs)"
 
 if [[ "$ADHOC" == "0" ]]; then
+  [[ -n "$SIGN_IDENTITY" ]] ||
+    die "SIGN_IDENTITY is not set. Pass --ad-hoc (or run scripts/package-macos-unsigned.sh) when building without a paid Apple Developer ID."
   # Captured first: under pipefail, `grep -q` exiting early could fail the pipeline with SIGPIPE.
   identities="$(security find-identity -v -p codesigning)"
   grep -qF "\"$SIGN_IDENTITY\"" <<<"$identities" ||
@@ -215,8 +213,8 @@ check_plist() {
   printf '%-30s %s\n' "$1" "$got"
   [[ "$got" == "$2" ]] || die "Info.plist $1 is '$got', expected '$2'"
 }
-check_plist CFBundleIdentifier dev.bible-rs.app
-check_plist CFBundleName Bible
+check_plist CFBundleIdentifier app.hephzibah.bible
+check_plist CFBundleName "Hephzibah Bible"
 check_plist CFBundleExecutable Bible
 check_plist SUFeedURL "$REPO_URL/releases/latest/download/appcast.xml"
 check_plist SUPublicEDKey "$SPARKLE_PUBLIC_KEY"
@@ -276,7 +274,7 @@ fi
 
 step "Building the disk image"
 "$VENV/bin/dmgbuild" -s packaging/macos/dmg-settings.py -D app="$APP" \
-  -D background=packaging/macos/dmg-background.png Bible "$DMG"
+  -D background=packaging/macos/dmg-background.png "Hephzibah Bible" "$DMG"
 if [[ "$ADHOC" == "0" ]]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
   codesign --verify --strict --verbose=2 "$DMG"
@@ -287,10 +285,10 @@ echo "hdiutil verify: ok"
 mkdir -p "$MOUNT"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT" "$DMG" >/dev/null
 [[ "$(readlink "$MOUNT/Applications")" == /Applications ]] || die "the DMG has no Applications link"
-ditto "$MOUNT/Bible.app" "$TMP/installed/Bible.app"
+ditto "$MOUNT/Hephzibah Bible.app" "$TMP/installed/Hephzibah Bible.app"
 hdiutil detach "$MOUNT" -quiet
-cmp -s "$BIN" "$TMP/installed/Bible.app/Contents/MacOS/Bible" || die "the DMG holds a different build"
-codesign --verify --deep --strict --verbose=2 "$TMP/installed/Bible.app" ||
+cmp -s "$BIN" "$TMP/installed/Hephzibah Bible.app/Contents/MacOS/Bible" || die "the DMG holds a different build"
+codesign --verify --deep --strict --verbose=2 "$TMP/installed/Hephzibah Bible.app" ||
   die "the app copied out of the DMG fails strict signature checks"
 if [[ "$NOTARIZE" == "1" ]]; then
   step "Notarizing the disk image"

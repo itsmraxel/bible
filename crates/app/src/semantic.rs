@@ -907,6 +907,11 @@ impl SemanticController {
         self.voice_search.dispatch(emb, idx, trimmed, limit, wake)
     }
 
+    /// Returns cached UI semantic results for `query` if completed.
+    pub fn cached_ui_result_for(&self, query: &str, limit: usize) -> Option<Vec<(VerseRef, f32)>> {
+        self.ui_search.cached(query, limit)
+    }
+
     /// Returns cached live-voice semantic results for `query` if completed.
     pub fn cached_voice_result_for(&self, query: &str, limit: usize) -> Option<Vec<(VerseRef, f32)>> {
         self.voice_search.cached(query, limit)

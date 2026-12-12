@@ -55,6 +55,8 @@ pub enum SttStatus {
 pub enum SttEvent {
     Status(SttStatus),
     Transcript { text: String, is_final: bool },
+    /// Real-time VAD speech/silence state (used for anticipatory breath-window page turns).
+    Vad { speaking: bool, silence_ms: u32 },
 }
 
 /// Abstraction over the local ASR backend so the speech segmentation loop can be unit-tested
@@ -63,22 +65,76 @@ pub trait LocalTranscriber: Send {
     fn transcribe_16k(&mut self, samples: &[f32]) -> Result<String>;
 }
 
+/// Fixed 2-second bucket quantum for hardware-accelerated ONNX inference (CoreML / DirectML).
+/// Rounding variable-length speech chunks up to 2s / 4s / 6s / 8s with trailing silence collapses
+/// thousands of arbitrary tensor shapes down to 4 cached graphs, preventing repeated CoreML
+/// subgraph recompilation pauses during live speech.
+const ACCEL_BUCKET_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 2;
+
+/// Computes the fixed-bucket length (multiple of 2 s at 16 kHz) for hardware-accelerated inference.
+pub(crate) fn bucket_padded_len(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    len.div_ceil(ACCEL_BUCKET_SAMPLES) * ACCEL_BUCKET_SAMPLES
+}
+
 struct SpeechModelAdapter {
     inner: Box<dyn SpeechModel>,
+    use_buckets: bool,
+    pad_buf: Vec<f32>,
 }
 
 impl LocalTranscriber for SpeechModelAdapter {
     fn transcribe_16k(&mut self, samples: &[f32]) -> Result<String> {
+        let input: &[f32] = if self.use_buckets {
+            let target = bucket_padded_len(samples.len());
+            if target > samples.len() {
+                self.pad_buf.clear();
+                self.pad_buf.reserve(target);
+                self.pad_buf.extend_from_slice(samples);
+                self.pad_buf.resize(target, 0.0);
+                &self.pad_buf
+            } else {
+                samples
+            }
+        } else {
+            samples
+        };
         let res = self
             .inner
-            .transcribe(samples, &TranscribeOptions::default())
+            .transcribe(input, &TranscribeOptions::default())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(res.text.trim().to_string())
     }
 }
 
+/// Configures the ONNX execution provider based on host hardware and returns `true` when a
+/// hardware accelerator (CoreML / DirectML) is enabled:
+/// - `HEPHZIBAH_STT_CPU=1`: forces `CpuOnly`
+/// - macOS (≥ 8 GB RAM): `Auto` (tries CoreML Neural Engine/GPU first, automatic CPU fallback)
+/// - Windows (≥ 8 GB RAM, ≥ 4 cores): `DirectMl` (tries GPU first, automatic CPU fallback)
+/// - Older / low-RAM laptops (< 8 GB RAM): `CpuOnly` for rock-solid stability
+pub fn configure_accelerator() -> bool {
+    if std::env::var("HEPHZIBAH_STT_CPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        transcribe_rs::accel::set_ort_accelerator(transcribe_rs::accel::OrtAccelerator::CpuOnly);
+        return false;
+    }
+    let hw = super::hardware::current_profile();
+    let (pref, hw_accel) = if cfg!(target_os = "macos") && hw.total_ram_gb >= 8 {
+        (transcribe_rs::accel::OrtAccelerator::Auto, true)
+    } else if cfg!(windows) && hw.total_ram_gb >= 8 && hw.logical_cores >= 4 {
+        (transcribe_rs::accel::OrtAccelerator::DirectMl, true)
+    } else {
+        (transcribe_rs::accel::OrtAccelerator::CpuOnly, false)
+    };
+    transcribe_rs::accel::set_ort_accelerator(pref);
+    hw_accel
+}
+
 /// Loads the requested ONNX model from `<data_dir>/models/<model-dir>`.
 pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result<Box<dyn LocalTranscriber>> {
+    let use_buckets = configure_accelerator();
     let dir = models::model_dir(data_dir, model);
     if !models::is_installed(data_dir, model) {
         anyhow::bail!(
@@ -99,7 +155,11 @@ pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result
             Box::new(m)
         }
     };
-    Ok(Box::new(SpeechModelAdapter { inner: speech }))
+    Ok(Box::new(SpeechModelAdapter {
+        inner: speech,
+        use_buckets,
+        pad_buf: Vec::with_capacity(MAX_SEGMENT_SAMPLES),
+    }))
 }
 
 /// Creates a smoothed VAD (Silero ONNX when present, else built-in EnergyVad).
@@ -122,6 +182,7 @@ pub struct SpeechSegmenter {
     segment: Vec<f32>,
     in_speech: bool,
     last_interim_len: usize,
+    silence_ms: u32,
 }
 
 impl SpeechSegmenter {
@@ -134,7 +195,16 @@ impl SpeechSegmenter {
             segment: Vec::with_capacity(TARGET_SAMPLE_RATE as usize * 4),
             in_speech: false,
             last_interim_len: 0,
+            silence_ms: 0,
         }
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.in_speech
+    }
+
+    pub fn silence_ms(&self) -> u32 {
+        self.silence_ms
     }
 
     /// Feeds 16 kHz mono samples and invokes `on_segment(samples, is_final)` whenever an interim
@@ -144,6 +214,7 @@ impl SpeechSegmenter {
     /// speech does not trigger quadratic CPU re-transcription.
     pub fn push_samples(&mut self, samples: &[f32], mut on_segment: impl FnMut(&[f32], bool)) {
         self.pending.extend_from_slice(samples);
+        let frame_ms = ((self.frame_size as u32) * 1000 / TARGET_SAMPLE_RATE).max(1);
         let mut cursor = 0;
         while cursor + self.frame_size <= self.pending.len() {
             let frame = &self.pending[cursor..cursor + self.frame_size];
@@ -151,6 +222,7 @@ impl SpeechSegmenter {
 
             let speech_now = self.vad.is_speech(frame).unwrap_or(false);
             if speech_now {
+                self.silence_ms = 0;
                 if !self.in_speech {
                     self.in_speech = true;
                     self.segment.clear();
@@ -172,13 +244,16 @@ impl SpeechSegmenter {
                     let start = self.segment.len().saturating_sub(INTERIM_WINDOW_SAMPLES);
                     on_segment(&self.segment[start..], false);
                 }
-            } else if self.in_speech {
-                self.in_speech = false;
-                if self.segment.len() >= MIN_SEGMENT_SAMPLES {
-                    on_segment(&self.segment, true);
+            } else {
+                self.silence_ms = self.silence_ms.saturating_add(frame_ms).min(10_000);
+                if self.in_speech {
+                    self.in_speech = false;
+                    if self.segment.len() >= MIN_SEGMENT_SAMPLES {
+                        on_segment(&self.segment, true);
+                    }
+                    self.segment.clear();
+                    self.last_interim_len = 0;
                 }
-                self.segment.clear();
-                self.last_interim_len = 0;
             }
         }
         if cursor > 0 {
@@ -195,6 +270,7 @@ impl SpeechSegmenter {
         self.pending.clear();
         self.in_speech = false;
         self.last_interim_len = 0;
+        self.silence_ms = 0;
         self.vad.reset();
     }
 }
@@ -263,6 +339,7 @@ pub fn spawn_worker(
             let queue = Arc::new((Mutex::new(InferenceQueue::default()), Condvar::new()));
             let queue_ingest = queue.clone();
             let stop_ingest = stop_flag.clone();
+            let vad_tx = event_tx.clone();
 
             // Dedicated fast VAD ingest thread: drains `audio_rx` continuously so live audio
             // frames are never dropped while ONNX runs on CPU. Spawn BEFORE reporting Listening
@@ -271,6 +348,8 @@ pub fn spawn_worker(
                 .name("stt-vad-ingest".into())
                 .spawn(move || {
                     let mut segmenter = SpeechSegmenter::new(vad);
+                    let mut last_vad_speaking = false;
+                    let mut last_vad_silence_bucket = 0u32;
                     let enqueue = |samples: &[f32], is_final: bool| {
                         let (lock, cvar) = &*queue_ingest;
                         if let Ok(mut q) = lock.lock() {
@@ -281,7 +360,20 @@ pub fn spawn_worker(
 
                     while !stop_ingest.load(Ordering::Relaxed) {
                         match audio_rx.recv_timeout(Duration::from_millis(60)) {
-                            Ok(chunk) => segmenter.push_samples(&chunk, enqueue),
+                            Ok(chunk) => {
+                                segmenter.push_samples(&chunk, enqueue);
+                                let speaking = segmenter.is_speaking();
+                                let silence_ms = segmenter.silence_ms();
+                                // Emit VAD state on speech<->silence transitions and every 150 ms
+                                // during the first 2.1 s of silence (so breath-window advances fire
+                                // promptly without flooding the channel).
+                                let bucket = if speaking { 0 } else { (silence_ms / 150).min(14) };
+                                if speaking != last_vad_speaking || bucket != last_vad_silence_bucket {
+                                    last_vad_speaking = speaking;
+                                    last_vad_silence_bucket = bucket;
+                                    let _ = vad_tx.send(SttEvent::Vad { speaking, silence_ms });
+                                }
+                            }
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
@@ -349,9 +441,9 @@ pub fn spawn_worker(
                     break;
                 }
                 if let Ok(text) = transcriber.transcribe_16k(&samples) {
-                    let cleaned = text.trim();
+                    let cleaned = bible_core::speech_match::normalize_bible_transcript(text.trim());
                     if !cleaned.is_empty() {
-                        let _ = event_tx.send(SttEvent::Transcript { text: cleaned.to_string(), is_final });
+                        let _ = event_tx.send(SttEvent::Transcript { text: cleaned, is_final });
                         wake();
                     }
                 }
@@ -413,5 +505,17 @@ mod tests {
         q.push(vec![5.0], false); // ignored while final is waiting
         assert_eq!(q.pop_next(), Some((vec![4.0], true)));
         assert_eq!(q.pop_next(), None);
+    }
+
+    #[test]
+    fn bucket_padding_quantizes_arbitrary_lengths_to_fixed_shapes() {
+        assert_eq!(bucket_padded_len(0), 0);
+        assert_eq!(bucket_padded_len(16_000), 32_000); // 1.0s -> 2.0s bucket
+        assert_eq!(bucket_padded_len(32_000), 32_000); // exact 2.0s
+        assert_eq!(bucket_padded_len(41_600), 64_000); // 2.6s -> 4.0s bucket
+        assert_eq!(bucket_padded_len(67_200), 96_000); // 4.2s -> 6.0s bucket
+        assert_eq!(bucket_padded_len(96_000), 96_000); // exact 6.0s
+        assert_eq!(bucket_padded_len(112_000), 128_000); // 7.0s -> 8.0s bucket
+        assert_eq!(bucket_padded_len(MAX_SEGMENT_SAMPLES), 128_000); // exact 8.0s
     }
 }

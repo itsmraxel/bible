@@ -97,26 +97,6 @@ pub fn list_input_devices() -> Vec<String> {
     names
 }
 
-/// Returns whether native OS system-audio capture is supported on this machine.
-pub fn system_audio_supported() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        MacOsSystemTap::is_supported()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        true
-    }
-    #[cfg(target_os = "linux")]
-    {
-        find_linux_monitor_device().is_some()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        false
-    }
-}
-
 /// Pure-Rust studio voice conditioner:
 /// 1. 80 Hz 1st-order high-pass filter (removes AC 50/60 Hz hum, desk rumble, DC offset)
 /// 2. Smooth RMS noise gate (gently lowers room hiss below floor without clipping consonants)

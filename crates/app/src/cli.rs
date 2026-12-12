@@ -1,17 +1,17 @@
 //! Command-line interface (headless): read, search, import and export without opening a window.
 //!
 //! ```text
-//! bible-rs read "jn 3:16" [--translation web]
-//! bible-rs search "love one another" [--translation kjv] [--scope nt|ot|<book>] [--limit 20]
-//! bible-rs list
-//! bible-rs import <file-or-folder> [--abbrev NASB] [--name "…"] [--key UNLOCK]
-//! bible-rs remove <id>
-//! bible-rs export --markdown|--json [-o file]
-//! bible-rs import-notes <export.json>
-//! bible-rs open bible://jhn.3.16-18
+//! hephzibah-bible read "jn 3:16" [--translation web]
+//! hephzibah-bible search "love one another" [--translation kjv] [--scope nt|ot|<book>] [--limit 20]
+//! hephzibah-bible list
+//! hephzibah-bible import <file-or-folder> [--abbrev NASB] [--name "…"] [--key UNLOCK]
+//! hephzibah-bible remove <id>
+//! hephzibah-bible export --markdown|--json [-o file]
+//! hephzibah-bible import-notes <export.json>
+//! hephzibah-bible open bible://jhn.3.16-18
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -50,12 +50,11 @@ pub fn run(args: &[String], data_dir: &Path) -> Option<Result<()>> {
         "read" => read(rest, data_dir),
         "search" => search_cmd(rest, data_dir),
         "list" => list(data_dir),
-        "import" => import(rest, data_dir),
         "remove" => remove(rest, data_dir),
         "export" => export(rest, data_dir),
         "import-notes" => import_notes(rest, data_dir),
         "--version" | "-V" => {
-            println!("bible-rs {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", crate::platform::APP_NAME, env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "--help" | "-h" | "help" => {
@@ -173,35 +172,8 @@ fn list(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn import(rest: &[String], data_dir: &Path) -> Result<()> {
-    let pos = positional(rest);
-    let path = PathBuf::from(pos.first().context("usage: bible-rs import <file-or-folder>")?);
-    let opts = bible_core::import::ImportOptions {
-        id: flag(rest, "--id"),
-        abbrev: flag(rest, "--abbrev"),
-        name: flag(rest, "--name"),
-        unlock_key: flag(rest, "--key"),
-    };
-    let started = std::time::Instant::now();
-    let imported = bible_core::import::import_path(&path, &opts)?;
-    for w in imported.warnings.iter().take(10) {
-        eprintln!("warning: {w}");
-    }
-    let format = imported.format.name();
-    let verses = imported.translation.verse_count();
-    let name = imported.translation.meta.name.clone();
-    let mut lib = library(data_dir);
-    let id = lib.install(imported)?;
-    println!(
-        "Imported {name} ({format}, {verses} verses) as \"{id}\" in {:.0} ms",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    println!("Stored in {}", bible_core::import::imports_dir(data_dir).display());
-    Ok(())
-}
-
 fn remove(rest: &[String], data_dir: &Path) -> Result<()> {
-    let id = positional(rest).first().map(|s| s.to_string()).context("usage: bible-rs remove <id>")?;
+    let id = positional(rest).first().map(|s| s.to_string()).context("usage: hephzibah-bible remove <id>")?;
     library(data_dir).remove(&id)?;
     println!("Removed {id}");
     Ok(())
@@ -218,7 +190,7 @@ fn export(rest: &[String], data_dir: &Path) -> Result<()> {
     } else if rest.iter().any(|a| a == "--markdown") {
         study.export_markdown(&t.meta.abbrev, text)
     } else {
-        bail!("usage: bible-rs export --markdown|--json [-o file]");
+        bail!("usage: hephzibah-bible export --markdown|--json [-o file]");
     };
     match flag(rest, "-o") {
         Some(path) => std::fs::write(&path, body).with_context(|| path.clone())?,
@@ -231,7 +203,7 @@ fn import_notes(rest: &[String], data_dir: &Path) -> Result<()> {
     let path = positional(rest)
         .first()
         .map(|s| s.to_string())
-        .context("usage: bible-rs import-notes <export.json>")?;
+        .context("usage: hephzibah-bible import-notes <export.json>")?;
     let mut study = StudyStore::open(&data_dir.join("study.sqlite"))?;
     let (h, n, b) = study.import_json(&std::fs::read_to_string(&path).with_context(|| path.clone())?)?;
     println!("Imported {h} highlights, {n} notes and {b} bookmarks");

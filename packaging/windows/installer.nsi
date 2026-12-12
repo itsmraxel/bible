@@ -22,12 +22,12 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 
-!define NAME "Bible"
-!define PUBLISHER "Fabrika LLC"
-!define EXE "bible-rs.exe"
-!define UNINSTALLER "Uninstall Bible.exe"
-!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\bible-rs"
-!define URL "https://github.com/michaelshimeles/bible"
+!define NAME "Hephzibah Bible"
+!define PUBLISHER "Hephzibah Bible"
+!define EXE "hephzibah-bible.exe"
+!define UNINSTALLER "Uninstall Hephzibah Bible.exe"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hephzibah Bible"
+!define URL "https://github.com/itsmraxel/bible"
 
 Name "${NAME}"
 OutFile "${OUT}"

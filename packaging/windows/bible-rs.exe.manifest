@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- Embedded in bible-rs.exe by crates/app/build.rs. -->
+<!-- Embedded in hephzibah-bible.exe by crates/app/build.rs. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Fabrika.Bible" version="1.0.0.0" processorArchitecture="*"/>
-  <description>Bible</description>
+  <assemblyIdentity type="win32" name="Hephzibah.Bible" version="1.0.0.0" processorArchitecture="*"/>
+  <description>Hephzibah Bible</description>
   <!-- Current-style message boxes and dialogs (visual styles). -->
   <dependency>
     <dependentAssembly>

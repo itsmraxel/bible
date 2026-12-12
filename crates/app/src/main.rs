@@ -1,4 +1,4 @@
-//! bible-rs: a fast, native Bible reader.
+//! Hephzibah Bible: a fast, native Bible reader and live presenter.
 //!
 //! Environment:
 //! - `BIBLE_RS_HOME` — data directory override (study database, imports, caches)
@@ -14,5 +14,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() -> eframe::Result {
-    bible_rs::run()
+    hephzibah_bible::run()
 }

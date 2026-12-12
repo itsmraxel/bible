@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::emath::GuiRounding;
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use bible_core::library::Library;
 use bible_core::model::MarkKind;
@@ -17,8 +17,6 @@ use bible_core::{BookId, VerseRef, bundled};
 use crate::actions::{Action, SettingsTab};
 use crate::app::Settings;
 use crate::icons;
-use crate::stt::SttController;
-use crate::stt::models::{self as stt_models, SttModelId};
 use crate::theme::{self, Palette, Theme, text};
 use crate::widgets::{self, Button, Kind, css_baseline, flow, line, paint_on_baseline, paint_runs};
 
@@ -28,7 +26,7 @@ pub const SIZE: egui::Vec2 = vec2(960.0, 680.0);
 /// Translations offered on the first step, in the design's order.
 const OFFERED: [&str; 6] = ["kjv", "web", "bsb", "asv", "ylt", "dby"];
 
-const STEPS: [&str; 3] = ["Translation", "Theme", "Speech"];
+const STEPS: [&str; 2] = ["Translation", "Theme"];
 
 const FOOTER: f32 = 72.0;
 
@@ -44,16 +42,12 @@ pub struct Onboarding {
     pub step: usize,
     samples: Option<Samples>,
     rx: Option<Receiver<Samples>>,
-    /// Speech models checked for download on Step 3 (defaults to Parakeet v3 INT8).
-    pub selected_models: Vec<SttModelId>,
-    pub include_semantic: bool,
 }
 
 impl Onboarding {
     pub fn new(ctx: &egui::Context) -> Self {
-        let selected_models = vec![SttModelId::ParakeetV3Int8];
         if crate::offscreen() {
-            return Self { step: 0, samples: Some(samples()), rx: None, selected_models, include_semantic: true };
+            return Self { step: 0, samples: Some(samples()), rx: None };
         }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -61,15 +55,7 @@ impl Onboarding {
             let _ = tx.send(samples());
             ctx.request_repaint();
         });
-        Self { step: 0, samples: None, rx: Some(rx), selected_models, include_semantic: true }
-    }
-
-    pub fn toggle_model(&mut self, model: SttModelId) {
-        if let Some(pos) = self.selected_models.iter().position(|&m| m == model) {
-            self.selected_models.remove(pos);
-        } else {
-            self.selected_models.push(model);
-        }
+        Self { step: 0, samples: None, rx: Some(rx) }
     }
 
     /// Draws the current step over `ui`'s whole rectangle; returns true when the reader should open.
@@ -78,19 +64,16 @@ impl Onboarding {
         ui: &mut Ui,
         library: &Library,
         settings: &mut Settings,
-        stt: &mut SttController,
         actions: &mut Vec<Action>,
     ) -> bool {
-        // Past the last designed step, the reader opens.
-        if self.step >= 3 {
+        // Past the two calm setup steps, Hephzibah Bible opens immediately (speech models are
+        // chosen on demand with hardware-matched recommendations when clicking Listen or in Settings).
+        if self.step >= 2 {
             return true;
         }
         if let Some(s) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.samples = Some(s);
             self.rx = None;
-        }
-        if stt.has_pending_downloads() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
         let p = palette(ui.ctx());
         let full = ui.max_rect();
@@ -114,12 +97,12 @@ impl Onboarding {
                     .small()
                     .show_left(ui, p, hx + hg.size().x + 10.0, cy, ui.scope_id().with("onb-youversion"));
                 if yv_resp.clicked() {
-                    self.step = 3;
+                    self.step = 2;
                     actions.push(Action::OpenSettings(SettingsTab::Translations));
                     return true;
                 }
             }
-            1 => {
+            _ => {
                 self.appearance(ui, p, full, settings, actions);
                 let w = widgets::plain_button_width(ui, "Back");
                 let r =
@@ -130,30 +113,9 @@ impl Onboarding {
                     next = false;
                 }
             }
-            _ => {
-                self.speech_models(ui, p, full, library, settings, stt);
-                let w = widgets::plain_button_width(ui, "Back");
-                let r =
-                    Rect::from_min_size(pos2(footer.left() + 32.0, footer.center().y - 16.0), vec2(w, 32.0));
-                let back = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if widgets::plain_button(ui, p, r, "Back", ui.scope_id().with("back")).clicked() || back {
-                    self.step = 1;
-                    next = false;
-                }
-            }
         }
 
-        let primary_label = if self.step == 2 {
-            if stt.has_pending_downloads() {
-                "Open Bible (Download in Background)"
-            } else if stt_models::first_installed(library.data_dir(), settings.stt_model).is_some() {
-                "Start Reading"
-            } else {
-                "Skip & Start Reading"
-            }
-        } else {
-            "Continue"
-        };
+        let primary_label = if self.step == 1 { "Start Reading" } else { "Continue" };
         let w = widgets::primary_button_width(ui, primary_label, true);
         let r = Rect::from_min_size(pos2(footer.right() - 32.0 - w, footer.center().y - 16.0), vec2(w, 32.0));
         if widgets::primary_button(
@@ -169,7 +131,7 @@ impl Onboarding {
             next = true;
         }
         if next {
-            if self.step < 2 {
+            if self.step < 1 {
                 self.step += 1;
             } else {
                 return true;
@@ -192,7 +154,7 @@ impl Onboarding {
         let cx = full.center().x;
         let top = full.top();
         app_icon(&painter, Rect::from_center_size(pos2(cx, top + 68.0 + 32.0), vec2(64.0, 64.0)));
-        centered(&painter, cx, top + 144.0, 48.0, "Welcome to Bible", display(40.0), p.ink, -0.015);
+        centered(&painter, cx, top + 144.0, 48.0, "Welcome to Hephzibah Bible", display(40.0), p.ink, -0.015);
         centered(
             &painter,
             cx,
@@ -407,264 +369,6 @@ impl Onboarding {
         }
     }
 
-    /// Step 3: choose and download local ONNX speech-to-text models for live Presentation Mode.
-    fn speech_models(
-        &mut self,
-        ui: &mut Ui,
-        p: &Palette,
-        full: Rect,
-        library: &Library,
-        settings: &mut Settings,
-        stt: &mut SttController,
-    ) {
-        let painter = ui.painter().clone();
-        let ctx = ui.ctx().clone();
-        let cx = full.center().x;
-        let top = full.top();
-        let data_dir = library.data_dir().to_path_buf();
-
-        centered(&painter, cx, top + 72.0, 40.0, "Set up live speech tracking", display(32.0), p.ink, -0.015);
-        centered(
-            &painter,
-            cx,
-            top + 118.0,
-            22.0,
-            "Choose local offline models to detect spoken verses and advance Presentation Mode.",
-            theme::ui_font(14.5),
-            p.ink_2,
-            0.0,
-        );
-        centered(
-            &painter,
-            cx,
-            top + 142.0,
-            18.0,
-            "100% on-device CPU inference (Parakeet / Moonshine + Silero VAD) — audio never leaves your computer.",
-            text::SMALL.font(),
-            p.ink_3,
-            0.0,
-        );
-
-        let card_w = 266.0;
-        let card_h = 248.0;
-        let gap = 16.0;
-        let total_w = 3.0 * card_w + 2.0 * gap;
-        let left = cx - total_w / 2.0;
-        let card_top = top + 186.0;
-
-        for (i, model) in SttModelId::ALL.into_iter().enumerate() {
-            let card = Rect::from_min_size(pos2(left + i as f32 * (card_w + gap), card_top), vec2(card_w, card_h));
-            let installed = stt_models::is_installed(&data_dir, model);
-            let downloading = stt.is_downloading(model);
-            let queued = stt.is_queued(model);
-            let checked = self.selected_models.contains(&model) || installed;
-
-            let resp = ui.interact(card, ui.scope_id().with(("onb-stt-card", i)), Sense::click());
-            if checked {
-                painter.rect_filled(card.expand(2.0), 14.0, p.accent);
-                painter.rect_filled(card, 12.0, p.accent_soft);
-            } else {
-                painter.add(
-                    egui::epaint::RectShape::filled(
-                        card.translate(vec2(0.0, 1.0)),
-                        12.0,
-                        Color32::from_black_alpha(10),
-                    )
-                    .with_blur_width(4.0),
-                );
-                let ring = if resp.hovered() { p.ink_3 } else { p.border };
-                painter.rect_filled(card.expand(0.5), 12.5, ring);
-                painter.rect_filled(card, 12.0, p.surface);
-            }
-
-            let x = card.left() + 16.0;
-            let right = card.right() - 16.0;
-
-            // Top row: recommended / size badge + check circle
-            let tag = match model {
-                SttModelId::ParakeetV3Int8 => "RECOMMENDED · ~464 MB",
-                SttModelId::MoonshineMedium => "BALANCED · ~290 MB",
-                SttModelId::MoonshineTiny => "LIGHTWEIGHT · ~60 MB",
-            };
-            let tag_color = if model == SttModelId::ParakeetV3Int8 { p.accent } else { p.ink_3 };
-            painter.text(pos2(x, card.top() + 20.0), Align2::LEFT_CENTER, tag, theme::ui_bold(10.0), tag_color);
-
-            let check_c = pos2(right - 9.0, card.top() + 20.0);
-            if checked {
-                painter.circle_filled(check_c, 9.0, p.accent);
-                icons::check(&painter, Rect::from_center_size(check_c, vec2(10.0, 10.0)), p.on_accent);
-            } else {
-                painter.circle_stroke(check_c, 8.5, Stroke::new(1.0, p.border));
-            }
-
-            // Title
-            painter.text(
-                pos2(x, card.top() + 48.0),
-                Align2::LEFT_CENTER,
-                model.label(),
-                theme::ui_semibold(14.0),
-                p.ink,
-            );
-
-            // Description body
-            let body = match model {
-                SttModelId::ParakeetV3Int8 => {
-                    "Best multi-accent accuracy across Nigerian, African, British, American & international speakers. Fast INT8 CPU model."
-                }
-                SttModelId::MoonshineMedium => {
-                    "Strong streaming English accuracy with a smaller footprint for laptops and older CPUs."
-                }
-                SttModelId::MoonshineTiny => {
-                    "Ultra-compact download that sets up in seconds. Great for quick testing or low-RAM machines."
-                }
-            };
-            let mut job = egui::text::LayoutJob::single_section(
-                body.to_string(),
-                egui::text::TextFormat {
-                    font_id: text::SMALL.font(),
-                    color: p.ink_2,
-                    line_height: Some(18.0),
-                    ..Default::default()
-                },
-            );
-            job.wrap.max_width = card_w - 32.0;
-            let g = painter.layout_job(job);
-            painter.galley(pos2(x, card.top() + 68.0), g, p.ink_2);
-
-            // Bottom status / action row inside card
-            let btn_y = card.bottom() - 26.0;
-            if downloading {
-                if let Some(dl) = &stt.download {
-                    painter.text(
-                        pos2(x, btn_y - 12.0),
-                        Align2::LEFT_CENTER,
-                        dl.summary(),
-                        theme::ui_medium(11.0),
-                        p.ink,
-                    );
-                    let bar = Rect::from_min_size(pos2(x, btn_y + 2.0), vec2(card_w - 32.0, 6.0));
-                    painter.rect_filled(bar, 3.0, p.fill);
-                    let frac = dl.fraction().unwrap_or(0.35);
-                    painter.rect_filled(
-                        Rect::from_min_size(bar.min, vec2(bar.width() * frac, 6.0)),
-                        3.0,
-                        p.accent,
-                    );
-                }
-            } else if queued {
-                widgets::badge(&painter, p, x, btn_y, widgets::BadgeKind::Accent, "Queued for download…");
-            } else if installed {
-                widgets::badge(&painter, p, x, btn_y, widgets::BadgeKind::Success, "Installed");
-                if settings.stt_model == model {
-                    painter.text(
-                        pos2(right, btn_y),
-                        Align2::RIGHT_CENTER,
-                        "Active",
-                        theme::ui_semibold(11.5),
-                        p.accent,
-                    );
-                }
-            } else if checked {
-                widgets::badge(&painter, p, x, btn_y, widgets::BadgeKind::Accent, "Selected");
-            } else {
-                painter.text(
-                    pos2(x, btn_y),
-                    Align2::LEFT_CENTER,
-                    "Click to select",
-                    text::SMALL.font(),
-                    p.ink_3,
-                );
-            }
-
-            if resp.clicked() {
-                if installed {
-                    settings.stt_model = model;
-                } else {
-                    self.toggle_model(model);
-                    if self.selected_models.contains(&model) {
-                        settings.stt_model = model;
-                    }
-                }
-            }
-        }
-
-        // Batch "Download Selected" button row below the cards
-        let to_download: Vec<SttModelId> = self
-            .selected_models
-            .iter()
-            .copied()
-            .filter(|&m| !stt_models::is_installed(&data_dir, m) && !stt.is_downloading(m) && !stt.is_queued(m))
-            .collect();
-        // Optional ~23 MB Semantic Paraphrase Engine toggle right below the speech model cards
-        let sem_y = card_top + card_h + 18.0;
-        let sem_label = "Also install Semantic Paraphrase Engine (~23 MB · matches verses paraphrased in everyday words)";
-        let sem_installed = crate::semantic::is_model_installed(&data_dir);
-        let sem_g = line(&painter, sem_label, text::SMALL.font(), p.ink_2, 0.0);
-        let sem_w = 16.0 + 8.0 + sem_g.size().x;
-        let sem_x = cx - sem_w / 2.0;
-        let sem_box = Rect::from_min_size(pos2(sem_x, sem_y - 8.0), vec2(16.0, 16.0));
-        if widgets::checkbox(ui, p, sem_box, self.include_semantic || sem_installed, sem_label).clicked() && !sem_installed {
-            self.include_semantic = !self.include_semantic;
-        }
-
-        let needs_semantic = self.include_semantic && !sem_installed && !stt.semantic.is_busy();
-        let action_y = card_top + card_h + 54.0;
-        if !to_download.is_empty() || needs_semantic {
-            let total_mb = selected_download_mb(&to_download, needs_semantic);
-            let label = match (to_download.len(), needs_semantic) {
-                (0, true) => format!("Download Semantic Engine (~{total_mb} MB)"),
-                (1, true) => format!("Download {} + Semantic (~{total_mb} MB)", to_download[0].short_label()),
-                (1, false) => format!("Download {} (~{total_mb} MB)", to_download[0].short_label()),
-                (n, true) => format!("Download {n} Models + Semantic (~{total_mb} MB)"),
-                (n, false) => format!("Download {n} Selected Models (~{total_mb} MB)"),
-            };
-            let w = widgets::primary_button_width(ui, &label, false);
-            let r = Rect::from_center_size(pos2(cx, action_y), vec2(w, 34.0));
-            if widgets::primary_button(ui, p, r, &label, None, ui.scope_id().with("onb-dl-selected")).clicked() {
-                if !to_download.is_empty() {
-                    if let Some(&first) = to_download.first() {
-                        settings.stt_model = first;
-                    }
-                    let wake_ctx = ctx.clone();
-                    stt.enqueue_downloads(
-                        data_dir.clone(),
-                        &to_download,
-                        Arc::new(move || wake_ctx.request_repaint()),
-                    );
-                }
-                if needs_semantic {
-                    let wake_sem = ctx.clone();
-                    stt.semantic.start_install(data_dir.clone(), move || wake_sem.request_repaint());
-                }
-            }
-        } else if let Some(dl) = &stt.download {
-            centered(&painter, cx, action_y - 10.0, 20.0, &dl.summary(), theme::ui_medium(13.0), p.ink_2, 0.0);
-        } else if let Some(notice) = &stt.last_download_notice {
-            centered(&painter, cx, action_y - 10.0, 20.0, notice, theme::ui_medium(13.0), p.accent, 0.0);
-        } else if stt_models::first_installed(&data_dir, settings.stt_model).is_some() {
-            centered(
-                &painter,
-                cx,
-                action_y - 10.0,
-                20.0,
-                "Speech model installed and ready for offline Presentation Mode.",
-                theme::ui_medium(13.0),
-                p.accent,
-                0.0,
-            );
-        } else {
-            centered(
-                &painter,
-                cx,
-                action_y - 10.0,
-                20.0,
-                "Select one or more models above, or skip and download anytime in Settings › Reading.",
-                text::SMALL.font(),
-                p.ink_3,
-                0.0,
-            );
-        }
-    }
 }
 
 /// The palette the onboarding window itself uses.
@@ -710,7 +414,7 @@ fn steps(painter: &Painter, p: &Palette, full: Rect, current: usize) {
         })
         .collect();
     let width: f32 =
-        items.iter().map(|(g, _)| 20.0 + 8.0 + g.size().x).sum::<f32>() + 2.0 * 32.0 + 4.0 * 10.0;
+        items.iter().map(|(g, _)| 20.0 + 8.0 + g.size().x).sum::<f32>() + (STEPS.len().saturating_sub(1) as f32) * (32.0 + 20.0);
     let cy = full.top() + 26.0;
     let mut x = full.center().x - width / 2.0;
     for (i, (g, color)) in items.into_iter().enumerate() {
@@ -855,44 +559,3 @@ fn samples() -> Samples {
     Samples { john, psalm }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn onboarding_defaults_to_parakeet_and_toggles_multiple_models() {
-        let mut o = Onboarding {
-            step: 0,
-            samples: None,
-            rx: None,
-            selected_models: vec![SttModelId::ParakeetV3Int8],
-            include_semantic: true,
-        };
-        assert_eq!(o.selected_models, vec![SttModelId::ParakeetV3Int8]);
-        o.toggle_model(SttModelId::MoonshineTiny);
-        assert_eq!(o.selected_models, vec![SttModelId::ParakeetV3Int8, SttModelId::MoonshineTiny]);
-        o.toggle_model(SttModelId::ParakeetV3Int8);
-        assert_eq!(o.selected_models, vec![SttModelId::MoonshineTiny]);
-    }
-}
-
-/// Total estimated download size in MB for the selected speech models plus the optional
-/// offline Semantic Paraphrase Engine (~23 MB).
-pub fn selected_download_mb(models: &[SttModelId], include_semantic: bool) -> u64 {
-    let speech_mb: u64 = models.iter().map(|m| m.approx_size_mb()).sum();
-    speech_mb + if include_semantic { crate::semantic::SEMANTIC_MODEL_SIZE_MB } else { 0 }
-}
-
-#[cfg(test)]
-mod size_tests {
-    use super::selected_download_mb;
-    use crate::stt::models::SttModelId;
-
-    #[test]
-    fn selected_download_mb_includes_semantic_when_checked() {
-        let single = selected_download_mb(&[SttModelId::ParakeetV3Int8], false);
-        let with_sem = selected_download_mb(&[SttModelId::ParakeetV3Int8], true);
-        assert_eq!(with_sem, single + crate::semantic::SEMANTIC_MODEL_SIZE_MB);
-        assert_eq!(selected_download_mb(&[], true), crate::semantic::SEMANTIC_MODEL_SIZE_MB);
-    }
-}
