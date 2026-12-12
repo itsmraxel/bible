@@ -345,36 +345,9 @@ impl Presenter {
         }
 
         if x + 64.0 < right_limit {
-            let recording = stt.is_recording();
-            let (src_r, src_resp) =
-                Button::new(Kind::Secondary, &format!("{} ›", settings.stt_source_mode.short_label()))
-                    .small()
-                    .enabled(!recording)
-                    .show_left(ui, p, x, cy, Id::unique("op-audio-src"));
-            if recording {
-                src_resp.on_hover_text("Stop recording to change audio input");
-            } else {
-                crate::menu::popup(&src_resp, p).show(|ui| {
-                    ui.set_min_width(250.0);
-                    for mode in AudioSourceMode::ALL {
-                        let selected = settings.stt_source_mode == mode;
-                        if ui.selectable_label(selected, mode.label()).clicked() && !selected {
-                            settings.stt_source_mode = mode;
-                            if stt.is_active() {
-                                let wake_ctx = ctx.clone();
-                                stt.start(
-                                    library.data_dir(),
-                                    settings.stt_model,
-                                    settings.stt_source_mode,
-                                    settings.stt_device.as_deref(),
-                                    move || wake_ctx.request_repaint(),
-                                );
-                            }
-                        }
-                    }
-                });
-            }
-            x = src_r.right() + 6.0;
+            x = show_audio_source_control(ui, &ctx, p, x, cy, library, settings, stt, Id::unique("op-audio-src"))
+                .right()
+                + 6.0;
         }
 
         if x + 68.0 < right_limit {
@@ -1178,6 +1151,50 @@ pub(super) fn show_recording_pill_left(
     ui.painter().rect_filled(rect, 7.0, bg);
     ui.painter().galley(pos2(rect.left() + 10.0, rect.center().y - g.size().y * 0.5), g, Color32::WHITE);
     (rect, resp)
+}
+
+/// Shared audio input source button + popup menu used by both the Operator Desk and Single-Screen HUD.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_audio_source_control(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    p: &Palette,
+    x: f32,
+    cy: f32,
+    library: &Library,
+    settings: &mut Settings,
+    stt: &mut SttController,
+    id: Id,
+) -> Rect {
+    let recording = stt.is_recording();
+    let (src_r, src_resp) = Button::new(Kind::Secondary, &format!("{} ›", settings.stt_source_mode.short_label()))
+        .small()
+        .enabled(!recording)
+        .show_left(ui, p, x, cy, id);
+    if recording {
+        src_resp.on_hover_text("Stop recording to change audio input");
+    } else {
+        crate::menu::popup(&src_resp, p).show(|ui| {
+            ui.set_min_width(250.0);
+            for mode in AudioSourceMode::ALL {
+                let selected = settings.stt_source_mode == mode;
+                if ui.selectable_label(selected, mode.label()).clicked() && !selected {
+                    settings.stt_source_mode = mode;
+                    if stt.is_active() {
+                        let wake_ctx = ctx.clone();
+                        stt.start(
+                            library.data_dir(),
+                            settings.stt_model,
+                            settings.stt_source_mode,
+                            settings.stt_device.as_deref(),
+                            move || wake_ctx.request_repaint(),
+                        );
+                    }
+                }
+            }
+        });
+    }
+    src_r
 }
 
 pub(super) fn show_translation_popup(

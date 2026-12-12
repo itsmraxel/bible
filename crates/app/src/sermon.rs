@@ -504,10 +504,6 @@ impl SermonRecorder {
         &self.session_dir
     }
 
-    pub fn transcript_count(&self) -> usize {
-        self.events.iter().filter(|e| matches!(e, SermonEvent::Transcript { .. })).count()
-    }
-
     pub fn verse_count(&self) -> usize {
         self.events.iter().filter(|e| matches!(e, SermonEvent::Verse { .. })).count()
     }

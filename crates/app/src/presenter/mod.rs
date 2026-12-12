@@ -50,13 +50,13 @@ use crate::motion::Spring;
 use crate::semantic;
 use crate::sermon;
 use crate::stt::SttController;
-use crate::stt::audio::AudioSourceMode;
 use crate::stt::engine::SttStatus;
 use crate::theme;
 use crate::widgets::{self, Button, CapsuleButton, Kind};
 
 use console::{
-    ChapterListCache, SearchCache, TextGalleyCache, show_recording_pill_left, show_translation_popup,
+    ChapterListCache, SearchCache, TextGalleyCache, show_audio_source_control, show_recording_pill_left,
+    show_translation_popup,
 };
 use stage::{StageColors, StageGalleyCache, blend_color, paint_stage, truncate_utf8};
 use voice::{VoiceCommandKey, plain_verse_text};
@@ -1862,35 +1862,19 @@ impl Presenter {
 
         // Audio source switcher (disabled while actively recording)
         if x + 70.0 < right_limit {
-            let recording = stt.is_recording();
-            let (sr_r, sr_resp) = Button::new(Kind::Secondary, &format!("{} ›", settings.stt_source_mode.short_label()))
-                .small()
-                .enabled(!recording)
-                .show_left(&mut bar, p, x, cy, Id::unique("pres-audio-src"));
-            if recording {
-                sr_resp.on_hover_text("Stop recording to change audio input");
-            } else {
-                crate::menu::popup(&sr_resp, p).show(|ui| {
-                    ui.set_min_width(250.0);
-                    for mode in AudioSourceMode::ALL {
-                        let selected = settings.stt_source_mode == mode;
-                        if ui.selectable_label(selected, mode.label()).clicked() && !selected {
-                            settings.stt_source_mode = mode;
-                            if stt.is_active() {
-                                let wake_ctx = ctx.clone();
-                                stt.start(
-                                    library.data_dir(),
-                                    settings.stt_model,
-                                    settings.stt_source_mode,
-                                    settings.stt_device.as_deref(),
-                                    move || wake_ctx.request_repaint(),
-                                );
-                            }
-                        }
-                    }
-                });
-            }
-            x = sr_r.right() + 6.0;
+            x = show_audio_source_control(
+                &mut bar,
+                &ctx,
+                p,
+                x,
+                cy,
+                library,
+                settings,
+                stt,
+                Id::unique("pres-audio-src"),
+            )
+            .right()
+                + 6.0;
         }
 
         // Record pill

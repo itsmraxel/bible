@@ -1053,146 +1053,25 @@ fn parse_book_ordinal(tok: &str) -> Option<u8> {
     }
 }
 
+const NON_BOOK_STOPWORDS: &[&str] = &[
+    "about", "after", "again", "all", "amen", "and", "are", "back", "been", "being",
+    "bible", "book", "boy", "but", "can", "chapter", "christ", "church", "come", "could",
+    "day", "did", "down", "even", "every", "first", "for", "found", "from", "gave",
+    "get", "god", "going", "good", "great", "hallelujah", "has", "have", "her", "here",
+    "him", "his", "house", "how", "into", "its", "jesus", "just", "know", "let",
+    "life", "like", "long", "look", "lord", "love", "make", "man", "many", "might",
+    "more", "much", "never", "new", "not", "now", "old", "one", "only", "open",
+    "other", "our", "out", "over", "people", "place", "praise", "put", "read", "right",
+    "said", "say", "says", "see", "shall", "she", "should", "some", "still", "such",
+    "take", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+    "thing", "think", "this", "those", "three", "time", "today", "told", "too", "turn",
+    "two", "under", "use", "verse", "verses", "very", "want", "was", "way", "well",
+    "were", "what", "when", "where", "which", "while", "who", "will", "with", "word",
+    "work", "world", "would", "years", "you", "your",
+];
+
 fn is_non_book_stopword(w: &str) -> bool {
-    matches!(
-        w,
-        "the"
-            | "and"
-            | "for"
-            | "are"
-            | "but"
-            | "not"
-            | "you"
-            | "all"
-            | "can"
-            | "her"
-            | "was"
-            | "one"
-            | "our"
-            | "out"
-            | "day"
-            | "get"
-            | "has"
-            | "him"
-            | "his"
-            | "how"
-            | "man"
-            | "new"
-            | "now"
-            | "old"
-            | "see"
-            | "two"
-            | "way"
-            | "who"
-            | "boy"
-            | "did"
-            | "its"
-            | "let"
-            | "put"
-            | "say"
-            | "she"
-            | "too"
-            | "use"
-            | "that"
-            | "with"
-            | "have"
-            | "this"
-            | "will"
-            | "your"
-            | "from"
-            | "they"
-            | "know"
-            | "want"
-            | "been"
-            | "good"
-            | "much"
-            | "some"
-            | "time"
-            | "very"
-            | "when"
-            | "come"
-            | "here"
-            | "just"
-            | "like"
-            | "long"
-            | "make"
-            | "many"
-            | "more"
-            | "only"
-            | "over"
-            | "such"
-            | "take"
-            | "than"
-            | "them"
-            | "well"
-            | "were"
-            | "what"
-            | "read"
-            | "open"
-            | "turn"
-            | "book"
-            | "bible"
-            | "chapter"
-            | "verse"
-            | "verses"
-            | "god"
-            | "lord"
-            | "jesus"
-            | "christ"
-            | "amen"
-            | "hallelujah"
-            | "praise"
-            | "church"
-            | "people"
-            | "world"
-            | "word"
-            | "today"
-            | "about"
-            | "after"
-            | "again"
-            | "being"
-            | "could"
-            | "every"
-            | "first"
-            | "found"
-            | "great"
-            | "house"
-            | "might"
-            | "never"
-            | "other"
-            | "place"
-            | "right"
-            | "shall"
-            | "should"
-            | "still"
-            | "their"
-            | "there"
-            | "these"
-            | "thing"
-            | "think"
-            | "those"
-            | "three"
-            | "under"
-            | "where"
-            | "which"
-            | "while"
-            | "would"
-            | "years"
-            | "look"
-            | "life"
-            | "love"
-            | "work"
-            | "said"
-            | "says"
-            | "told"
-            | "gave"
-            | "going"
-            | "into"
-            | "back"
-            | "down"
-            | "even"
-            | "then"
-    )
+    NON_BOOK_STOPWORDS.binary_search(&w).is_ok()
 }
 
 /// Curated spoken & multi-accent ASR aliases (covering Nigerian, West/East African, British,
@@ -1970,66 +1849,15 @@ pub fn suggest_verses(
     out
 }
 
+const PARAPHRASE_EXTRA_STOPWORDS: &[&str] = &[
+    "about", "because", "bible", "cannot", "cant", "could", "david", "doesnt", "dont", "jesus",
+    "john", "just", "like", "make", "makes", "moses", "much", "own", "paul", "people",
+    "person", "peter", "really", "remember", "says", "scripture", "should", "somebody", "someone", "something",
+    "talking", "talks", "verse", "verses", "very", "wont", "would",
+];
+
 fn is_paraphrase_stopword(w: &str) -> bool {
-    is_quote_stopword(w)
-        || matches!(
-            w,
-            "verse"
-                | "verses"
-                | "bible"
-                | "scripture"
-                | "says"
-                | "said"
-                | "talks"
-                | "talking"
-                | "about"
-                | "where"
-                | "remember"
-                | "something"
-                | "somebody"
-                | "someone"
-                | "people"
-                | "person"
-                | "really"
-                | "just"
-                | "like"
-                | "paul"
-                | "jesus"
-                | "david"
-                | "moses"
-                | "peter"
-                | "john"
-                | "dont"
-                | "doesnt"
-                | "cannot"
-                | "cant"
-                | "wont"
-                | "makes"
-                | "make"
-                | "because"
-                | "has"
-                | "have"
-                | "had"
-                | "own"
-                | "very"
-                | "much"
-                | "also"
-                | "then"
-                | "than"
-                | "into"
-                | "from"
-                | "that"
-                | "this"
-                | "them"
-                | "they"
-                | "their"
-                | "there"
-                | "with"
-                | "will"
-                | "would"
-                | "could"
-                | "should"
-        )
+    is_quote_stopword(w) || PARAPHRASE_EXTRA_STOPWORDS.binary_search(&w).is_ok()
 }
 
 fn light_stem(w: &str) -> String {
@@ -2148,68 +1976,17 @@ fn normalize_words(text: &str) -> Vec<String> {
     out
 }
 
+const QUOTE_STOPWORDS: &[&str] = &[
+    "all", "also", "and", "are", "but", "can", "did", "for", "from", "had",
+    "has", "hath", "have", "her", "him", "his", "into", "may", "not", "now",
+    "one", "our", "out", "over", "said", "saith", "shall", "she", "than", "that",
+    "the", "thee", "their", "them", "then", "there", "these", "they", "this", "those",
+    "thou", "thy", "two", "unto", "upon", "was", "were", "what", "when", "where",
+    "which", "who", "will", "with", "ye", "you", "your",
+];
+
 fn is_quote_stopword(w: &str) -> bool {
-    w.len() <= 2
-        || matches!(
-            w,
-            "the"
-                | "and"
-                | "that"
-                | "for"
-                | "with"
-                | "not"
-                | "but"
-                | "his"
-                | "her"
-                | "him"
-                | "she"
-                | "they"
-                | "them"
-                | "their"
-                | "you"
-                | "your"
-                | "unto"
-                | "into"
-                | "from"
-                | "shall"
-                | "will"
-                | "was"
-                | "were"
-                | "are"
-                | "have"
-                | "hath"
-                | "had"
-                | "this"
-                | "these"
-                | "those"
-                | "said"
-                | "saith"
-                | "all"
-                | "who"
-                | "which"
-                | "what"
-                | "when"
-                | "where"
-                | "there"
-                | "then"
-                | "also"
-                | "now"
-                | "our"
-                | "out"
-                | "upon"
-                | "over"
-                | "than"
-                | "one"
-                | "two"
-                | "thy"
-                | "thee"
-                | "thou"
-                | "ye"
-                | "may"
-                | "can"
-                | "did"
-                | "has"
-        )
+    w.len() <= 2 || QUOTE_STOPWORDS.binary_search(&w).is_ok()
 }
 
 #[derive(Debug, Clone)]

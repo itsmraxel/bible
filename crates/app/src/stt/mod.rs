@@ -148,10 +148,6 @@ impl SttController {
         self.session_recorder.active_batch_dir()
     }
 
-    pub fn active_source_mode(&self) -> Option<AudioSourceMode> {
-        self.capture.as_ref().map(|c| c.source_mode)
-    }
-
     pub fn needs_background_poll(&self) -> bool {
         self.is_recording()
             || self.is_active()
@@ -389,46 +385,6 @@ impl SttController {
                         self.session_recorder.last_notice = Some(format!("Recording audio error: {e}"));
                     }
                 }
-            }
-        }
-    }
-
-    pub fn switch_recording_source(&mut self, source_mode: AudioSourceMode, preferred_device: Option<&str>) {
-        if !self.is_recording() || self.capture_owner != CaptureOwner::RecordingOnly {
-            return;
-        }
-        let prev_mode = self.capture.as_ref().map(|c| c.source_mode);
-        self.capture = None;
-        match AudioCapture::start(
-            source_mode,
-            preferred_device,
-            None,
-            self.session_recorder.sink.clone(),
-            self.rms_bits.clone(),
-        ) {
-            Ok(c) => {
-                self.capture = Some(c);
-                self.capture_owner = CaptureOwner::RecordingOnly;
-                self.session_recorder.last_notice =
-                    Some(format!("Switched recording input to {}.", source_mode.short_label()));
-            }
-            Err(e) => {
-                self.status = SttStatus::Error(format!("Audio error: {e}"));
-                if let Some(prev) = prev_mode
-                    && let Ok(c) = AudioCapture::start(
-                        prev,
-                        preferred_device,
-                        None,
-                        self.session_recorder.sink.clone(),
-                        self.rms_bits.clone(),
-                    )
-                {
-                    self.capture = Some(c);
-                    self.capture_owner = CaptureOwner::RecordingOnly;
-                    return;
-                }
-                let _ = self.stop_recording();
-                self.session_recorder.last_notice = Some(format!("Recording stopped — audio error: {e}"));
             }
         }
     }
