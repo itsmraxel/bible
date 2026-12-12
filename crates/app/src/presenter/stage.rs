@@ -117,6 +117,7 @@ struct StageLayoutKey {
     translation_abbrev: String,
     w_bucket: i32,
     h_bucket: i32,
+    ppp_bucket: i32,
     stage_theme: StageTheme,
     app_theme: Theme,
     colors: StageColors,
@@ -220,6 +221,7 @@ pub(super) fn paint_stage(
                 translation_abbrev: current.translation_abbrev.clone(),
                 w_bucket: (w * 2.0).round() as i32,
                 h_bucket: (h * 2.0).round() as i32,
+                ppp_bucket: (ui.ctx().pixels_per_point() * 100.0).round() as i32,
                 stage_theme,
                 app_theme,
                 colors,
@@ -668,7 +670,15 @@ pub(super) fn find_pos(entries: &[(u32, u8, u8)], verse_num: u8) -> Option<usize
     Some(entries.len() - 1)
 }
 
-fn make_resolved(
+pub(super) fn library_abbrev(library: &Library, translation_id: &str) -> String {
+    library
+        .get(translation_id)
+        .map(|e| e.meta.abbrev.clone())
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| translation_id.to_uppercase())
+}
+
+pub(super) fn make_resolved(
     library: &Library,
     translation_id: &str,
     t: Arc<Translation>,
@@ -677,7 +687,11 @@ fn make_resolved(
     end_verse: u8,
 ) -> ResolvedVerse {
     let reference_label = format_ref(&t, vref, end_verse);
-    let translation_abbrev = t.meta.abbrev.clone();
+    let translation_abbrev = if !t.meta.abbrev.is_empty() {
+        t.meta.abbrev.clone()
+    } else {
+        library_abbrev(library, translation_id)
+    };
     let copyright = library.get(translation_id).map(|e| e.copyright()).unwrap_or_default();
     ResolvedVerse {
         vref,
@@ -694,10 +708,7 @@ fn make_resolved(
 /// Resolves the previous, active, and next verses (across chapter/book boundaries) with online prefetch.
 pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) -> StageContent {
     let cur_ch = target.chapter_idx();
-    let abbrev = library
-        .get(translation_id)
-        .map(|e| e.meta.abbrev.clone())
-        .unwrap_or_else(|| translation_id.to_uppercase());
+    let abbrev = library_abbrev(library, translation_id);
     let fallback_label = format!("{} {}:{}", target.book.ref_name(), target.chapter, target.verse);
 
     match library.chapter(translation_id, cur_ch) {

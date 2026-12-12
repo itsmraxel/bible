@@ -2047,7 +2047,7 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
     let is_live = stt.is_active() || stt.is_recording();
     let level = (stt.level() * 3.5).clamp(0.0, 1.0);
 
-    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
+    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
         let right = r.right() - 16.0;
         let cy = r.center().y;
         match i {
@@ -2227,6 +2227,22 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
                 });
             }
             6 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Clean stage (hide top bar & HUD)",
+                    Some("Keep fullscreen stage distraction-free for calls; press H to toggle controls on demand"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("presenter-clean-stage"),
+                    &mut settings.presenter_clean_stage,
+                );
+            }
+            7 => {
                 row_label(
                     ui,
                     p,
