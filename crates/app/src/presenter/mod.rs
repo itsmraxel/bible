@@ -17,6 +17,11 @@ mod voice;
 pub use stage::{ResolvedVerse, StageContent, StageTheme, next_verse_ref, prev_verse_ref, resolve_stage};
 pub use voice::{AutoRecovery, ParaphraseMode, PendingJump, VoiceBanner, VoiceSuggestion};
 
+/// Stable `ViewportId` for the secondary OS Projector Window (`Bible — Projector`).
+pub fn projector_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("projector")
+}
+
 use std::collections::HashMap;
 
 use bible_core::books::BookId;
@@ -38,7 +43,7 @@ use crate::sermon;
 use crate::stt::SttController;
 use crate::stt::audio::AudioSourceMode;
 use crate::stt::engine::SttStatus;
-use crate::theme::{self, Theme};
+use crate::theme;
 use crate::widgets::{self, Button, CapsuleButton, Kind};
 
 use console::{ChapterListCache, SearchCache, show_recording_pill_left, show_translation_popup};
@@ -60,6 +65,16 @@ pub struct Presenter {
     pub projector_fullscreen: bool,
     pub blackout: bool,
     pub show_next_preview: bool,
+    /// When `true` (default), Single-Screen fullscreen stage stays completely distraction-free:
+    /// no hover-triggered top control bar, no bottom-left transcript caption, and no floating HUD
+    /// overlays over the projected Scripture (press `H` to reveal controls on demand).
+    pub clean_stage: bool,
+    /// Explicit one-session toggle (`H` key) to show the floating Single-Screen control bar while
+    /// `clean_stage` is enabled.
+    show_stage_hud: bool,
+    /// Pending fullscreen command queued from the Operator Console (`F` key / Stage menu) to apply
+    /// to the secondary Projector Window on the same frame.
+    projector_fullscreen_cmd: Option<bool>,
     pub stage_theme: StageTheme,
     pub verse: VerseRef,
     /// Quick reference input in the Operator Console.
@@ -159,6 +174,9 @@ impl Default for Presenter {
             projector_fullscreen: false,
             blackout: false,
             show_next_preview: true,
+            clean_stage: true,
+            show_stage_hud: false,
+            projector_fullscreen_cmd: None,
             stage_theme: StageTheme::PureBlack,
             verse: VerseRef::new(BookId(42), 3, 16), // John 3:16 default
             jump_input: String::new(),
@@ -220,6 +238,7 @@ impl Presenter {
                 .collect(),
             stage_theme: settings.presenter_stage_theme,
             show_next_preview: settings.presenter_show_next_preview,
+            clean_stage: settings.presenter_clean_stage,
             ..Self::default()
         }
     }
@@ -241,6 +260,9 @@ impl Presenter {
         }
         if settings.presenter_show_next_preview != self.show_next_preview {
             settings.presenter_show_next_preview = self.show_next_preview;
+        }
+        if settings.presenter_clean_stage != self.clean_stage {
+            settings.presenter_clean_stage = self.clean_stage;
         }
     }
 
@@ -330,6 +352,8 @@ impl Presenter {
         self.active = false;
         self.projector_window = false;
         self.projector_fullscreen = false;
+        self.projector_fullscreen_cmd = None;
+        self.show_stage_hud = false;
         self.confirm_exit_open = false;
         self.browse_chapter = None;
         self.picker_open = false;
@@ -508,6 +532,10 @@ impl Presenter {
             self.clear_voice_banner();
             return false;
         }
+        if self.show_stage_hud {
+            self.show_stage_hud = false;
+            return false;
+        }
         if is_recording || self.projector_window {
             self.confirm_exit_open = true;
             return false;
@@ -675,10 +703,16 @@ impl Presenter {
         }
 
         // Advance transition spring.
-        let transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
+        let mut transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
         if self.verse_anim.moving() {
             ctx.request_repaint();
+            if self.projector_window {
+                ctx.request_repaint_of(projector_viewport_id());
+            }
         }
+
+        // Sync `clean_stage` preference if changed externally (e.g. Settings).
+        self.clean_stage = settings.presenter_clean_stage;
 
         // Handle presenter keyboard navigation (when not typing in a text input).
         let typing = ctx.egui_wants_keyboard_input();
@@ -748,6 +782,9 @@ impl Presenter {
         }
         if verse_changed {
             ctx.request_repaint();
+            if self.projector_window {
+                ctx.request_repaint_of(projector_viewport_id());
+            }
         }
         // Lazily load cached local ONNX semantic index on background thread when installed.
         // Do NOT retry automatically on `SemanticStatus::Error(_)` to avoid infinite thread-spawn loops.
@@ -770,31 +807,25 @@ impl Presenter {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
-        let blackout_t = ctx.animate_bool_with_time(
+        let mut blackout_t = ctx.animate_bool_with_time(
             Id::unique("presenter-blackout"),
             self.blackout,
             if settings.reduce_motion { 0.0 } else { 0.22 },
         );
+        if self.projector_window && blackout_t > 0.001 && blackout_t < 0.999 {
+            ctx.request_repaint_of(projector_viewport_id());
+        }
 
-        let stage_colors = self.stage_theme.colors(settings.theme);
+        let mut stage_colors = self.stage_theme.colors(settings.theme);
 
         if self.projector_window {
-            // 1. Secondary native OS projector window (pure stage output).
-            if !crate::offscreen() {
-                self.show_projector_viewport(
-                    &ctx,
-                    library,
-                    &translation_id,
-                    &content,
-                    settings.theme,
-                    stage_colors,
-                    settings.typo.red_letters,
-                    transition,
-                    blackout_t,
-                    now,
-                );
-            }
-            // 2. Main window becomes the Operator Console.
+            // 1. Run Operator Console FIRST so any verse click, jump, translation switch, blank
+            //    toggle, or theme/wheel change renders to the Projector Window on this exact frame.
+            let pre_verse = self.verse;
+            let pre_trans = settings.translation.clone();
+            let pre_blackout = self.blackout;
+            let pre_theme = self.stage_theme;
+            let pre_wheel = self.show_next_preview;
             self.show_operator_console(
                 ui,
                 library,
@@ -807,6 +838,48 @@ impl Presenter {
                 now,
                 actions,
             );
+            let console_mutated = self.verse != pre_verse
+                || settings.translation != pre_trans
+                || self.blackout != pre_blackout
+                || self.stage_theme != pre_theme
+                || self.show_next_preview != pre_wheel
+                || self.projector_fullscreen_cmd.is_some();
+            if console_mutated {
+                if self.verse != pre_verse || settings.translation != pre_trans {
+                    content = self.resolve(library, &settings.translation);
+                    self.sync_tracker(&content);
+                }
+                if self.blackout != pre_blackout {
+                    blackout_t = ctx.animate_bool_with_time(
+                        Id::unique("presenter-blackout"),
+                        self.blackout,
+                        if settings.reduce_motion { 0.0 } else { 0.22 },
+                    );
+                }
+                stage_colors = self.stage_theme.colors(settings.theme);
+                transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
+                ctx.request_repaint();
+                if self.projector_window {
+                    ctx.request_repaint_of(projector_viewport_id());
+                }
+            }
+            // Snapshot translation after console interactions as well.
+            let proj_translation_id = settings.translation.clone();
+            // 2. Secondary native OS projector window (pure chromeless stage output).
+            if self.projector_window && !crate::offscreen() {
+                self.show_projector_viewport(
+                    &ctx,
+                    library,
+                    settings,
+                    stt,
+                    &proj_translation_id,
+                    &content,
+                    stage_colors,
+                    transition,
+                    blackout_t,
+                    now,
+                );
+            }
         } else {
             // Single-screen stage mode.
             let full = ui.max_rect();
@@ -826,14 +899,24 @@ impl Presenter {
                 &mut self.stage_cache.main,
             );
 
+            let hide_stage_chrome = self.clean_stage && !self.show_stage_hud;
             // Allocate stage click region BEFORE controls so floating controls sit above it in egui's
             // hit-test order, then filter out any click inside floating pill/bar rectangles.
-            let click_rect = Rect::from_min_max(pos2(full.left(), full.top() + 72.0), full.max);
+            let click_rect = if hide_stage_chrome {
+                full
+            } else {
+                Rect::from_min_max(pos2(full.left(), full.top() + 72.0), full.max)
+            };
             let stage_resp = ui.interact(click_rect, Id::unique("presenter-stage-click"), Sense::click());
 
-            // Auto-hiding minimal controls & floating voice HUD pills.
-            let blocked_rects =
-                self.single_screen_controls(ui, full, stage_colors, library, settings, stt, now, actions);
+            // In Clean Stage mode (default), never auto-show the top bar, bottom-left transcript
+            // caption, or floating voice HUD pills over the shared fullscreen stage. Press `H` to
+            // toggle controls on demand.
+            let blocked_rects = if hide_stage_chrome {
+                Vec::new()
+            } else {
+                self.single_screen_controls(ui, full, stage_colors, library, settings, stt, now, actions)
+            };
 
             // Click upper 30% (previous verse) to roll back; lower 70% (active / next verse) to advance.
             if self.active
@@ -877,6 +960,8 @@ impl Presenter {
         let mut toggle_preview = false;
         let mut toggle_listen = false;
         let mut toggle_record = false;
+        let mut toggle_fullscreen = false;
+        let mut toggle_hud = false;
         let mut go_back = false;
         let mut go_main = false;
         let mut focus_jump = false;
@@ -918,6 +1003,12 @@ impl Presenter {
             }
             if i.consume_key(Modifiers::NONE, Key::R) {
                 toggle_record = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::F) {
+                toggle_fullscreen = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::H) {
+                toggle_hud = true;
             }
             if i.consume_key(Modifiers::NONE, Key::Z) {
                 go_back = true;
@@ -966,6 +1057,20 @@ impl Presenter {
             }
             if toggle_record {
                 self.toggle_recording(ctx, library, settings, stt);
+            }
+            if toggle_fullscreen {
+                if self.projector_window {
+                    self.projector_fullscreen_cmd = Some(!self.projector_fullscreen);
+                    ctx.request_repaint_of(projector_viewport_id());
+                } else if !crate::offscreen() {
+                    let cur_fs = ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.entered_fullscreen);
+                    let want = !cur_fs;
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(want));
+                    self.entered_fullscreen = want;
+                }
+            }
+            if toggle_hud && !self.projector_window {
+                self.show_stage_hud = !self.show_stage_hud;
             }
             if go_back && !self.undo_auto_paraphrase(now) {
                 self.smart_go_back(library, &settings.translation, now);
@@ -1072,34 +1177,53 @@ impl Presenter {
         &mut self,
         ctx: &egui::Context,
         library: &Library,
+        settings: &mut Settings,
+        stt: &mut SttController,
         translation_id: &str,
         content: &StageContent,
-        app_theme: Theme,
         colors: StageColors,
-        red_letters: bool,
         transition: f32,
         blackout_t: f32,
         now: f64,
     ) {
-        let builder = ViewportBuilder::default()
+        let mut builder = ViewportBuilder::default()
             .with_title("Bible — Projector")
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([640.0, 360.0]);
+        #[cfg(target_os = "macos")]
+        {
+            // Pure edge-to-edge stage with zero title bar, title text, or traffic lights even
+            // when windowed/screen-shared on calls; dragging the stage moves it between displays.
+            builder = builder
+                .with_fullsize_content_view(true)
+                .with_titlebar_shown(false)
+                .with_title_shown(false)
+                .with_titlebar_buttons_shown(false)
+                .with_movable_by_background(true);
+        }
         let mut close_projector = false;
         let mut toggle_fs = false;
         let mut os_fullscreen: Option<bool> = None;
         let mut key_next = false;
         let mut key_prev = false;
         let mut key_blackout = false;
+        let mut key_preview = false;
+        let mut key_listen = false;
+        let mut key_record = false;
+        let mut key_back = false;
+        let mut key_main = false;
 
         let stage_theme = self.stage_theme;
+        let app_theme = settings.theme;
+        let red_letters = settings.typo.red_letters;
         let show_preview = self.show_next_preview;
         let want_fs = self.projector_fullscreen;
+        let external_fs_cmd = self.projector_fullscreen_cmd.take();
         let roll_dir = self.roll_dir;
         let mut proj_scroll_y = 0.0_f32;
         let mut main_cache = self.stage_cache.main.take();
 
-        ctx.show_viewport_immediate(ViewportId::from_hash_of("projector"), builder, |ui, _class| {
+        ctx.show_viewport_immediate(projector_viewport_id(), builder, |ui, _class| {
             let vctx = ui.ctx().clone();
             os_fullscreen = vctx.input(|i| i.viewport().fullscreen);
             if vctx.input(|i| i.viewport().close_requested()) {
@@ -1112,17 +1236,34 @@ impl Presenter {
                     || i.consume_key(Modifiers::NONE, Key::ArrowRight)
                     || i.consume_key(Modifiers::NONE, Key::ArrowDown)
                     || i.consume_key(Modifiers::NONE, Key::PageDown)
+                    || i.consume_key(Modifiers::NONE, Key::Enter)
                 {
                     key_next = true;
                 }
                 if i.consume_key(Modifiers::NONE, Key::ArrowLeft)
                     || i.consume_key(Modifiers::NONE, Key::ArrowUp)
                     || i.consume_key(Modifiers::NONE, Key::PageUp)
+                    || i.consume_key(Modifiers::NONE, Key::Backspace)
                 {
                     key_prev = true;
                 }
                 if i.consume_key(Modifiers::NONE, Key::B) {
                     key_blackout = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::P) {
+                    key_preview = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::L) {
+                    key_listen = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::R) {
+                    key_record = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::Z) {
+                    key_back = true;
+                }
+                if i.consume_key(Modifiers::NONE, Key::M) {
+                    key_main = true;
                 }
                 if i.consume_key(Modifiers::NONE, Key::F) {
                     toggle_fs = true;
@@ -1153,21 +1294,41 @@ impl Presenter {
             if resp.double_clicked() {
                 toggle_fs = true;
             }
-            if toggle_fs {
-                vctx.send_viewport_cmd(ViewportCommand::Fullscreen(!cur_fs));
+            let target_fs = if let Some(cmd_fs) = external_fs_cmd {
+                Some(cmd_fs)
+            } else if toggle_fs {
+                Some(!cur_fs)
+            } else {
+                None
+            };
+            if let Some(fs) = target_fs {
+                main_cache = None;
+                vctx.send_viewport_cmd(ViewportCommand::Fullscreen(fs));
             }
         });
 
         self.stage_cache.main = main_cache;
 
+        let prev_fs = self.projector_fullscreen;
         if close_projector {
             self.projector_window = false;
             self.projector_fullscreen = false;
+            settings.presenter_projector_mode = false;
+            if !crate::offscreen() {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                self.entered_fullscreen = true;
+            }
+        } else if let Some(cmd_fs) = external_fs_cmd {
+            self.projector_fullscreen = cmd_fs;
         } else if toggle_fs {
             let cur_fs = os_fullscreen.unwrap_or(self.projector_fullscreen);
             self.projector_fullscreen = !cur_fs;
         } else if let Some(fs) = os_fullscreen {
             self.projector_fullscreen = fs;
+        }
+        let fs_changed = self.projector_fullscreen != prev_fs;
+        if fs_changed {
+            self.stage_cache.main = None;
         }
         if key_next {
             self.step_next(library, translation_id, now);
@@ -1178,10 +1339,41 @@ impl Presenter {
         if key_blackout {
             self.blackout = !self.blackout;
         }
+        if key_preview {
+            self.show_next_preview = !self.show_next_preview;
+        }
+        if key_listen {
+            self.toggle_listening(ctx, library, settings, stt);
+        }
+        if key_record {
+            self.toggle_recording(ctx, library, settings, stt);
+        }
+        if key_back && !self.undo_auto_paraphrase(now) {
+            self.smart_go_back(library, translation_id, now);
+        }
+        if key_main {
+            self.return_to_main_text(now);
+        }
         let scrolled =
             proj_scroll_y.abs() > 0.01 && self.handle_scroll(proj_scroll_y, library, translation_id, now);
-        if key_next || key_prev || key_blackout || toggle_fs || close_projector || scrolled {
+        if key_next
+            || key_prev
+            || key_blackout
+            || key_preview
+            || key_listen
+            || key_record
+            || key_back
+            || key_main
+            || toggle_fs
+            || external_fs_cmd.is_some()
+            || fs_changed
+            || close_projector
+            || scrolled
+        {
             ctx.request_repaint();
+            if self.projector_window {
+                ctx.request_repaint_of(projector_viewport_id());
+            }
         }
     }
 
@@ -1345,7 +1537,8 @@ impl Presenter {
         }
 
         // Subtle bottom-left live mic / recording indicator + theme-aware "Heard:" caption when top bar is hidden.
-        let near = ctx.input(|i| i.pointer.hover_pos().is_some_and(|q| q.y < full.top() + 84.0))
+        let near = self.show_stage_hud
+            || ctx.input(|i| i.pointer.hover_pos().is_some_and(|q| q.y < full.top() + 84.0))
             || matches!(stt.status, SttStatus::Error(_))
             || stt.download.is_some();
         if !near && (stt.is_active() || stt.is_recording()) {
@@ -2275,5 +2468,66 @@ mod tests {
         assert!(!p.poll_pending_voice_paraphrase(&lib, &settings, &mut sem, 5.0));
         assert!(p.pending_voice_paraphrase.is_none());
         assert_eq!(p.verse, ps23);
+    }
+
+    #[test]
+    fn ruc249_clean_stage_defaults_on_persists_and_esc_hides_explicit_hud_first() {
+        let mut settings = Settings::default();
+        assert!(settings.presenter_clean_stage, "clean_stage should default on for distraction-free calls");
+
+        let mut p = Presenter::from_settings(&settings);
+        assert!(p.clean_stage);
+        assert!(!p.show_stage_hud);
+
+        // Explicitly revealing HUD via `H` is dismissed by `Esc` before exiting presentation mode.
+        p.show_stage_hud = true;
+        assert!(!p.handle_escape_layer(false), "first Esc should dismiss explicit stage HUD");
+        assert!(!p.show_stage_hud);
+        assert!(p.handle_escape_layer(false), "second Esc exits clean single-screen stage");
+
+        // Persisting clean_stage back to Settings round-trips cleanly.
+        p.clean_stage = false;
+        p.sync_to_settings(&mut settings);
+        assert!(!settings.presenter_clean_stage);
+        assert!(!Presenter::from_settings(&settings).clean_stage);
+    }
+
+    #[test]
+    fn ruc249_fullscreen_transitions_and_operator_f_shortcut_preserve_projected_verse() {
+        let lib = test_library();
+        let settings = Settings::default();
+        let mut stt = SttController::default();
+        let ctx = egui::Context::default();
+
+        let mat1_3 = VerseRef::new(BookId(39), 1, 3);
+        let mut p = Presenter::default();
+        p.enter_mode(&ctx, mat1_3, true);
+        assert!(p.active && p.projector_window);
+        assert_eq!(p.verse, mat1_3);
+
+        // Pressing `F` in Operator Console queues fullscreen toggle for the Projector Window
+        // while keeping the exact projected verse intact.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(input, |_| {
+            p.handle_keys(&ctx, &lib, &settings, &mut stt, 2.0);
+        });
+        out.textures_delta.clear();
+        assert_eq!(p.projector_fullscreen_cmd, Some(true));
+        assert_eq!(p.verse, mat1_3);
+
+        // Switching between Dual-Screen and Single-Screen fullscreen preserves the projected verse.
+        p.toggle_projector_window(&ctx);
+        assert!(!p.projector_window);
+        assert_eq!(p.verse, mat1_3);
+        p.toggle_projector_window(&ctx);
+        assert!(p.projector_window);
+        assert_eq!(p.verse, mat1_3);
     }
 }

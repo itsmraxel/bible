@@ -90,6 +90,10 @@ pub struct Settings {
     /// Persisted Presentation Mode previous/next wheel context toggle.
     #[serde(default = "yes")]
     pub presenter_show_next_preview: bool,
+    /// Hide the floating top control bar and stage overlays in Single-Screen fullscreen presentation
+    /// (ideal when screen-sharing on calls; press `H` to reveal controls on demand).
+    #[serde(default = "yes")]
+    pub presenter_clean_stage: bool,
     /// Persisted pinned Main Sermon Text in Presentation Mode.
     #[serde(default)]
     pub presenter_main_text: Option<SavedVerse>,
@@ -166,6 +170,7 @@ impl Default for Settings {
             presenter_projector_mode: false,
             presenter_stage_theme: crate::presenter::StageTheme::PureBlack,
             presenter_show_next_preview: true,
+            presenter_clean_stage: true,
             presenter_main_text: None,
             presenter_service_queue: Vec::new(),
             sermon_auto_clean_transcribe: false,
@@ -407,6 +412,10 @@ pub struct BibleApp {
     focus: bool,
     /// Presentation / Projection mode with faded next-verse preview.
     presenter: crate::presenter::Presenter,
+    /// One-shot guard so `App::logic` requests exactly one `RequestPaintWhileHidden` pass per wake
+    /// when macOS marks the main/projector window occluded (e.g. separate fullscreen Space or
+    /// covered by a Zoom/Meet call window while screen-sharing).
+    hidden_paint_requested: bool,
     stt: crate::stt::SttController,
     /// Screenshots: show focus mode's reveal bar as if the pointer were at the top.
     focus_reveal: bool,
@@ -548,6 +557,7 @@ impl BibleApp {
             reminded: None,
             focus: false,
             presenter: crate::presenter::Presenter::from_settings(&settings),
+            hidden_paint_requested: false,
             stt: crate::stt::SttController::default(),
             focus_reveal: false,
             backup_checked: None,
@@ -852,6 +862,9 @@ impl BibleApp {
                     self.settings.parallel.retain(|p| *p != id);
                     self.library.warm(&[id]);
                     self.sidebar.invalidate_search();
+                    if self.presenter.active && self.presenter.projector_window {
+                        ctx.request_repaint_of(crate::presenter::projector_viewport_id());
+                    }
                 }
             }
             Action::TranslationNumber(n) => {
@@ -977,7 +990,9 @@ impl BibleApp {
                     return;
                 }
                 let refs = self.reader.selected_refs();
-                if let Ok(t) = self.library.load(&self.settings.translation) {
+                if let Some(first) = refs.first()
+                    && let Some(t) = self.chapter_text(&self.settings.translation, first.chapter_idx())
+                {
                     let text: Vec<String> =
                         refs.iter().filter_map(|v| t.find(*v)).map(|v| v.plain_text()).collect();
                     if !text.is_empty() {
@@ -1010,7 +1025,8 @@ impl BibleApp {
                 if refs.is_empty() {
                     return;
                 }
-                if let Ok(t) = self.library.load(&self.settings.translation)
+                if let Some(first) = refs.first()
+                    && let Some(t) = self.chapter_text(&self.settings.translation, first.chapter_idx())
                     && let Some(text) = bible_core::copy::format_verses(&t, &refs)
                 {
                     ctx.copy_text(text);
@@ -2782,7 +2798,25 @@ impl BibleApp {
 }
 
 impl eframe::App for BibleApp {
+    /// Runs when `eframe` skips `ui()` because the window is occluded or in another macOS Space
+    /// (for example, when the Projector Window is in its own fullscreen Space or a call window
+    /// covers the shared presentation window). Requesting `RequestPaintWhileHidden` keeps live STT
+    /// polling and stage/projector rendering alive so projected verses never freeze.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.hidden_paint_requested
+            && (self.presenter.active || self.stt.needs_background_poll())
+        {
+            self.hidden_paint_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+            if self.presenter.active && self.presenter.projector_window {
+                ctx.request_repaint_of(crate::presenter::projector_viewport_id());
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.hidden_paint_requested = false;
         let frame_start = Instant::now();
         if self.startup.frames < 2 {
             crate::trace(self.startup.t0, &format!("frame {} start", self.startup.frames));
@@ -2838,6 +2872,8 @@ impl eframe::App for BibleApp {
         let p = self.settings.theme.palette();
 
         self.chrome = chrome(frame, &ctx);
+        #[cfg(target_os = "macos")]
+        self.toolbar_items.clear();
         if let Some(onboarding) = &mut self.onboarding {
             let done = egui::CentralPanel::default()
                 .frame(Frame::NONE)
@@ -2852,10 +2888,16 @@ impl eframe::App for BibleApp {
             return;
         }
         if self.presenter.active {
+            let was_active = self.presenter.active;
             egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 self.presenter.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions);
             });
             self.presenter.sync_to_settings(&mut self.settings);
+            if was_active && !self.presenter.active {
+                // Keep the reader aligned with the last projected verse so re-entering Presentation
+                // Mode picks up right where the presenter left off.
+                self.reader.jump(self.presenter.verse.chapter_idx(), Some(self.presenter.verse.verse), false);
+            }
             self.end_frame(&ctx, frame, frame_start, actions);
             return;
         }
@@ -2864,8 +2906,6 @@ impl eframe::App for BibleApp {
         if self.stt.needs_background_poll() {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
-        #[cfg(target_os = "macos")]
-        self.toolbar_items.clear();
         // The sidebar slides in from the window's edge at its full width, so nothing in it is laid
         // out again, while the main area beside it narrows; a spring drives both.
         let open = self.sidebar_open_fraction(&ctx, frame);
@@ -3176,9 +3216,14 @@ impl eframe::App for BibleApp {
                 }
             }
         }
+        let share_t = self.share_sheet.as_ref().and_then(|sheet| {
+            sheet
+                .chapter()
+                .and_then(|c| self.chapter_text(&self.settings.translation, c))
+                .or_else(|| self.library.load(&self.settings.translation).ok())
+        });
         if let Some(sheet) = &mut self.share_sheet {
-            let t = self.library.load(&self.settings.translation).ok();
-            match sheet.show(&ctx, p, t.as_ref(), &mut self.settings.share) {
+            match sheet.show(&ctx, p, share_t.as_ref(), &mut self.settings.share) {
                 crate::share_sheet::Outcome::Open => {
                     if sheet.waiting() {
                         ctx.request_repaint();

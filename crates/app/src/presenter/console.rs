@@ -174,7 +174,7 @@ impl Presenter {
         }
         rx = sr.left() - 6.0;
 
-        // Compact Stage › menu grouping Stage Theme + Previous/Next Wheel toggle.
+        // Compact Stage › menu grouping Stage Theme + Previous/Next Wheel + Projector Fullscreen + Clean Stage.
         let (tr, tresp) = Button::new(Kind::Secondary, "Stage ›").small().show_right(
             ui,
             p,
@@ -183,7 +183,7 @@ impl Presenter {
             Id::unique("op-stage-menu"),
         );
         crate::menu::popup(&tresp, p).show(|ui| {
-            ui.set_min_width(196.0);
+            ui.set_min_width(216.0);
             ui.label(egui::RichText::new("STAGE THEME").size(10.0).strong().color(p.ink_3));
             for theme in StageTheme::ALL {
                 if ui.selectable_label(self.stage_theme == theme, theme.label()).clicked() {
@@ -195,6 +195,23 @@ impl Presenter {
                 if self.show_next_preview { "Wheel Context: On (P)" } else { "Wheel Context: Off (P)" };
             if ui.selectable_label(self.show_next_preview, wheel_lbl).clicked() {
                 self.show_next_preview = !self.show_next_preview;
+            }
+            let proj_fs_lbl = if self.projector_fullscreen {
+                "Exit Projector Fullscreen (F)"
+            } else {
+                "Projector Fullscreen (F)"
+            };
+            if ui.selectable_label(self.projector_fullscreen, proj_fs_lbl).clicked() {
+                self.projector_fullscreen_cmd = Some(!self.projector_fullscreen);
+            }
+            let clean_lbl = if self.clean_stage {
+                "Clean Stage (No Top Bar): On"
+            } else {
+                "Clean Stage (No Top Bar): Off"
+            };
+            if ui.selectable_label(self.clean_stage, clean_lbl).clicked() {
+                self.clean_stage = !self.clean_stage;
+                settings.presenter_clean_stage = self.clean_stage;
             }
         });
         rx = tr.left() - 6.0;
@@ -372,7 +389,7 @@ impl Presenter {
         ui.painter().text(
             pos2(mon_rect.left(), mon_rect.top() - 10.0),
             Align2::LEFT_BOTTOM,
-            "LIVE PROJECTOR OUTPUT (drag the Projector window to your 2nd display and press F for fullscreen)",
+            "LIVE PROJECTOR OUTPUT (drag the chromeless Projector window to a 2nd display or press F for fullscreen)",
             theme::ui_medium(11.0),
             p.ink_3,
         );
