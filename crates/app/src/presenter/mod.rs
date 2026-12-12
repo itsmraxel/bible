@@ -77,25 +77,22 @@ pub struct Presenter {
     /// no hover-triggered top control bar, no bottom-left transcript caption, and no floating HUD
     /// overlays over the projected Scripture (press `H` to reveal controls on demand).
     pub clean_stage: bool,
-    /// Explicit one-session toggle (`H` key) to show the floating Single-Screen control bar while
-    /// `clean_stage` is enabled.
+    /// Explicit one-session toggle (`H` key or bottom-right corner pill) to show the floating
+    /// Single-Screen control bar while `clean_stage` is enabled.
     show_stage_hud: bool,
-    /// Pending fullscreen command queued from the Operator Console (`F` key / Stage menu) to apply
+    /// Timestamp when single-screen stage was entered, driving a gentle 3.5 s fade-out hint so
+    /// users are never trapped in a blank fullscreen stage without knowing how to reach controls.
+    single_screen_entered_at: f64,
+    /// Pending fullscreen command queued from the Operator Desk (`F` key / Stage menu) to apply
     /// to the secondary Projector Window on the same frame.
     projector_fullscreen_cmd: Option<bool>,
     pub stage_theme: StageTheme,
     pub verse: VerseRef,
-    /// Quick reference input in the Operator Console.
+    /// Quick reference / paraphrase input in the Operator Desk.
     jump_input: String,
-    /// Active tab in the Operator Console right panel.
+    /// Active tab in the Operator Desk right panel.
     operator_tab: OperatorTab,
-    /// Inline Book -> Chapter picker open state in the Chapter tab.
-    picker_open: bool,
-    /// Book currently selected inside the inline chapter grid picker.
-    picker_book: Option<BookId>,
-    /// Type-to-filter box for the inline 66-book picker.
-    picker_filter: String,
-    /// Live keyword/phrase search box inside the Operator Search tab.
+    /// Live keyword/paraphrase correction box inside the Live & Verify rail.
     search_input: String,
     /// Live ranked verse suggestions surfaced from speech / paraphrase detection.
     pub voice_suggestions: Vec<VoiceSuggestion>,
@@ -146,8 +143,13 @@ pub struct Presenter {
     /// returns to the exact verse being read in that book (even after history pops).
     book_last_verse: HashMap<BookId, VerseRef>,
     /// Preserves the passage just left during a "go back" so saying "go back" again toggles
-    /// smoothly between two correlated passages (e.g. Matthew 7 <-> Luke 5).
+    /// smoothly between two correlated passages within a quick peek window.
     correlation_swap: Option<VerseRef>,
+    /// Tracks `(landing_verse, timestamp)` of the most recent cross-passage jump or correlation
+    /// toggle. Cleared once the speaker steps through verses in the new chapter; after ~20 s,
+    /// bare `"go back"` defaults to stepping back one verse (`step_prev`) instead of unexpectedly
+    /// teleporting back to a book from minutes earlier.
+    last_passage_jump: Option<(VerseRef, f64)>,
     /// Tracks a voice command already executed on an interim transcript so the matching final
     /// transcript for the same utterance does NOT double-execute (fixing 2-verse skips!).
     interim_cmd_fired: Option<(VoiceCommandKey, f64)>,
@@ -161,9 +163,6 @@ pub struct Presenter {
     last_advance: Option<voice::AdvanceRecord>,
     /// Rolling log of recent finalized utterances for the calm Side Transcript Verification rail.
     pub recent_transcripts: Vec<String>,
-    /// Chapter currently being browsed/previewed in the Operator Chapter tab without changing
-    /// the live projected verse on stage (Browse-before-Live).
-    pub browse_chapter: Option<ChapterIdx>,
     /// Last active verse we auto-scrolled the Operator Chapter cue list to.
     last_scrolled_verse: Option<VerseRef>,
     /// One-shot focus request for the Operator Console Quick Jump field (`/` shortcut).
@@ -188,14 +187,12 @@ impl Default for Presenter {
             show_next_preview: true,
             clean_stage: true,
             show_stage_hud: false,
+            single_screen_entered_at: -100.0,
             projector_fullscreen_cmd: None,
             stage_theme: StageTheme::PureBlack,
             verse: VerseRef::new(BookId(42), 3, 16), // John 3:16 default
             jump_input: String::new(),
             operator_tab: OperatorTab::Verify,
-            picker_open: false,
-            picker_book: None,
-            picker_filter: String::new(),
             search_input: String::new(),
             voice_suggestions: Vec::new(),
             main_text: None,
@@ -222,12 +219,12 @@ impl Default for Presenter {
             last_logged_verse: None,
             book_last_verse: HashMap::new(),
             correlation_swap: None,
+            last_passage_jump: None,
             interim_cmd_fired: None,
             last_cmd_fired: None,
             last_paraphrase_jump: None,
             last_advance: None,
             recent_transcripts: Vec::new(),
-            browse_chapter: None,
             last_scrolled_verse: None,
             focus_jump_requested: false,
             confirm_exit_open: false,
@@ -287,13 +284,17 @@ impl Presenter {
     /// Enters presentation mode in either Dual-Screen Operator + Projector (`projector_window = true`)
     /// or Single-Screen Stage mode (`projector_window = false`).
     pub fn enter_mode(&mut self, ctx: &egui::Context, verse: VerseRef, projector_window: bool) {
+        let now = ctx.input(|i| i.time);
         self.active = true;
         self.projector_window = projector_window;
         self.blackout = false;
-        self.set_verse(verse, ctx.input(|i| i.time));
-        if !self.projector_window && !crate::offscreen() {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-            self.entered_fullscreen = true;
+        self.set_verse(verse, now);
+        if !self.projector_window {
+            self.single_screen_entered_at = now;
+            if !crate::offscreen() {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                self.entered_fullscreen = true;
+            }
         }
     }
 
@@ -367,11 +368,8 @@ impl Presenter {
         self.projector_fullscreen = false;
         self.projector_fullscreen_cmd = None;
         self.show_stage_hud = false;
+        self.single_screen_entered_at = -100.0;
         self.confirm_exit_open = false;
-        self.browse_chapter = None;
-        self.picker_open = false;
-        self.picker_book = None;
-        self.picker_filter.clear();
         self.voice_banner = VoiceBanner::None;
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.pending_voice_paraphrase = None;
@@ -382,6 +380,7 @@ impl Presenter {
         self.advance_locked = false;
         self.last_spoken_jump = None;
         self.last_logged_verse = None;
+        self.last_passage_jump = None;
         self.interim_cmd_fired = None;
         self.last_cmd_fired = None;
         self.last_paraphrase_jump = None;
@@ -410,12 +409,15 @@ impl Presenter {
         }
         self.projector_window = !self.projector_window;
         if self.projector_window && self.entered_fullscreen && !crate::offscreen() {
-            // Returning main window to windowed mode so it acts as the Operator Console.
+            // Returning main window to windowed mode so it acts as the Operator Desk.
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.entered_fullscreen = false;
-        } else if !self.projector_window && !crate::offscreen() {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-            self.entered_fullscreen = true;
+        } else if !self.projector_window {
+            self.single_screen_entered_at = ctx.input(|i| i.time);
+            if !crate::offscreen() {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                self.entered_fullscreen = true;
+            }
         }
     }
 
@@ -447,6 +449,7 @@ impl Presenter {
                     }
                 }
                 self.correlation_swap = None;
+                self.last_passage_jump = Some((verse, now));
             }
             self.verse = verse;
             self.anim_verse = Some(verse);
@@ -454,7 +457,6 @@ impl Presenter {
             self.anim_since = now;
             self.roll_dir = dir;
             self.verse_anim = Spring::new(0.0);
-            self.browse_chapter = None;
         }
     }
 
@@ -491,6 +493,7 @@ impl Presenter {
                 self.book_last_verse.insert(leaving.book, leaving);
                 self.correlation_swap = Some(leaving);
                 self.set_verse_internal(prev, -1.0, now, false);
+                self.last_passage_jump = Some((prev, now));
                 return true;
             }
         }
@@ -500,17 +503,25 @@ impl Presenter {
             self.book_last_verse.insert(leaving.book, leaving);
             self.correlation_swap = Some(leaving);
             self.set_verse_internal(swap, -0.8, now, false);
+            self.last_passage_jump = Some((swap, now));
             return true;
         }
         false
     }
 
-    /// Smart voice "back" / "go back" / "let's go back":
-    /// 1. Returns to the previous passage in history (or toggles with the correlated passage).
-    /// 2. If the speaker hasn't jumped between passages yet, falls back cleanly to stepping one
-    ///    verse backward (`step_prev`) instead of staying stuck.
+    /// Context-aware voice `"back"` / `"go back"` / `"let's go back"`:
+    /// - If the speaker *just* jumped from another passage within the last 20 s and hasn't stepped
+    ///   through verses in the new chapter yet (a quick cross-reference peek), returns to the
+    ///   previous passage.
+    /// - Otherwise (e.g. reading/stepping through Matthew or preaching on a verse for > 20 s),
+    ///   steps back ONE verse in the current chapter (`step_prev`) so `"go back"` never
+    ///   unexpectedly teleports back to an earlier book from minutes ago.
     pub fn smart_go_back(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
-        if self.go_back_history(now) {
+        const PEEK_WINDOW_S: f64 = 20.0;
+        let is_fresh_peek = self.last_passage_jump.is_some_and(|(landing, at)| {
+            landing == self.verse && (now - at).abs() <= PEEK_WINDOW_S
+        });
+        if is_fresh_peek && self.go_back_history(now) {
             return true;
         }
         self.step_prev(library, translation_id, now)
@@ -524,20 +535,11 @@ impl Presenter {
         self.correlation_swap.filter(|&v| v != self.verse)
     }
 
-    /// Layered `Esc` handler: dismisses transient overlays before ever asking to exit a live
-    /// projector session or active sermon recording. Returns `true` only when safe to exit immediately.
+    /// Simple `Esc` handler: dismisses open modal/HUD/banner first, then confirms before closing
+    /// an active recording or live projector window.
     pub fn handle_escape_layer(&mut self, is_recording: bool) -> bool {
         if self.confirm_exit_open {
             self.confirm_exit_open = false;
-            return false;
-        }
-        if self.picker_open {
-            self.picker_open = false;
-            self.picker_book = None;
-            return false;
-        }
-        if self.browse_chapter.is_some() {
-            self.browse_chapter = None;
             return false;
         }
         if self.has_voice_banner() {
@@ -640,6 +642,7 @@ impl Presenter {
                 self.tracker.on_step_next();
             }
             self.set_verse_dir(next, 1.0, now);
+            self.last_passage_jump = None;
             self.last_advance = Some(voice::AdvanceRecord { to: next, at: now, source });
             true
         } else {
@@ -651,6 +654,7 @@ impl Presenter {
     pub fn step_prev(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
         if let Some(prev) = prev_verse_ref(library, translation_id, self.verse) {
             self.set_verse_dir(prev, -1.0, now);
+            self.last_passage_jump = None;
             true
         } else {
             false
@@ -949,13 +953,55 @@ impl Presenter {
             };
             let stage_resp = ui.interact(click_rect, Id::unique("presenter-stage-click"), Sense::click());
 
-            // In Clean Stage mode (default), never auto-show the top bar, recording dot/timer,
-            // bottom-left transcript caption, or floating voice HUD pills over the shared
-            // fullscreen stage so attendees see zero distractions. Press `H` to reveal controls
-            // and recording status on demand; when the HUD is hidden, `Esc` still opens the
-            // guarded exit modal when recording is active.
+            // In Clean Stage mode, keep the fullscreen stage distraction-free for calls & stages:
+            // - Show a gentle 3.5 s fade-out hint on entry so nobody feels trapped.
+            // - Hovering the tiny bottom-right corner reveals a discreet `Controls (H)` pill.
             let blocked_rects = if hide_stage_chrome {
-                Vec::new()
+                let mut b = Vec::new();
+                if !crate::offscreen() {
+                    let elapsed = now - self.single_screen_entered_at;
+                    if (0.0..3.6).contains(&elapsed) {
+                        let alpha = if elapsed < 2.6 { 1.0 } else { (1.0 - (elapsed - 2.6)).clamp(0.0, 1.0) };
+                        let p = settings.theme.palette();
+                        let hint_rect = Rect::from_center_size(
+                            pos2(full.center().x, full.bottom() - 32.0),
+                            vec2(390.0, 28.0),
+                        );
+                        ui.painter().rect_filled(
+                            hint_rect,
+                            14.0,
+                            p.surface.linear_multiply(0.85 * alpha as f32),
+                        );
+                        ui.painter().text(
+                            hint_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Press H for controls · D for Operator Desk · Esc to exit",
+                            theme::ui_medium(11.5),
+                            p.ink_2.linear_multiply(alpha as f32),
+                        );
+                        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                    }
+                    let corner = Rect::from_min_max(
+                        pos2(full.right() - 132.0, full.bottom() - 44.0),
+                        full.max,
+                    );
+                    let pointer_in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|pt| corner.contains(pt));
+                    if pointer_in_corner {
+                        let p = settings.theme.palette();
+                        let (cr, cresp) = Button::new(Kind::Secondary, "Controls (H)").small().show_right(
+                            ui,
+                            p,
+                            full.right() - 14.0,
+                            full.bottom() - 22.0,
+                            Id::unique("single-corner-controls"),
+                        );
+                        b.push(cr);
+                        if cresp.clicked() {
+                            self.show_stage_hud = true;
+                        }
+                    }
+                }
+                b
             } else {
                 self.single_screen_controls(ui, full, stage_colors, library, settings, stt, now, actions)
             };
@@ -1004,6 +1050,7 @@ impl Presenter {
         let mut toggle_record = false;
         let mut toggle_fullscreen = false;
         let mut toggle_hud = false;
+        let mut toggle_dual = false;
         let mut go_back = false;
         let mut go_main = false;
         let mut focus_jump = false;
@@ -1051,6 +1098,9 @@ impl Presenter {
             }
             if i.consume_key(Modifiers::NONE, Key::H) {
                 toggle_hud = true;
+            }
+            if i.consume_key(Modifiers::NONE, Key::D) {
+                toggle_dual = true;
             }
             if i.consume_key(Modifiers::NONE, Key::Z) {
                 go_back = true;
@@ -1113,6 +1163,9 @@ impl Presenter {
             }
             if toggle_hud && !self.projector_window {
                 self.show_stage_hud = !self.show_stage_hud;
+            }
+            if toggle_dual {
+                self.toggle_projector_window(ctx);
             }
             if go_back && !self.undo_auto_paraphrase(now) {
                 self.smart_go_back(library, &settings.translation, now);
@@ -1642,7 +1695,7 @@ impl Presenter {
             self.request_exit(&ctx, library, settings, stt);
         }
 
-        let (dr, dresp) = Button::new(Kind::Secondary, if compact { "Projector" } else { "Projector Window" })
+        let (dr, dresp) = Button::new(Kind::Secondary, if compact { "Desk (D)" } else { "Operator Desk (D)" })
             .small()
             .show_right(&mut bar, p, er.left() - 8.0, cy, Id::unique("pres-dual"));
         if dresp.clicked() {
@@ -2267,6 +2320,28 @@ mod tests {
         p.process_transcript(&lib, &mut settings, "previous verse", true, 8.0, &mut actions);
         assert_eq!(p.verse, VerseRef::new(BookId(41), 5, 3));
 
+        // After moving into a new chapter and stepping verses (or preaching > 20 s), saying bare
+        // "go back" steps back ONE verse in the current chapter instead of teleporting to an old book!
+        let jn3_16 = VerseRef::new(BookId(42), 3, 16);
+        let mat5_1 = VerseRef::new(BookId(39), 5, 1);
+        let mat5_2 = VerseRef::new(BookId(39), 5, 2);
+        let mat5_3 = VerseRef::new(BookId(39), 5, 3);
+        p.set_verse(jn3_16, 10.0);
+        p.set_verse(mat5_1, 11.0);
+        p.step_next(&lib, "kjv", 12.0); // Matthew 5:2
+        p.step_next(&lib, "kjv", 13.0); // Matthew 5:3
+        p.process_transcript(&lib, &mut settings, "go back", true, 14.0, &mut actions);
+        assert_eq!(p.verse, mat5_2, "bare 'go back' while reading Matthew 5 must go to 5:2, not John 3:16");
+
+        // After preaching on a jumped verse for > 20 s without stepping, "go back" also steps back 1 verse.
+        p.set_verse(jn3_16, 20.0);
+        p.set_verse(mat5_3, 21.0);
+        p.process_transcript(&lib, &mut settings, "go back", true, 60.0, &mut actions);
+        assert_eq!(p.verse, mat5_2, "bare 'go back' after preaching > 20s must step back 1 verse");
+        // Explicit "go back to John" still jumps straight back to John 3:16!
+        p.process_transcript(&lib, &mut settings, "go back to john", true, 62.0, &mut actions);
+        assert_eq!(p.verse, jn3_16);
+
         // Scenario 2: Fresh presenter with NO passage history yet -> "go back" falls back to step_prev!
         let mut p2 = Presenter::default();
         p2.set_verse(VerseRef::new(BookId(42), 3, 16), 1.0);
@@ -2396,19 +2471,10 @@ mod tests {
         let mut p = Presenter::default();
         let mut actions = Vec::new();
         let john3_16 = VerseRef::new(BookId(42), 3, 16);
-        let rom8 = ChapterIdx::new(BookId(44), 8).unwrap();
         p.set_verse(john3_16, 1.0);
         p.projector_window = true;
 
-        // 1. Browse-before-Live: previewing Romans 8 must NOT change live stage verse (John 3:16)!
-        p.browse_chapter = Some(rom8);
-        assert_eq!(p.verse, john3_16);
-        // Pressing Esc exits browse preview first without triggering exit modal!
-        assert!(!p.handle_escape_layer(false));
-        assert_eq!(p.browse_chapter, None);
-        assert!(!p.confirm_exit_open);
-
-        // 2. Tier-1 Auto-Paraphrase populates 6.5s AutoRecovery; Esc dismisses recovery, or Z undoes!
+        // 1. Auto-Paraphrase populates 6.5s AutoRecovery; Esc dismisses recovery, or Z undoes!
         p.process_transcript(
             &lib,
             &mut settings,
@@ -2427,12 +2493,7 @@ mod tests {
         assert_eq!(p.verse, john3_16);
         assert!(p.auto_recovery().is_none());
 
-        // 3. Layered Esc when live projector window or active recording is open asks for confirmation!
-        p.picker_open = true;
-        assert!(!p.handle_escape_layer(true), "Esc closes picker first");
-        assert!(!p.picker_open);
-        assert!(!p.confirm_exit_open);
-
+        // 2. Simple Esc confirmation when live projector window or active recording is open!
         assert!(!p.handle_escape_layer(true), "Esc opens confirm modal when recording/projector active");
         assert!(p.confirm_exit_open);
 

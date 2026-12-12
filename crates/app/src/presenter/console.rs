@@ -200,6 +200,15 @@ impl Presenter {
             if ui.selectable_label(self.show_next_preview, preview_lbl).clicked() {
                 self.show_next_preview = !self.show_next_preview;
             }
+            let clean_lbl = if self.clean_stage {
+                "✓ Clean Single-Screen Stage"
+            } else {
+                "Clean Single-Screen Stage"
+            };
+            if ui.selectable_label(self.clean_stage, clean_lbl).clicked() {
+                self.clean_stage = !self.clean_stage;
+                settings.presenter_clean_stage = self.clean_stage;
+            }
         });
         rx = st_r.left() - 8.0;
 

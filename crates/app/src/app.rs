@@ -80,9 +80,9 @@ pub struct Settings {
     pub stt_auto_advance: bool,
     #[serde(default)]
     pub stt_paraphrase_mode: crate::presenter::ParaphraseMode,
-    /// Remember whether Presentation Mode prefers Dual-Screen Operator + Projector (`true`)
-    /// or Single Screen (`false`).
-    #[serde(default)]
+    /// Remember whether Presentation Mode opens the Operator Desk + chromeless Projector Window
+    /// (`true`, default) or Single-Screen fullscreen stage (`false`).
+    #[serde(default = "yes")]
     pub presenter_projector_mode: bool,
     /// Persisted Presentation Mode stage colour theme.
     #[serde(default)]
@@ -167,7 +167,7 @@ impl Default for Settings {
             stt_auto_jump: true,
             stt_auto_advance: true,
             stt_paraphrase_mode: crate::presenter::ParaphraseMode::ConfirmOnly,
-            presenter_projector_mode: false,
+            presenter_projector_mode: true,
             presenter_stage_theme: crate::presenter::StageTheme::PureBlack,
             presenter_show_next_preview: true,
             presenter_clean_stage: true,

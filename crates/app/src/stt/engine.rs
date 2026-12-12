@@ -79,8 +79,25 @@ impl LocalTranscriber for SpeechModelAdapter {
     }
 }
 
+/// Configures the ONNX execution provider based on host hardware:
+/// - macOS (≥ 8 GB RAM): `Auto` (tries CoreML Neural Engine/GPU first, automatic CPU fallback)
+/// - Windows (≥ 8 GB RAM, ≥ 4 cores): `DirectMl` (tries GPU first, automatic CPU fallback)
+/// - Older / low-RAM laptops (< 8 GB RAM): `CpuOnly` for rock-solid stability
+pub fn configure_accelerator() {
+    let hw = super::hardware::current_profile();
+    let pref = if cfg!(target_os = "macos") && hw.total_ram_gb >= 8 {
+        transcribe_rs::accel::OrtAccelerator::Auto
+    } else if cfg!(windows) && hw.total_ram_gb >= 8 && hw.logical_cores >= 4 {
+        transcribe_rs::accel::OrtAccelerator::DirectMl
+    } else {
+        transcribe_rs::accel::OrtAccelerator::CpuOnly
+    };
+    transcribe_rs::accel::set_ort_accelerator(pref);
+}
+
 /// Loads the requested ONNX model from `<data_dir>/models/<model-dir>`.
 pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result<Box<dyn LocalTranscriber>> {
+    configure_accelerator();
     let dir = models::model_dir(data_dir, model);
     if !models::is_installed(data_dir, model) {
         anyhow::bail!(

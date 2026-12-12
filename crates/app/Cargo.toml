@@ -58,6 +58,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 
 # Native menu bar and window chrome (macOS only).
 [target.'cfg(target_os = "macos")'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-coreml"] }
 muda = { version = "0.21", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -94,6 +95,7 @@ wry = { version = "0.57", default-features = false }
 # Windows: the native menu bar, and the Win32 calls for links, local time, the console and the
 # system's animation setting.
 [target.'cfg(windows)'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-directml"] }
 muda = { version = "0.21", default-features = false }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [

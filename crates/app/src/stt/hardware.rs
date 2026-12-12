@@ -27,14 +27,26 @@ pub struct ModelRecommendation {
 }
 
 impl HardwareProfile {
-    /// Short human-readable summary of this computer (e.g. `"Apple Silicon Mac · 16 GB RAM"`).
-    pub fn summary(&self) -> String {
-        if self.is_apple_silicon {
-            format!("Apple Silicon Mac · {} GB RAM", self.total_ram_gb)
-        } else if self.os == "macOS" {
-            format!("Intel Mac · {} GB RAM", self.total_ram_gb)
+    /// Active inference backend label (`"CoreML"`, `"DirectML"`, or `"CPU"`).
+    pub fn accelerator_label(&self) -> &'static str {
+        if self.os == "macOS" && self.total_ram_gb >= 8 {
+            "CoreML"
+        } else if self.os == "Windows" && self.total_ram_gb >= 8 && self.logical_cores >= 4 {
+            "DirectML"
         } else {
-            format!("{} ({}) · {} GB RAM", self.os, self.arch, self.total_ram_gb)
+            "CPU"
+        }
+    }
+
+    /// Short human-readable summary of this computer (e.g. `"Apple Silicon Mac · 16 GB RAM · CoreML"`).
+    pub fn summary(&self) -> String {
+        let accel = self.accelerator_label();
+        if self.is_apple_silicon {
+            format!("Apple Silicon Mac · {} GB RAM · {accel}", self.total_ram_gb)
+        } else if self.os == "macOS" {
+            format!("Intel Mac · {} GB RAM · {accel}", self.total_ram_gb)
+        } else {
+            format!("{} ({}) · {} GB RAM · {accel}", self.os, self.arch, self.total_ram_gb)
         }
     }
 

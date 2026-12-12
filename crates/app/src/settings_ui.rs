@@ -2047,7 +2047,7 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
     let is_live = stt.is_active() || stt.is_recording();
     let level = (stt.level() * 3.5).clamp(0.0, 1.0);
 
-    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
+    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
         let right = r.right() - 16.0;
         let cy = r.center().y;
         match i {
@@ -2203,36 +2203,49 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
                     ui,
                     p,
                     r,
-                    "Paraphrase projection",
-                    Some(settings.stt_paraphrase_mode.description()),
+                    "Auto-project strong paraphrases",
+                    Some("Off by default — paraphrases always appear in Live & Verify for 1-click projection"),
                 );
-                let field_w = 210.0;
-                let field = Rect::from_min_size(pos2(right - field_w, cy - 16.0), vec2(field_w, 32.0));
-                let resp = widgets::select_field(
+                let mut auto_para = settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
+                if widgets::toggle(
                     ui,
                     p,
-                    field,
-                    settings.stt_paraphrase_mode.label(),
-                    None,
-                    ui.scope_id().with("stt-paraphrase-mode"),
-                );
-                crate::menu::popup(&resp, p).show(|ui| {
-                    ui.set_min_width(230.0);
-                    for mode in ParaphraseMode::ALL {
-                        let on = settings.stt_paraphrase_mode == mode;
-                        if ui.selectable_label(on, mode.label()).clicked() {
-                            settings.stt_paraphrase_mode = mode;
-                        }
-                    }
-                });
+                    pos2(right, cy),
+                    ui.scope_id().with("stt-paraphrase-auto"),
+                    &mut auto_para,
+                )
+                .clicked()
+                {
+                    settings.stt_paraphrase_mode = if auto_para {
+                        ParaphraseMode::AutoSmart
+                    } else {
+                        ParaphraseMode::ConfirmOnly
+                    };
+                }
             }
             6 => {
                 row_label(
                     ui,
                     p,
                     r,
-                    "Clean stage (hide top bar & HUD)",
-                    Some("Keep fullscreen stage distraction-free for calls; press H to toggle controls on demand"),
+                    "Open Operator Desk + Projector Window",
+                    Some("Recommended — keeps controls & live transcript on your screen and pure verses on the projector"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("presenter-dual-window"),
+                    &mut settings.presenter_projector_mode,
+                );
+            }
+            7 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Clean single-screen stage",
+                    Some("Hide floating controls in single-screen fullscreen (press H or hover bottom-right to reveal)"),
                 );
                 widgets::toggle(
                     ui,
@@ -2242,13 +2255,13 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
                     &mut settings.presenter_clean_stage,
                 );
             }
-            7 => {
+            8 => {
                 row_label(
                     ui,
                     p,
                     r,
                     "Auto-run clean transcript",
-                    Some("Automatically run offline Parakeet transcription when a recording stops"),
+                    Some("Automatically run offline speech transcription when a recording stops"),
                 );
                 widgets::toggle(
                     ui,
