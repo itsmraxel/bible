@@ -1546,15 +1546,32 @@ fn edition_base_family(code: &str) -> Option<&str> {
     }
 }
 
+/// Extracts a normalized 4-digit edition year from an edition suffix (e.g. `"2020"` -> `Some(2020)`,
+/// `"1995"` -> `Some(1995)`, `"11"` -> `Some(2011)`, `"84"` -> `Some(1984)`, `"-1995"` -> `Some(1995)`).
+fn edition_suffix_year(suffix: &str) -> Option<u16> {
+    let trimmed = suffix.trim_start_matches(['-', '_', ' ']);
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.len() {
+        4 => digits.parse::<u16>().ok(),
+        2 => {
+            let n: u16 = digits.parse().ok()?;
+            Some(if n <= 49 { 2000 + n } else { 1900 + n })
+        }
+        _ => None,
+    }
+}
+
 /// Resolves a spoken translation code or name against installed library entries:
 /// 1. Exact case-insensitive `meta.id` or `meta.abbrev` match (including edition aliases such as
 ///    `nasb1995` <-> `nasb95` and `niv11` <-> `niv2011`).
-/// 2. Edition-suffixed `meta.abbrev` match (e.g. `"nasb"` -> `NASB1995`/`NASB2020`, `"niv"` ->
-///    `NIV11`, `"esv"` -> `ESVUK`, `"amp"` -> `AMPC`, `"nrsv"` -> `NRSVUE`), picking the shortest
-///    matching abbreviation deterministically.
+/// 2. Edition-suffixed `meta.abbrev` match (e.g. `"nasb"` -> `NASB2020`/`NASB1995`, `"niv"` ->
+///    `NIV11`, `"esv"` -> `ESVUK`, `"amp"` -> `AMPC`, `"nrsv"` -> `NRSVUE`), deterministically
+///    preferring the newest edition year regardless of installation order (breaking ties by
+///    shortest abbreviation, then lexicographical abbreviation/id).
 /// 3. If an edition-specific code was requested (`"niv11"`, `"nasb1995"`, `"esvuk"`) and that exact
 ///    edition isn't installed, fall back to its base family (`"niv"`, `"nasb"`, `"esv"`).
-/// 4. Normalized full `meta.name` match (so custom/non-English installed translations also match).
+/// 4. Normalized full `meta.name` match (so custom/non-English installed translations also match),
+///    preferring exact name match and otherwise the newest trailing edition year deterministically.
 pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str) -> Option<&'a Arc<Entry>> {
     let wanted_trim = wanted.trim();
     if wanted_trim.is_empty() {
@@ -1574,29 +1591,32 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
         return Some(entry);
     }
 
-    // 2. Edition-suffixed abbrev match (e.g. NASB -> NASB1995/NASB2020, NIV -> NIV11, ESV -> ESVUK).
+    // 2. Edition-suffixed abbrev match (e.g. NASB -> NASB2020/NASB1995, NIV -> NIV11, ESV -> ESVUK).
+    //    Deterministically prefer the newest edition year, independent of installation order.
     let match_edition_prefix = |prefix: &str| -> Option<&'a Arc<Entry>> {
         if prefix.len() < 2 || !prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
             return None;
         }
-        let mut best_edition: Option<(&'a Arc<Entry>, usize)> = None;
-        for entry in library.entries() {
-            let abbrev_lc = entry.meta.abbrev.to_ascii_lowercase();
-            if let Some(suffix) = abbrev_lc.strip_prefix(prefix)
-                && !suffix.is_empty()
-            {
+        library
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let abbrev_lc = entry.meta.abbrev.to_ascii_lowercase();
+                let suffix = abbrev_lc.strip_prefix(prefix).filter(|s| !s.is_empty())?;
                 let valid_edition_suffix = suffix.starts_with(|c: char| {
                     c.is_ascii_digit() || matches!(c, '-' | '_' | ' ')
                 }) || matches!(suffix, "uk" | "us" | "ce" | "ue" | "c");
-                if valid_edition_suffix {
-                    let len = abbrev_lc.len();
-                    if best_edition.is_none_or(|(_, best_len)| len < best_len) {
-                        best_edition = Some((entry, len));
-                    }
+                if !valid_edition_suffix {
+                    return None;
                 }
-            }
-        }
-        best_edition.map(|(entry, _)| entry)
+                let year = edition_suffix_year(suffix);
+                Some((entry, std::cmp::Reverse(year), abbrev_lc.len(), abbrev_lc))
+            })
+            .min_by(|a, b| {
+                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase())
+                    .cmp(&(b.1, b.2, b.3.as_str(), b.0.meta.id.to_ascii_lowercase()))
+            })
+            .map(|(entry, ..)| entry)
     };
 
     if let Some(entry) = match_edition_prefix(&wanted_lower) {
@@ -1616,18 +1636,29 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
     }
 
     // 4. Normalized full-name match (e.g. "new living" / "louis segond" / "kinyarwanda").
+    //    Prefer exact match first, otherwise newest trailing edition year deterministically.
     let wanted_norm = normalize_translation_label(wanted_trim);
     if !wanted_norm.is_empty()
-        && let Some(entry) = library.entries().iter().find(|e| {
-            let entry_norm = normalize_translation_label(&e.meta.name);
-            entry_norm == wanted_norm
-                || entry_norm
-                    .strip_prefix(&wanted_norm)
-                    .is_some_and(|rest| {
-                        let r = rest.trim();
-                        !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
-                    })
-        })
+        && let Some((entry, ..)) = library
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let entry_norm = normalize_translation_label(&entry.meta.name);
+                let (is_suffixed, year) = if entry_norm == wanted_norm {
+                    (false, None)
+                } else {
+                    let r = entry_norm.strip_prefix(&wanted_norm)?.trim();
+                    if r.is_empty() || !r.chars().all(|c| c.is_ascii_digit()) {
+                        return None;
+                    }
+                    (true, edition_suffix_year(r))
+                };
+                Some((entry, is_suffixed, std::cmp::Reverse(year), entry_norm))
+            })
+            .min_by(|a, b| {
+                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase())
+                    .cmp(&(b.1, b.2, b.3.as_str(), b.0.meta.id.to_ascii_lowercase()))
+            })
     {
         return Some(entry);
     }

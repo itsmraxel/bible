@@ -2368,10 +2368,47 @@ mod tests {
         p.process_transcript(&lib, &mut settings, "give me NLT", true, 2.4, &mut actions);
         assert_eq!(actions.len(), count_before);
 
-        // 2. Edition-suffixed online entry: "give me NASB" matches yv-100 (NASB1995).
+        // 2. Edition-suffixed online entries: with both NASB1995 (installed first) and NASB2020
+        //    (installed second), bare "give me NASB" deterministically prefers the newest edition
+        //    (NASB2020) rather than depending on insertion order.
         p.process_transcript(&lib, &mut settings, "give me NASB", true, 6.0, &mut actions);
         assert_eq!(p.verse, mat1_3);
-        assert_eq!(settings.translation, "yv-100");
+        assert_eq!(settings.translation, "yv-2692");
+
+        // Verify the same result when NASB2020 is installed BEFORE NASB1995 (order-independent).
+        let rev_dir = std::env::temp_dir().join(format!(
+            "bible-rs-voice-trans-rev-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&rev_dir);
+        let mut rev_lib = Library::open(&rev_dir, Arc::new(|| {}));
+        rev_lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-2692".into(),
+                abbrev: "NASB2020".into(),
+                name: "New American Standard Bible 2020".into(),
+                provider: ProviderKind::YouVersion { bible_id: 2692 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        rev_lib.add_online_with_source(
+            OnlineConfig {
+                id: "yv-100".into(),
+                abbrev: "NASB1995".into(),
+                name: "New American Standard Bible 1995".into(),
+                provider: ProviderKind::YouVersion { bible_id: 100 },
+                copyright: String::new(),
+            },
+            Arc::new(DummyOnline),
+        );
+        assert_eq!(
+            voice::find_installed_translation(&rev_lib, "nasb").map(|e| e.meta.id.as_str()),
+            Some("yv-2692"),
+            "bare NASB should prefer newest edition (NASB2020) regardless of installation order"
+        );
+        let _ = std::fs::remove_dir_all(&rev_dir);
 
         // 3. Combined verse + translation in one utterance jumps to verse AND switches translation.
         let rom8_28 = VerseRef::new(BookId(44), 8, 28);
