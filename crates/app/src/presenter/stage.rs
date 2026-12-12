@@ -668,7 +668,15 @@ pub(super) fn find_pos(entries: &[(u32, u8, u8)], verse_num: u8) -> Option<usize
     Some(entries.len() - 1)
 }
 
-fn make_resolved(
+pub(super) fn library_abbrev(library: &Library, translation_id: &str) -> String {
+    library
+        .get(translation_id)
+        .map(|e| e.meta.abbrev.clone())
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| translation_id.to_uppercase())
+}
+
+pub(super) fn make_resolved(
     library: &Library,
     translation_id: &str,
     t: Arc<Translation>,
@@ -677,16 +685,12 @@ fn make_resolved(
     end_verse: u8,
 ) -> ResolvedVerse {
     let reference_label = format_ref(&t, vref, end_verse);
-    let entry = library.get(translation_id);
     let translation_abbrev = if !t.meta.abbrev.is_empty() {
         t.meta.abbrev.clone()
     } else {
-        entry
-            .map(|e| e.meta.abbrev.clone())
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| translation_id.to_uppercase())
+        library_abbrev(library, translation_id)
     };
-    let copyright = entry.map(|e| e.copyright()).unwrap_or_default();
+    let copyright = library.get(translation_id).map(|e| e.copyright()).unwrap_or_default();
     ResolvedVerse {
         vref,
         end_verse,
@@ -702,10 +706,7 @@ fn make_resolved(
 /// Resolves the previous, active, and next verses (across chapter/book boundaries) with online prefetch.
 pub fn resolve_stage(library: &Library, translation_id: &str, target: VerseRef) -> StageContent {
     let cur_ch = target.chapter_idx();
-    let abbrev = library
-        .get(translation_id)
-        .map(|e| e.meta.abbrev.clone())
-        .unwrap_or_else(|| translation_id.to_uppercase());
+    let abbrev = library_abbrev(library, translation_id);
     let fallback_label = format!("{} {}:{}", target.book.ref_name(), target.chapter, target.verse);
 
     match library.chapter(translation_id, cur_ch) {

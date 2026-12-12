@@ -1744,6 +1744,77 @@ mod tests {
     }
 
     #[test]
+    fn make_resolved_falls_back_to_library_abbrev_and_uppercase_id_when_chapter_abbrev_empty() {
+        use bible_core::model::{TranslationBuilder, TranslationMeta};
+        use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct NoopSource;
+        impl Source for NoopSource {
+            fn policy(&self) -> CachePolicy {
+                CachePolicy {
+                    max_verses: 500,
+                    book_share: BookShare::Any,
+                    max_age_secs: 3600,
+                    min_request_interval: Duration::ZERO,
+                }
+            }
+            fn needs_key(&self) -> bool {
+                false
+            }
+            fn fetch(&self, _key: &str, _c: ChapterIdx) -> anyhow::Result<FetchedChapter> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bible-rs-stage-fallback-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = Library::open(&dir, Arc::new(|| {}));
+        // Online entry with empty configured abbrev to verify uppercase-ID fallback in both
+        // `library_abbrev` and `make_resolved`.
+        lib.add_online_with_source(
+            OnlineConfig {
+                id: "custom-net".into(),
+                abbrev: String::new(),
+                name: "Custom Online".into(),
+                provider: ProviderKind::Net,
+                copyright: String::new(),
+            },
+            Arc::new(NoopSource),
+        );
+
+        let mat1_1 = VerseRef::new(BookId(39), 1, 1);
+        let mut b = TranslationBuilder::new(TranslationMeta::default());
+        b.begin_book(mat1_1.book);
+        b.begin_chapter(mat1_1.chapter as u32);
+        b.begin_verse(1, 1);
+        b.text("The book of the generation of Jesus Christ.");
+        let empty_meta_chapter = Arc::new(b.finish());
+        assert!(empty_meta_chapter.meta.abbrev.is_empty());
+
+        // 1. Empty chapter abbrev falls back to installed library entry's abbrev ("KJV").
+        let resolved_lib = stage::make_resolved(&lib, "kjv", empty_meta_chapter.clone(), 0, mat1_1, 1);
+        assert_eq!(resolved_lib.translation_abbrev, "KJV");
+
+        // 2. Empty chapter abbrev + empty library entry abbrev falls back to uppercase ID.
+        let resolved_empty_entry =
+            stage::make_resolved(&lib, "custom-net", empty_meta_chapter.clone(), 0, mat1_1, 1);
+        assert_eq!(resolved_empty_entry.translation_abbrev, "CUSTOM-NET");
+        assert_eq!(stage::library_abbrev(&lib, "custom-net"), "CUSTOM-NET");
+
+        // 3. Empty chapter abbrev + unknown translation ID falls back to uppercase ID.
+        let resolved_unknown = stage::make_resolved(&lib, "esv", empty_meta_chapter, 0, mat1_1, 1);
+        assert_eq!(resolved_unknown.translation_abbrev, "ESV");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scroll_wheel_detent_rolls_forward_and_backward_with_direction() {
         let lib = test_library();
         let mut p = Presenter::default();

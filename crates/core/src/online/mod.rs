@@ -365,13 +365,16 @@ impl Worker {
             if let Some((mut chapter, fums)) =
                 self.cache.as_ref().and_then(|d| d.get(&self.id, c, policy).ok().flatten())
             {
-                self.apply_meta(&mut chapter, None);
+                // Restore only a provider notice already stored on the cached chapter before
+                // `apply_meta` fills in the configured fallback, so a legacy chapter with no
+                // stored copyright cannot pin the fallback ahead of a later provider notice.
                 if !chapter.meta.copyright.is_empty() {
                     let mut s = self.shared.lock().unwrap();
                     if s.copyright.as_deref().is_none_or(str::is_empty) {
                         s.copyright = Some(chapter.meta.copyright.clone());
                     }
                 }
+                self.apply_meta(&mut chapter, None);
                 self.store(c, Arc::new(chapter), fums, policy);
                 continue;
             }
@@ -904,6 +907,41 @@ pub(crate) mod tests {
         assert_eq!(cached.meta.name, "New Living Translation");
         assert_eq!(cached.meta.copyright, "Default NLT Notice");
         assert!(cached.meta.red_letters);
+
+        // 3. On a fresh session, loading the legacy chapter (no stored copyright) FIRST must NOT
+        //    pin the configured fallback into `Shared.copyright` ahead of a cached chapter with
+        //    the provider's notice.
+        let (tx2, rx2) = channel();
+        let notify2: NotifyFn = Arc::new(move || {
+            let _ = tx2.send(());
+        });
+        let cache2 = Arc::new(DiskCache::open(&dir.join("cache.sqlite")).unwrap());
+        let ot2 = OnlineTranslation::new(
+            OnlineConfig {
+                id: "nlt".into(),
+                abbrev: "NLT".into(),
+                name: "New Living Translation".into(),
+                provider: ProviderKind::Nlt,
+                copyright: "Default NLT Notice".into(),
+            },
+            Arc::new(StubSource { policy: pol, red_letters: true }),
+            Some(cache2),
+            Arc::new(|| None),
+            notify2,
+        );
+        let wait2 = |ch: ChapterIdx| -> Arc<Translation> {
+            for _ in 0..50 {
+                if let ChapterState::Ready(t) = ot2.chapter(ch) {
+                    return t;
+                }
+                let _ = rx2.recv_timeout(Duration::from_millis(100));
+            }
+            panic!("timed out waiting for chapter {ch:?}");
+        };
+        let _legacy_again = wait2(mat2);
+        assert_eq!(ot2.copyright(), "Default NLT Notice");
+        let _provider_cached = wait2(mat1);
+        assert_eq!(ot2.copyright(), "Provider Notice");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
