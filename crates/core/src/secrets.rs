@@ -39,9 +39,6 @@ pub fn bundled_api_key(name: &str) -> Option<&'static str> {
     }
     let raw = match name {
         "youversion-api-key" => option_env!("HEPHZIBAH_YOUVERSION_API_KEY"),
-        "esv-api-key" => option_env!("HEPHZIBAH_ESV_API_KEY"),
-        "nlt-api-key" => option_env!("HEPHZIBAH_NLT_API_KEY"),
-        "api-bible-key" => option_env!("HEPHZIBAH_API_BIBLE_KEY"),
         _ => None,
     }?;
     let trimmed = raw.trim();

@@ -11,7 +11,7 @@
 //! hephzibah-bible open bible://jhn.3.16-18
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -50,7 +50,6 @@ pub fn run(args: &[String], data_dir: &Path) -> Option<Result<()>> {
         "read" => read(rest, data_dir),
         "search" => search_cmd(rest, data_dir),
         "list" => list(data_dir),
-        "import" => import(rest, data_dir),
         "remove" => remove(rest, data_dir),
         "export" => export(rest, data_dir),
         "import-notes" => import_notes(rest, data_dir),
@@ -170,33 +169,6 @@ fn list(data_dir: &Path) -> Result<()> {
         };
         println!("{:<10} {:<6} {:<34} {:<18} {}", m.id, m.abbrev, m.name, origin, m.license);
     }
-    Ok(())
-}
-
-fn import(rest: &[String], data_dir: &Path) -> Result<()> {
-    let pos = positional(rest);
-    let path = PathBuf::from(pos.first().context("usage: hephzibah-bible import <file-or-folder>")?);
-    let opts = bible_core::import::ImportOptions {
-        id: flag(rest, "--id"),
-        abbrev: flag(rest, "--abbrev"),
-        name: flag(rest, "--name"),
-        unlock_key: flag(rest, "--key"),
-    };
-    let started = std::time::Instant::now();
-    let imported = bible_core::import::import_path(&path, &opts)?;
-    for w in imported.warnings.iter().take(10) {
-        eprintln!("warning: {w}");
-    }
-    let format = imported.format.name();
-    let verses = imported.translation.verse_count();
-    let name = imported.translation.meta.name.clone();
-    let mut lib = library(data_dir);
-    let id = lib.install(imported)?;
-    println!(
-        "Imported {name} ({format}, {verses} verses) as \"{id}\" in {:.0} ms",
-        started.elapsed().as_secs_f64() * 1000.0
-    );
-    println!("Stored in {}", bible_core::import::imports_dir(data_dir).display());
     Ok(())
 }
 

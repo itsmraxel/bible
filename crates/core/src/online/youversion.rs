@@ -195,12 +195,62 @@ impl Source for YouVersion {
         let mut chapter = youversion_html::parse_html(c, &parsed.content);
         if chapter.verse_count() == 0 && !parsed.content.trim().is_empty() {
             // Fallback in case the endpoint returned plain text without HTML verse spans.
-            chapter = super::esv::parse_text(c, &parsed.content);
+            chapter = parse_plain_text(c, &parsed.content);
         }
         anyhow::ensure!(chapter.verse_count() > 0, "YouVersion: no verses returned for {}", c.display());
         let copyright = self.ensure_copyright(key);
         Ok(FetchedChapter { chapter, copyright, fums_token: None })
     }
+}
+
+/// Minimal fallback parser for plain-text responses using `[n]` or `[c:n]` verse markers.
+fn parse_plain_text(c: ChapterIdx, raw: &str) -> crate::model::Translation {
+    use crate::model::{TranslationBuilder, TranslationMeta};
+    let mut b = TranslationBuilder::new(TranslationMeta::default());
+    b.begin_book(c.book());
+    b.begin_chapter(c.chapter() as u32);
+    let mut pos = 0usize;
+    let mut in_verse = false;
+    while let Some((start, end, verse)) = find_bracket_verse(raw, pos) {
+        if in_verse {
+            let chunk = raw[pos..start].split_whitespace().collect::<Vec<_>>().join(" ");
+            if !chunk.is_empty() {
+                b.text(&chunk);
+            }
+        }
+        b.begin_verse(verse, verse);
+        in_verse = true;
+        pos = end;
+    }
+    if in_verse {
+        let chunk = raw[pos..].split_whitespace().collect::<Vec<_>>().join(" ");
+        if !chunk.is_empty() {
+            b.text(&chunk);
+        }
+    }
+    b.finish()
+}
+
+fn find_bracket_verse(s: &str, from: usize) -> Option<(usize, usize, u32)> {
+    let bytes = s.as_bytes();
+    let mut i = from;
+    while let Some(rel) = s[i..].find('[') {
+        let start = i + rel;
+        let mut j = start + 1;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b':') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b']' && j > start + 1 {
+            let verse = s[start + 1..j].rsplit(':').next()?.parse().ok()?;
+            let mut end = j + 1;
+            if bytes.get(end) == Some(&b' ') {
+                end += 1;
+            }
+            return Some((start, end, verse));
+        }
+        i = start + 1;
+    }
+    None
 }
 
 #[derive(Deserialize)]

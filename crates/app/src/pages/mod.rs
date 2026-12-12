@@ -6,7 +6,6 @@ pub mod bookmarks;
 pub mod highlights;
 pub mod history;
 pub mod notes;
-pub mod plans;
 pub mod sermons;
 pub mod translations;
 
@@ -32,11 +31,7 @@ pub enum Page {
     Highlights,
     Notes,
     History,
-    Plans,
     Sermons,
-    /// The Ark of the Covenant in 3D: the website's page in a webview (`webview.rs`), which the
-    /// app places over this page's area.
-    Ark,
 }
 
 impl Page {
@@ -49,9 +44,7 @@ impl Page {
             Page::Highlights => "Search highlights",
             Page::Notes => "Search notes",
             Page::History => "Search history",
-            Page::Plans => "Search plans",
             Page::Sermons => "Search sermons",
-            Page::Ark => "",
         }
     }
 
@@ -63,9 +56,7 @@ impl Page {
             "highlights" => Page::Highlights,
             "notes" => Page::Notes,
             "history" => Page::History,
-            "plans" => Page::Plans,
             "sermons" => Page::Sermons,
-            "ark" => Page::Ark,
             _ => return None,
         })
     }
@@ -113,7 +104,6 @@ pub struct Pages {
     pub highlights: highlights::State,
     pub notes: notes::State,
     pub history: history::State,
-    pub plans: plans::State,
     pub sermons: sermons::State,
     /// Whether the page is scrolled (the toolbar then takes its material).
     pub scrolled: bool,
@@ -138,24 +128,6 @@ impl Pages {
         ui.painter().rect_filled(rect, 0.0, p.paper);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         child.set_clip_rect(rect);
-        if self.page == Page::Ark {
-            // The webview covers this once its page draws.
-            let note = if crate::webview::AVAILABLE {
-                "Loading…"
-            } else {
-                "The 3D view is in the Mac app, and on the website."
-            };
-            let below = Rect::from_min_max(pos2(rect.left(), rect.top() + env.toolbar), rect.max);
-            child.painter().text(
-                below.center(),
-                egui::Align2::CENTER_CENTER,
-                note,
-                theme::text::UI.font(),
-                p.ink_3,
-            );
-            self.scrolled = false;
-            return;
-        }
         if self.page.has_panes() && !self.notes.is_empty(env) {
             self.notes.show(&mut child, rect, env, actions);
             self.scrolled = false;
@@ -173,9 +145,8 @@ impl Pages {
                     Page::Bookmarks => self.bookmarks.show(ui, content, env, actions),
                     Page::Highlights => self.highlights.show(ui, content, env, actions),
                     Page::History => self.history.show(ui, content, env, actions),
-                    Page::Plans => self.plans.show(ui, content, env, actions),
                     Page::Notes => self.notes.show_empty(ui, content, env, actions),
-                    Page::Reader | Page::Ark | Page::Sermons => content.top(),
+                    Page::Reader | Page::Sermons => content.top(),
                 };
                 ui.allocate_rect(
                     Rect::from_min_max(ui.max_rect().min, pos2(ui.max_rect().right(), bottom + 40.0)),

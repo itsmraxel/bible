@@ -34,9 +34,9 @@ pub(crate) fn request_projector_repaint(ctx: &egui::Context) {
 use std::collections::HashMap;
 
 use bible_core::books::BookId;
-use bible_core::library::{Chapter, Library};
+use bible_core::library::Library;
 use bible_core::speech_match::ReadingTracker;
-use bible_core::{ChapterIdx, VerseRef};
+use bible_core::VerseRef;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
     self, Align2, Color32, Id, Key, Modifiers, Rect, Sense, Stroke, Ui, ViewportBuilder, ViewportCommand,
@@ -45,20 +45,15 @@ use eframe::egui::{
 
 use crate::actions::Action;
 use crate::app::Settings;
-use crate::icons;
 use crate::motion::Spring;
 use crate::semantic;
 use crate::sermon;
 use crate::stt::SttController;
-use crate::stt::engine::SttStatus;
 use crate::theme;
-use crate::widgets::{self, Button, CapsuleButton, Kind};
+use crate::widgets::{Button, Kind};
 
-use console::{
-    ChapterListCache, SearchCache, TextGalleyCache, show_audio_source_control, show_recording_pill_left,
-    show_translation_popup,
-};
-use stage::{StageColors, StageGalleyCache, blend_color, paint_stage, truncate_utf8};
+use console::{ChapterListCache, SearchCache, TextGalleyCache};
+use stage::{StageColors, StageGalleyCache, paint_stage};
 use voice::{VoiceCommandKey, plain_verse_text};
 
 /// Active tab in the calm Operator Desk right-hand rail.
@@ -75,13 +70,6 @@ pub struct Presenter {
     pub projector_fullscreen: bool,
     pub blackout: bool,
     pub show_next_preview: bool,
-    /// When `true` (default), Single-Screen fullscreen stage stays completely distraction-free:
-    /// no hover-triggered top control bar, no bottom-left transcript caption, and no floating HUD
-    /// overlays over the projected Scripture (press `H` to reveal controls on demand).
-    pub clean_stage: bool,
-    /// Explicit one-session toggle (`H` key or bottom-right corner pill) to show the floating
-    /// Single-Screen control bar while `clean_stage` is enabled.
-    show_stage_hud: bool,
     /// Timestamp when single-screen stage was entered, driving a gentle 3.5 s fade-out hint so
     /// users are never trapped in a blank fullscreen stage without knowing how to reach controls.
     single_screen_entered_at: f64,
@@ -98,14 +86,10 @@ pub struct Presenter {
     search_input: String,
     /// Live ranked verse suggestions surfaced from speech / paraphrase detection.
     pub voice_suggestions: Vec<VoiceSuggestion>,
-    /// Pinned Main Sermon Text for 1-click or spoken return ("back to our main text").
+    /// Main Sermon Text anchor (automatically set to the opening passage for "back to our main text").
     pub main_text: Option<VerseRef>,
     /// Recent passage history stack (non-adjacent jumps / chapter switches), newest last.
     pub verse_history: Vec<VerseRef>,
-    /// Pre-service / sermon cue list (also pre-warmable into YouVersion's local cache).
-    pub service_queue: Vec<VerseRef>,
-    /// Status notice shown after clicking "Preload Cache".
-    preload_notice: Option<String>,
     /// Spring animation driven from 0 -> 1 whenever `verse` changes.
     verse_anim: Spring,
     anim_verse: Option<VerseRef>,
@@ -194,8 +178,6 @@ impl Default for Presenter {
             projector_fullscreen: false,
             blackout: false,
             show_next_preview: true,
-            clean_stage: true,
-            show_stage_hud: false,
             single_screen_entered_at: -100.0,
             projector_fullscreen_cmd: None,
             stage_theme: StageTheme::PureBlack,
@@ -206,8 +188,6 @@ impl Default for Presenter {
             voice_suggestions: Vec::new(),
             main_text: None,
             verse_history: Vec::new(),
-            service_queue: Vec::new(),
-            preload_notice: None,
             verse_anim: Spring::new(1.0),
             anim_verse: None,
             anim_since: 0.0,
@@ -248,43 +228,22 @@ impl Default for Presenter {
 }
 
 impl Presenter {
-    /// Hydrates Presentation Mode's persisted Main Sermon Text, Service Playlist, stage theme, and
-    /// wheel context preference from `settings`.
+    /// Hydrates Presentation Mode's persisted stage theme and wheel context preference from `settings`.
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
-            main_text: settings.presenter_main_text.and_then(|v| v.to_verse_ref()),
-            service_queue: settings
-                .presenter_service_queue
-                .iter()
-                .filter_map(|v| v.to_verse_ref())
-                .collect(),
             stage_theme: settings.presenter_stage_theme,
             show_next_preview: settings.presenter_show_next_preview,
-            clean_stage: settings.presenter_clean_stage,
             ..Self::default()
         }
     }
 
-    /// Syncs mutable presenter preferences, Main Sermon Text, and Service Playlist back into
-    /// `settings` for persistence.
+    /// Syncs mutable presenter preferences back into `settings` for persistence.
     pub fn sync_to_settings(&self, settings: &mut Settings) {
-        let saved_main = self.main_text.map(crate::app::SavedVerse::from);
-        if settings.presenter_main_text != saved_main {
-            settings.presenter_main_text = saved_main;
-        }
-        let saved_queue: Vec<crate::app::SavedVerse> =
-            self.service_queue.iter().copied().map(crate::app::SavedVerse::from).collect();
-        if settings.presenter_service_queue != saved_queue {
-            settings.presenter_service_queue = saved_queue;
-        }
         if settings.presenter_stage_theme != self.stage_theme {
             settings.presenter_stage_theme = self.stage_theme;
         }
         if settings.presenter_show_next_preview != self.show_next_preview {
             settings.presenter_show_next_preview = self.show_next_preview;
-        }
-        if settings.presenter_clean_stage != self.clean_stage {
-            settings.presenter_clean_stage = self.clean_stage;
         }
     }
 
@@ -300,6 +259,7 @@ impl Presenter {
         self.active = true;
         self.projector_window = projector_window;
         self.blackout = false;
+        self.main_text = Some(verse);
         self.set_verse(verse, now);
         if !self.projector_window {
             self.single_screen_entered_at = now;
@@ -379,7 +339,6 @@ impl Presenter {
         self.projector_window = false;
         self.projector_fullscreen = false;
         self.projector_fullscreen_cmd = None;
-        self.show_stage_hud = false;
         self.single_screen_entered_at = -100.0;
         self.confirm_exit_open = false;
         self.voice_banner = VoiceBanner::None;
@@ -541,15 +500,7 @@ impl Presenter {
         self.step_prev(library, translation_id, now)
     }
 
-    /// Returns the verse that `← Back` / `Z` will return to (newest history entry or correlation swap).
-    pub fn back_target(&self) -> Option<VerseRef> {
-        if let Some(&prev) = self.verse_history.iter().rev().find(|&&v| v != self.verse) {
-            return Some(prev);
-        }
-        self.correlation_swap.filter(|&v| v != self.verse)
-    }
-
-    /// Simple `Esc` handler: dismisses open modal/HUD/banner first, then confirms before closing
+    /// Simple `Esc` handler: dismisses open modal/banner first, then confirms before closing
     /// an active recording or live projector window.
     pub fn handle_escape_layer(&mut self, is_recording: bool) -> bool {
         if self.confirm_exit_open {
@@ -560,82 +511,11 @@ impl Presenter {
             self.clear_voice_banner();
             return false;
         }
-        if self.show_stage_hud {
-            self.show_stage_hud = false;
-            return false;
-        }
         if is_recording || self.projector_window {
             self.confirm_exit_open = true;
             return false;
         }
         true
-    }
-
-    /// Parses comma-, semicolon-, or newline-separated Bible references and appends them to the
-    /// Service Passage Queue. Returns the number of passages added.
-    pub fn add_service_passages(&mut self, raw: &str) -> usize {
-        let mut added = 0usize;
-        for chunk in raw.split([',', ';', '\n']) {
-            let trimmed = chunk.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(parsed) = bible_core::reference::parse(trimmed) {
-                let vref = VerseRef::new(parsed.book, parsed.chapter, parsed.verse.unwrap_or(1));
-                if !self.service_queue.contains(&vref) {
-                    self.service_queue.push(vref);
-                    added += 1;
-                }
-            }
-        }
-        added
-    }
-
-    /// Proactively warms all chapters in the Service Queue (and pinned Main Text) into the
-    /// active translation's cache (e.g. YouVersion SQLite disk cache within publisher limits).
-    /// Returns `(ready_chapters, fetching_chapters)`.
-    pub fn preload_service_queue(&mut self, library: &Library, translation_id: &str) -> (usize, usize) {
-        let mut chapters: Vec<ChapterIdx> = Vec::new();
-        for v in self.main_text.iter().chain(self.service_queue.iter()) {
-            let ch = v.chapter_idx();
-            if !chapters.contains(&ch) {
-                chapters.push(ch);
-            }
-        }
-        let mut ready = 0usize;
-        let mut pending = 0usize;
-        let mut unavailable = 0usize;
-        for ch in &chapters {
-            match library.chapter(translation_id, *ch) {
-                Chapter::Ready(_) => ready += 1,
-                Chapter::Pending => pending += 1,
-                Chapter::NoKey | Chapter::Missing | Chapter::Failed(_) => unavailable += 1,
-            }
-        }
-        let abbrev = library
-            .get(translation_id)
-            .map(|e| e.meta.abbrev.clone())
-            .unwrap_or_else(|| translation_id.to_uppercase());
-        self.preload_notice = Some(if chapters.is_empty() {
-            "Add passages above to preload.".into()
-        } else if pending == 0 && unavailable == 0 {
-            format!("All {ready} chapter{} ready offline in {abbrev} cache.", if ready == 1 { "" } else { "s" })
-        } else if pending == 0 {
-            format!(
-                "{ready} ready, {unavailable} unavailable in {abbrev} (check API key or translation coverage)."
-            )
-        } else if unavailable > 0 {
-            format!(
-                "Preloading {pending} chapter{} into {abbrev} ({ready} ready, {unavailable} unavailable)…",
-                if pending == 1 { "" } else { "s" }
-            )
-        } else {
-            format!(
-                "Preloading {pending} chapter{} into {abbrev} cache ({ready} already ready)…",
-                if pending == 1 { "" } else { "s" }
-            )
-        });
-        (ready, pending)
     }
 
     /// Steps to the next verse (seamlessly crossing chapter and book boundaries).
@@ -782,9 +662,6 @@ impl Presenter {
                 request_projector_repaint(&ctx);
             }
         }
-
-        // Sync `clean_stage` preference if changed externally (e.g. Settings).
-        self.clean_stage = settings.presenter_clean_stage;
 
         // Handle presenter keyboard navigation (when not typing in a text input).
         let typing = ctx.egui_wants_keyboard_input();
@@ -987,68 +864,65 @@ impl Presenter {
                 &mut self.stage_cache.main,
             );
 
-            let hide_stage_chrome = self.clean_stage && !self.show_stage_hud;
-            // Allocate stage click region BEFORE controls so floating controls sit above it in egui's
-            // hit-test order, then filter out any click inside floating pill/bar rectangles.
-            let click_rect = if hide_stage_chrome {
-                full
-            } else {
-                Rect::from_min_max(pos2(full.left(), full.top() + 72.0), full.max)
-            };
-            let stage_resp = ui.interact(click_rect, Id::unique("presenter-stage-click"), Sense::click());
-
-            // In Clean Stage mode, keep the fullscreen stage distraction-free for calls & stages:
-            // - Show a gentle 3.5 s fade-out hint on entry so nobody feels trapped.
-            // - Hovering the tiny bottom-right corner reveals a discreet `Controls (H)` pill.
-            let blocked_rects = if hide_stage_chrome {
-                let mut b = Vec::new();
-                if !crate::offscreen() {
-                    let elapsed = now - self.single_screen_entered_at;
-                    if (0.0..3.6).contains(&elapsed) {
-                        let alpha = if elapsed < 2.6 { 1.0 } else { (1.0 - (elapsed - 2.6)).clamp(0.0, 1.0) };
-                        let p = settings.theme.palette();
-                        let hint_rect = Rect::from_center_size(
-                            pos2(full.center().x, full.bottom() - 32.0),
-                            vec2(390.0, 28.0),
-                        );
-                        ui.painter().rect_filled(
-                            hint_rect,
-                            14.0,
-                            p.surface.linear_multiply(0.85 * alpha as f32),
-                        );
-                        ui.painter().text(
-                            hint_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "Press H for controls · D for Operator Desk · Esc to exit",
-                            theme::ui_medium(11.5),
-                            p.ink_2.linear_multiply(alpha as f32),
-                        );
-                        ctx.request_repaint_after(std::time::Duration::from_millis(40));
-                    }
-                    let corner = Rect::from_min_max(
-                        pos2(full.right() - 132.0, full.bottom() - 44.0),
-                        full.max,
+            // Clean distraction-free single-screen fullscreen stage:
+            // - Click upper 30% = prev verse, lower 70% = next verse; scroll wheel rolls the wheel.
+            // - Gentle 3.5 s entry hint so nobody feels trapped.
+            // - Hovering the bottom-right corner reveals `Operator Desk (D)` + `Exit` buttons.
+            let stage_resp = ui.interact(full, Id::unique("presenter-stage-click"), Sense::click());
+            let mut blocked_rects = Vec::new();
+            if !crate::offscreen() {
+                let elapsed = now - self.single_screen_entered_at;
+                if (0.0..3.6).contains(&elapsed) {
+                    let alpha = if elapsed < 2.6 { 1.0 } else { (1.0 - (elapsed - 2.6)).clamp(0.0, 1.0) };
+                    let p = settings.theme.palette();
+                    let hint_rect = Rect::from_center_size(
+                        pos2(full.center().x, full.bottom() - 32.0),
+                        vec2(340.0, 28.0),
                     );
-                    let pointer_in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|pt| corner.contains(pt));
-                    if pointer_in_corner {
-                        let p = settings.theme.palette();
-                        let (cr, cresp) = Button::new(Kind::Secondary, "Controls (H)").small().show_right(
-                            ui,
-                            p,
-                            full.right() - 14.0,
-                            full.bottom() - 22.0,
-                            Id::unique("single-corner-controls"),
-                        );
-                        b.push(cr);
-                        if cresp.clicked() {
-                            self.show_stage_hud = true;
-                        }
+                    ui.painter().rect_filled(
+                        hint_rect,
+                        14.0,
+                        p.surface.linear_multiply(0.85 * alpha as f32),
+                    );
+                    ui.painter().text(
+                        hint_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Press D for Operator Desk · Esc to exit",
+                        theme::ui_medium(11.5),
+                        p.ink_2.linear_multiply(alpha as f32),
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                }
+                let corner = Rect::from_min_max(
+                    pos2(full.right() - 240.0, full.bottom() - 48.0),
+                    full.max,
+                );
+                if ui.input(|i| i.pointer.hover_pos()).is_some_and(|pt| corner.contains(pt)) {
+                    let p = settings.theme.palette();
+                    let cy = full.bottom() - 22.0;
+                    let (er, eresp) = Button::new(Kind::Primary, "Exit (Esc)").small().show_right(
+                        ui,
+                        p,
+                        full.right() - 14.0,
+                        cy,
+                        Id::unique("single-corner-exit"),
+                    );
+                    let (dr, dresp) = Button::new(Kind::Secondary, "Operator Desk (D)").small().show_right(
+                        ui,
+                        p,
+                        er.left() - 8.0,
+                        cy,
+                        Id::unique("single-corner-desk"),
+                    );
+                    blocked_rects.push(er);
+                    blocked_rects.push(dr);
+                    if eresp.clicked() {
+                        self.request_exit(&ctx, library, settings, stt);
+                    } else if dresp.clicked() {
+                        actions.push(Action::ToggleProjectorWindow);
                     }
                 }
-                b
-            } else {
-                self.single_screen_controls(ui, full, stage_colors, library, settings, stt, now, actions)
-            };
+            }
 
             // Click upper 30% (previous verse) to roll back; lower 70% (active / next verse) to advance.
             if self.active
@@ -1093,7 +967,6 @@ impl Presenter {
         let mut toggle_listen = false;
         let mut toggle_record = false;
         let mut toggle_fullscreen = false;
-        let mut toggle_hud = false;
         let mut toggle_dual = false;
         let mut go_back = false;
         let mut go_main = false;
@@ -1139,9 +1012,6 @@ impl Presenter {
             }
             if i.consume_key(Modifiers::NONE, Key::F) {
                 toggle_fullscreen = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::H) {
-                toggle_hud = true;
             }
             if i.consume_key(Modifiers::NONE, Key::D) {
                 toggle_dual = true;
@@ -1204,9 +1074,6 @@ impl Presenter {
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(want));
                     self.entered_fullscreen = want;
                 }
-            }
-            if toggle_hud && !self.projector_window {
-                self.show_stage_hud = !self.show_stage_hud;
             }
             if toggle_dual {
                 self.toggle_projector_window(ctx);
@@ -1515,386 +1382,6 @@ impl Presenter {
             }
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn single_screen_controls(
-        &mut self,
-        ui: &mut Ui,
-        full: Rect,
-        stage_colors: StageColors,
-        library: &Library,
-        settings: &mut Settings,
-        stt: &mut SttController,
-        now: f64,
-        actions: &mut Vec<Action>,
-    ) -> Vec<Rect> {
-        let ctx = ui.ctx().clone();
-        let p = settings.theme.palette();
-        let mut blocked = Vec::new();
-
-        // Single-screen Solo HUD: mutually exclusive PendingJump | AutoRecovery | QuickPicks pill.
-        match self.voice_banner.clone() {
-            VoiceBanner::PendingJump(pending) => {
-                let pill_w = (full.width() - 48.0).min(520.0);
-                let pill_rect =
-                    Rect::from_center_size(pos2(full.center().x, full.top() + 92.0), vec2(pill_w, 42.0));
-                blocked.push(pill_rect);
-                ui.painter().rect_filled(pill_rect, 21.0, p.surface);
-                ui.painter().rect_stroke(pill_rect, 21.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                let (dr, dresp) = Button::new(Kind::Ghost, "Dismiss").small().show_right(
-                    ui,
-                    p,
-                    pill_rect.right() - 10.0,
-                    pill_rect.center().y,
-                    Id::unique("single-pending-dismiss"),
-                );
-                let (jr, jresp) = Button::new(Kind::Primary, &format!("Jump to {}", pending.label))
-                    .small()
-                    .show_right(
-                        ui,
-                        p,
-                        dr.left() - 6.0,
-                        pill_rect.center().y,
-                        Id::unique("single-pending-jump"),
-                    );
-                let lbl = crate::pages::elide(
-                    ui.painter(),
-                    &format!("{}: {}", pending.reason, pending.label),
-                    &theme::ui_semibold(13.0),
-                    (jr.left() - pill_rect.left() - 24.0).max(50.0),
-                );
-                ui.painter().text(
-                    pos2(pill_rect.left() + 16.0, pill_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    lbl,
-                    theme::ui_semibold(13.0),
-                    p.ink,
-                );
-                if jresp.clicked() {
-                    self.accept_pending_jump(pending.vref, pending.translation, library, settings, now, actions);
-                } else if dresp.clicked() {
-                    self.clear_voice_banner();
-                }
-            }
-            VoiceBanner::AutoRecovery(rec) => {
-                let pill_w = (full.width() - 48.0).min(680.0);
-                let pill_rect =
-                    Rect::from_center_size(pos2(full.center().x, full.bottom() - 56.0), vec2(pill_w, 40.0));
-                blocked.push(pill_rect);
-                ui.painter().rect_filled(pill_rect, 20.0, p.surface);
-                ui.painter().rect_stroke(pill_rect, 20.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                let mut x = pill_rect.left() + 14.0;
-                let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
-                    ui,
-                    p,
-                    pill_rect.right() - 8.0,
-                    pill_rect.center().y,
-                    Id::unique("single-rec-dismiss"),
-                );
-                let lbl = format!("Auto: {}", rec.projected_label);
-                let lg = ui.painter().layout_no_wrap(lbl, theme::ui_semibold(12.0), p.ink);
-                ui.painter().galley(pos2(x, pill_rect.center().y - lg.size().y * 0.5), lg.clone(), p.ink);
-                x += lg.size().x + 10.0;
-                let (ur, uresp) = Button::new(Kind::Secondary, "Undo (Z)").small().show_left(
-                    ui,
-                    p,
-                    x,
-                    pill_rect.center().y,
-                    Id::unique("single-rec-undo"),
-                );
-                x = ur.right() + 6.0;
-                let mut alt_pick = None;
-                for (i, alt) in rec.alternates.iter().take(2).enumerate() {
-                    let albl = format!("[{}] {}", i + 2, alt.label);
-                    let (ar, aresp) = Button::new(Kind::Ghost, &albl).small().show_left(
-                        ui,
-                        p,
-                        x,
-                        pill_rect.center().y,
-                        Id::unique(("single-rec-alt", i)),
-                    );
-                    if aresp.clicked() {
-                        alt_pick = Some(i);
-                    }
-                    x = ar.right() + 4.0;
-                    if x + 80.0 > dis_r.left() {
-                        break;
-                    }
-                }
-                if dis_resp.clicked() {
-                    self.clear_voice_banner();
-                } else if uresp.clicked() {
-                    self.undo_auto_paraphrase(now);
-                } else if let Some(ai) = alt_pick {
-                    self.select_recovery_alternate(ai, now);
-                }
-            }
-            VoiceBanner::QuickPicks { picks, .. } if !picks.is_empty() => {
-                let pill_w = (full.width() - 48.0).min(720.0);
-                let pill_rect =
-                    Rect::from_center_size(pos2(full.center().x, full.bottom() - 56.0), vec2(pill_w, 40.0));
-                blocked.push(pill_rect);
-                ui.painter().rect_filled(pill_rect, 20.0, p.surface);
-                ui.painter().rect_stroke(pill_rect, 20.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
-                    ui,
-                    p,
-                    pill_rect.right() - 8.0,
-                    pill_rect.center().y,
-                    Id::unique("single-qp-dismiss"),
-                );
-                let mut x = pill_rect.left() + 10.0;
-                let mut chosen = None;
-                for (idx, sug) in picks.iter().take(3).enumerate() {
-                    let pct = (sug.score * 100.0).round().clamp(0.0, 100.0) as u32;
-                    let label = format!("[{}] {} ({pct}%)", idx + 1, sug.label);
-                    let kind = if idx == 0 { Kind::Primary } else { Kind::Secondary };
-                    let (br, resp) = Button::new(kind, &label).small().show_left(
-                        ui,
-                        p,
-                        x,
-                        pill_rect.center().y,
-                        Id::unique(("single-qp", idx)),
-                    );
-                    if resp.clicked() {
-                        chosen = Some(idx);
-                    }
-                    x = br.right() + 6.0;
-                    if x + 90.0 > dis_r.left() {
-                        break;
-                    }
-                }
-                if dis_resp.clicked() {
-                    self.clear_voice_banner();
-                } else if let Some(idx) = chosen {
-                    self.select_quick_pick(idx, now);
-                }
-            }
-            VoiceBanner::QuickPicks { .. } | VoiceBanner::None => {}
-        }
-
-        // Subtle bottom-left live mic / recording indicator + theme-aware "Heard:" caption when top bar is hidden.
-        let near = self.show_stage_hud
-            || ctx.input(|i| i.pointer.hover_pos().is_some_and(|q| q.y < full.top() + 84.0))
-            || matches!(stt.status, SttStatus::Error(_))
-            || stt.download.is_some();
-        if !near && (stt.is_active() || stt.is_recording()) {
-            let dot_pos = pos2(full.left() + 26.0, full.bottom() - 22.0);
-            let level = (stt.level() * 3.0).clamp(0.0, 1.0);
-            ui.painter().circle_filled(
-                dot_pos,
-                4.5 + level * 4.5,
-                Color32::from_rgb(0xE0, 0x52, 0x4C).gamma_multiply(0.35),
-            );
-            ui.painter().circle_filled(dot_pos, 4.0, Color32::from_rgb(0xE0, 0x52, 0x4C));
-            let caption = if stt.is_recording() && !stt.is_active() {
-                format!("REC {}", sermon::format_hms(stt.recording_elapsed_secs()))
-            } else if !self.last_transcript.is_empty() {
-                let rec = if stt.is_recording() {
-                    format!("REC {} · ", sermon::format_hms(stt.recording_elapsed_secs()))
-                } else {
-                    String::new()
-                };
-                format!("{rec}Heard: \"{}\"", truncate_utf8(&self.last_transcript, 52))
-            } else {
-                "Listening (L)".into()
-            };
-            let caption_color = blend_color(stage_colors.bg, stage_colors.ink_muted, 0.72);
-            ui.painter().text(
-                pos2(dot_pos.x + 12.0, dot_pos.y),
-                Align2::LEFT_CENTER,
-                caption,
-                theme::ui_medium(11.0),
-                caption_color,
-            );
-        }
-
-        let alpha = ctx.animate_bool_with_time(
-            Id::unique("presenter-controls"),
-            near,
-            if settings.reduce_motion { 0.0 } else { 0.18 },
-        );
-        if alpha <= 0.01 {
-            return blocked;
-        }
-        let bar_h = 48.0;
-        let bar_w = (full.width() - 48.0).min(1040.0);
-        let bar_rect = Rect::from_center_size(pos2(full.center().x, full.top() + 34.0), vec2(bar_w, bar_h));
-        blocked.push(bar_rect);
-        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
-        bar.set_opacity(alpha);
-
-        bar.painter().rect_filled(bar_rect, 24.0, p.surface);
-        bar.painter().rect_stroke(bar_rect, 24.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-
-        let cy = bar_rect.center().y;
-        let compact = bar_rect.width() < 960.0;
-
-        // Right-aligned controls laid out FIRST to establish `right_limit`.
-        let right = bar_rect.right() - 12.0;
-        let (er, eresp) = Button::new(Kind::Primary, if compact { "Exit" } else { "Exit (Esc)" })
-            .small()
-            .show_right(&mut bar, p, right, cy, Id::unique("pres-exit"));
-        if eresp.clicked() {
-            self.request_exit(&ctx, library, settings, stt);
-        }
-
-        let (dr, dresp) = Button::new(Kind::Secondary, if compact { "Desk (D)" } else { "Operator Desk (D)" })
-            .small()
-            .show_right(&mut bar, p, er.left() - 8.0, cy, Id::unique("pres-dual"));
-        if dresp.clicked() {
-            actions.push(Action::ToggleProjectorWindow);
-        }
-        let right_limit = dr.left() - 10.0;
-
-        let mut x = bar_rect.left() + 12.0;
-
-        // Prev / Next capsule
-        let nav = [
-            CapsuleButton {
-                tooltip: "Previous verse (←)",
-                enabled: true,
-                on: false,
-                icon: icons::chevron_left,
-            },
-            CapsuleButton {
-                tooltip: "Next verse (Space / →)",
-                enabled: true,
-                on: false,
-                icon: icons::chevron_right,
-            },
-        ];
-        let (nr, nresp) = widgets::button_capsule(&mut bar, p, x, cy, 34.0, false, &nav);
-        if nresp[0].clicked() {
-            self.step_prev(library, &settings.translation, now);
-        }
-        if nresp[1].clicked() {
-            self.step_next(library, &settings.translation, now);
-        }
-        x = nr.right() + 8.0;
-
-        // Blackout button
-        let blackout_kind = if self.blackout { Kind::Primary } else { Kind::Secondary };
-        let blank_lbl = match (self.blackout, compact) {
-            (true, true) => "Unblank",
-            (true, false) => "Unblank (B)",
-            (false, true) => "Blank",
-            (false, false) => "Blank (B)",
-        };
-        if x + 60.0 < right_limit {
-            let (br, bresp) = Button::new(blackout_kind, blank_lbl)
-                .small()
-                .show_left(&mut bar, p, x, cy, Id::unique("pres-blank"));
-            if bresp.clicked() {
-                self.blackout = !self.blackout;
-            }
-            x = br.right() + 6.0;
-        }
-
-        // Wheel context toggle (prev / next verses around focus)
-        if x + 76.0 < right_limit {
-            let prev_kind = if self.show_next_preview { Kind::Secondary } else { Kind::Ghost };
-            let wheel_lbl = match (self.show_next_preview, compact) {
-                (true, true) => "Wheel",
-                (true, false) => "Wheel: On",
-                (false, true) => "Wheel Off",
-                (false, false) => "Wheel: Off",
-            };
-            let (pr, presp) = Button::new(prev_kind, wheel_lbl)
-                .small()
-                .show_left(&mut bar, p, x, cy, Id::unique("pres-next-toggle"));
-            if presp.clicked() {
-                self.show_next_preview = !self.show_next_preview;
-            }
-            x = pr.right() + 6.0;
-        }
-
-        // Live translation switcher
-        if x + 64.0 < right_limit {
-            let active_abbrev = library
-                .get(&settings.translation)
-                .map(|e| e.meta.abbrev.clone())
-                .unwrap_or_else(|| settings.translation.to_uppercase());
-            let (tr_r, tr_resp) = Button::new(Kind::Secondary, &format!("{active_abbrev} ›"))
-                .small()
-                .show_left(&mut bar, p, x, cy, Id::unique("pres-translation"));
-            show_translation_popup(&tr_resp, p, library, settings, actions);
-            x = tr_r.right() + 6.0;
-        }
-
-        // Stage theme cycle
-        if x + 78.0 < right_limit {
-            let (tr, tresp) = Button::new(Kind::Secondary, self.stage_theme.label()).small().show_left(
-                &mut bar,
-                p,
-                x,
-                cy,
-                Id::unique("pres-theme"),
-            );
-            if tresp.clicked() {
-                self.stage_theme = self.stage_theme.next();
-            }
-            x = tr.right() + 6.0;
-        }
-
-        // Live Listen (L) toggle
-        if x + 76.0 < right_limit {
-            let listen_label = match (&stt.status, compact) {
-                (SttStatus::LoadingModel(_), _) => "Loading…",
-                (SttStatus::Listening { .. }, true) => "• Live (L)",
-                (SttStatus::Listening { .. }, false) => "• Listening (L)",
-                (_, true) => "Listen",
-                (_, false) => "Listen (L)",
-            };
-            let listen_kind = if stt.is_active() { Kind::Primary } else { Kind::Secondary };
-            let (lr, lresp) = Button::new(listen_kind, listen_label).small().show_left(
-                &mut bar,
-                p,
-                x,
-                cy,
-                Id::unique("pres-listen"),
-            );
-            if lresp.clicked() {
-                self.toggle_listening(&ctx, library, settings, stt);
-            }
-            x = lr.right() + 6.0;
-        }
-
-        // Audio source switcher (disabled while actively recording)
-        if x + 70.0 < right_limit {
-            x = show_audio_source_control(
-                &mut bar,
-                &ctx,
-                p,
-                x,
-                cy,
-                library,
-                settings,
-                stt,
-                Id::unique("pres-audio-src"),
-            )
-            .right()
-                + 6.0;
-        }
-
-        // Record pill
-        if x + 70.0 < right_limit {
-            let rec_resp = if stt.is_recording() {
-                let rec_lbl = format!("• REC {}", sermon::format_hms(stt.recording_elapsed_secs()));
-                show_recording_pill_left(&mut bar, x, cy, &rec_lbl, Id::unique("pres-rec")).1
-            } else {
-                Button::new(Kind::Secondary, if compact { "• Rec" } else { "• Record" })
-                    .small()
-                    .show_left(&mut bar, p, x, cy, Id::unique("pres-rec"))
-                    .1
-            };
-            if rec_resp.clicked() {
-                self.toggle_recording(&ctx, library, settings, stt);
-            }
-        }
-
-        blocked
-    }
 }
 
 #[cfg(test)]
@@ -1902,7 +1389,7 @@ impl Presenter {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use bible_core::BookId;
+    use bible_core::{BookId, ChapterIdx};
 
     fn test_library() -> Library {
         let dir = std::env::temp_dir().join(format!("bible-rs-presenter-test-{}", std::process::id()));
@@ -2030,7 +1517,7 @@ mod tests {
                 id: "nlt".into(),
                 abbrev: "NLT".into(),
                 name: "New Living Translation".into(),
-                provider: ProviderKind::Nlt,
+                provider: ProviderKind::YouVersion { bible_id: 116 },
                 copyright: String::new(),
             },
             Arc::new(EmptyMetaOnline),
@@ -2096,7 +1583,7 @@ mod tests {
                 id: "custom-net".into(),
                 abbrev: String::new(),
                 name: "Custom Online".into(),
-                provider: ProviderKind::Net,
+                provider: ProviderKind::YouVersion { bible_id: 107 },
                 copyright: String::new(),
             },
             Arc::new(NoopSource),
@@ -2248,8 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_main_text_history_and_service_queue_preload() {
-        let lib = test_library();
+    fn operator_main_text_and_history() {
         let mut p = Presenter::default();
 
         // Set initial passage & pin as Main Sermon Text
@@ -2271,14 +1757,6 @@ mod tests {
         assert_eq!(p.verse, rom8_28);
         assert!(p.return_to_main_text(5.0));
         assert_eq!(p.verse, jn3_16);
-
-        // Parse multi-passage Service Queue and preload into cache
-        let added = p.add_service_passages("John 3:16, Ps 23:1; Rom 8:28, Ps 23:1");
-        assert_eq!(added, 3);
-        let (ready, pending) = p.preload_service_queue(&lib, "kjv");
-        assert_eq!(ready, 3);
-        assert_eq!(pending, 0);
-        assert!(p.preload_notice.as_deref().unwrap_or("").contains("ready offline"));
     }
 
     #[test]
@@ -2514,7 +1992,6 @@ mod tests {
         let matt6_34 = VerseRef::new(BookId(39), 6, 34);
         assert_eq!(p.verse, matt6_34);
         assert!(p.auto_recovery().is_some(), "expected 6.5s auto_recovery banner");
-        assert_eq!(p.back_target(), Some(john3_16));
 
         // Undo restores John 3:16 cleanly!
         assert!(p.undo_auto_paraphrase(11.0));
@@ -2534,17 +2011,12 @@ mod tests {
     }
 
     #[test]
-    fn p1_persisted_service_playlist_and_jump_to_search_fallback() {
+    fn p1_persisted_stage_prefs_and_jump_to_search_fallback() {
         let mut settings = Settings::default();
         let mut p = Presenter::from_settings(&settings);
-        let john3_16 = VerseRef::new(BookId(42), 3, 16);
         let rom8_28 = VerseRef::new(BookId(44), 8, 28);
-        let ps23_1 = VerseRef::new(BookId(18), 23, 1);
 
-        // 1. Add passages + pin main text + change stage theme & wheel preview -> sync -> JSON round-trip -> rehydrate!
-        p.set_verse(john3_16, 1.0);
-        p.pin_main_text();
-        p.add_service_passages("Rom 8:28, Ps 23:1");
+        // 1. Change stage theme & wheel preview -> sync -> JSON round-trip -> rehydrate!
         p.stage_theme = StageTheme::Sepia;
         p.show_next_preview = false;
         p.sync_to_settings(&mut settings);
@@ -2552,8 +2024,6 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let reloaded: Settings = serde_json::from_str(&json).unwrap();
         let p2 = Presenter::from_settings(&reloaded);
-        assert_eq!(p2.main_text, Some(john3_16));
-        assert_eq!(p2.service_queue, vec![rom8_28, ps23_1]);
         assert_eq!(p2.stage_theme, StageTheme::Sepia);
         assert!(!p2.show_next_preview);
 
@@ -2831,7 +2301,7 @@ mod tests {
                 id: "nlt".into(),
                 abbrev: "NLT".into(),
                 name: "New Living Translation".into(),
-                provider: ProviderKind::Nlt,
+                provider: ProviderKind::YouVersion { bible_id: 116 },
                 copyright: String::new(),
             },
             Arc::new(DummyOnline),
@@ -2980,28 +2450,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ruc249_clean_stage_defaults_on_persists_and_esc_hides_explicit_hud_first() {
-        let mut settings = Settings::default();
-        assert!(settings.presenter_clean_stage, "clean_stage should default on for distraction-free calls");
-
-        let mut p = Presenter::from_settings(&settings);
-        assert!(p.clean_stage);
-        assert!(!p.show_stage_hud);
-
-        // Explicitly revealing HUD via `H` is dismissed by `Esc` before exiting presentation mode.
-        p.show_stage_hud = true;
-        assert!(!p.handle_escape_layer(false), "first Esc should dismiss explicit stage HUD");
-        assert!(!p.show_stage_hud);
-        assert!(p.handle_escape_layer(false), "second Esc exits clean single-screen stage");
-
-        // Persisting clean_stage back to Settings round-trips cleanly.
-        p.clean_stage = false;
-        p.sync_to_settings(&mut settings);
-        assert!(!settings.presenter_clean_stage);
-        assert!(!Presenter::from_settings(&settings).clean_stage);
     }
 
     #[test]

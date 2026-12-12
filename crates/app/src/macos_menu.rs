@@ -45,7 +45,6 @@ impl AppMenu {
             "File",
             true,
             &[
-                &item("import_translation", "Import Translation…", Some("CmdOrCtrl+I")),
                 &item("translations", "Manage Translations & API Keys…", None),
                 &PredefinedMenuItem::separator(),
                 &item("export_md", "Export Notes as Markdown…", Some("CmdOrCtrl+E")),

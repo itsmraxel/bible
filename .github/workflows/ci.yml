@@ -114,43 +114,6 @@ jobs:
             dist/hephzibah-bible-*-windows-x64-SHA256SUMS.txt
           if-no-files-found: error
 
-  objects:
-    name: Object specs · schema, verses and quotes
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Site packages (the check uses ajv and the core's wasm from site/)
-        working-directory: site
-        run: npm ci
-      - name: objects/*.json against the KJV and BSB
-        run: node site/src/lib/objects/check.mjs
-      - name: Site unit tests
-        working-directory: site
-        run: npm test
-
-  ios:
-    name: iOS · framework, simulator and device builds
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: App Store listing within App Store Connect's limits
-        run: scripts/check-app-store-metadata.sh
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-      - name: XcodeGen
-        run: brew install xcodegen && xcodebuild -version
-      - name: Simulator build
-        run: scripts/build-ios.sh
-      - name: Device build (unsigned)
-        run: scripts/build-ios.sh --device
-      - name: App Store archive (unsigned, with the privacy manifest and an opaque icon)
-        run: scripts/release-ios.sh --unsigned
-
   macos:
     name: macOS · build, tests, universal app and DMG
     runs-on: macos-latest

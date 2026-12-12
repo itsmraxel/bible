@@ -11,7 +11,6 @@ pub mod cli;
 pub mod compare_popover;
 pub mod deep_link;
 pub mod icons;
-pub mod import_sheet;
 pub mod keymap;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
@@ -27,7 +26,6 @@ pub mod motion;
 #[cfg(any(target_os = "macos", windows))]
 pub mod native_menu;
 pub mod note_popover;
-pub mod objects;
 pub mod offline;
 pub mod onboarding;
 pub mod pages;
@@ -45,13 +43,11 @@ pub mod share_sheet;
 pub mod shortcuts_overlay;
 pub mod sidebar;
 pub mod stt;
-pub mod study_sync;
 pub mod theme;
 pub mod time;
 pub mod update_ui;
 pub mod updater;
 pub mod verse_menu;
-pub mod webview;
 pub mod widgets;
 #[cfg(windows)]
 pub mod windows_menu;

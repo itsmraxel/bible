@@ -1,12 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const KEY_VARS: &[&str] = &[
-    "HEPHZIBAH_YOUVERSION_API_KEY",
-    "HEPHZIBAH_ESV_API_KEY",
-    "HEPHZIBAH_NLT_API_KEY",
-    "HEPHZIBAH_API_BIBLE_KEY",
-];
+const KEY_VARS: &[&str] = &["HEPHZIBAH_YOUVERSION_API_KEY"];
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());

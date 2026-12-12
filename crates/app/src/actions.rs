@@ -44,37 +44,14 @@ pub enum Action {
     /// Removes one highlight of a verse: the one stored from that char.
     RemoveHighlight(VerseRef, u32),
     RemoveNote(VerseRef),
-    /// Save a note's text (an empty text removes it), written over the text the editor started
-    /// from (if the note changed meanwhile, that change is kept as a conflict copy).
+    /// Save a note's text (an empty text removes it).
     SaveNote(VerseRef, String, String),
-    /// Start (or restart) a reading plan today; stop one.
-    StartPlan(String),
-    StopPlan(String),
-    /// Create or update a plan the reader wrote.
-    SaveCustomPlan(bible_core::plans::CustomPlan),
-    DeleteCustomPlan(String),
-    DuplicateCustomPlan(String),
-    /// Tick a plan's passage (day, index) read or not.
-    SetPlanRead {
-        plan: String,
-        day: u16,
-        passage: u8,
-        read: bool,
-    },
-    SetPlanReminder(bool),
     SetAccent(crate::theme::Accent),
     SetReduceMotion(bool),
-    /// Erase every highlight, note, bookmark, plan and the history (after a backup).
+    /// Erase every highlight, note, bookmark and the history (after a backup).
     EraseStudy,
     /// Show the data folder in the file browser.
     RevealDataDir,
-    /// Study Library (beta): pick the folder to sync the study with, stop syncing, sync now.
-    ChooseStudyLibrary,
-    StopStudyLibrary,
-    SyncStudyLibrary,
-    /// A note's conflict copy (from the study library): make it the note, or drop it.
-    UseConflict(VerseRef, bible_core::sync::Stamp),
-    DismissConflict(VerseRef, bible_core::sync::Stamp),
     /// Focus mode: full screen with the chrome out of the way.
     ToggleFocus,
     /// Presentation / Projection mode with faded next-verse preview.
@@ -116,7 +93,6 @@ pub enum Action {
     ToggleRedLetters,
     Export(ExportKind),
     ImportStudy,
-    ImportTranslation,
     /// Remove an imported or online translation.
     RemoveTranslation(String),
     /// Show a page in the main area (the reader, the library, a study collection).
