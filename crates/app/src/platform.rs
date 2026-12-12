@@ -40,11 +40,14 @@ pub const KEY_SAVED: &str = if cfg!(target_os = "macos") {
     "key saved"
 };
 
+/// Application display name shown in window titles, menus, About, and onboarding.
+pub const APP_NAME: &str = "Hephzibah Bible";
+
 /// The About pane's line under the version.
 pub const TAGLINE: &str = if cfg!(target_os = "macos") {
-    "A very fast, native Bible reader for the Mac."
+    "A fast, brutally simple Bible reader and live presenter for the Mac."
 } else if cfg!(windows) {
-    "A very fast, native Bible reader for Windows."
+    "A fast, brutally simple Bible reader and live presenter for Windows."
 } else {
-    "A very fast, native Bible reader."
+    "A fast, brutally simple Bible reader and live presenter."
 };

@@ -156,7 +156,7 @@ impl State {
                 p.accent,
             );
             body_top = banner.bottom();
-        } else if let Some(pending_dir) = stt.pending_clean_prompt.clone() {
+        } else if let Some(pending_dir) = stt.session_recorder.pending_clean_prompt.clone() {
             // Contextual strip 3: Post-stop 1-click clean transcription handoff prompt.
             let banner = Rect::from_min_size(pos2(area.left(), body_top), vec2(area.width(), 44.0));
             ui.painter().rect_filled(banner, 0.0, p.sidebar);
@@ -207,7 +207,7 @@ impl State {
                     actions.push(Action::OpenSettings(SettingsTab::Presentation));
                 }
             } else if dis_resp.clicked() {
-                stt.pending_clean_prompt = None;
+                stt.session_recorder.pending_clean_prompt = None;
             }
             body_top = banner.bottom();
         }
@@ -795,8 +795,8 @@ impl State {
                         self.confirm_delete = None;
                         self.selected = None;
                         self.cached = None;
-                        if stt.pending_clean_prompt.as_ref() == Some(&item.dir) {
-                            stt.pending_clean_prompt = None;
+                        if stt.session_recorder.pending_clean_prompt.as_ref() == Some(&item.dir) {
+                            stt.session_recorder.pending_clean_prompt = None;
                         }
                         stt.refresh_sermons();
                         actions.push(Action::Toast("Deleted sermon recording".into()));

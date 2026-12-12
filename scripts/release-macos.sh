@@ -53,7 +53,7 @@ cd "$ROOT"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 MIN_MACOS=11.0
-APP="dist/Bible.app"
+APP="dist/Hephzibah Bible.app"
 BIN="$APP/Contents/MacOS/Bible"
 NAME="bible-rs-${VERSION}-universal"
 DMG="dist/$NAME.dmg"
@@ -216,7 +216,7 @@ check_plist() {
   [[ "$got" == "$2" ]] || die "Info.plist $1 is '$got', expected '$2'"
 }
 check_plist CFBundleIdentifier dev.bible-rs.app
-check_plist CFBundleName Bible
+check_plist CFBundleName "Hephzibah Bible"
 check_plist CFBundleExecutable Bible
 check_plist SUFeedURL "$REPO_URL/releases/latest/download/appcast.xml"
 check_plist SUPublicEDKey "$SPARKLE_PUBLIC_KEY"
@@ -276,7 +276,7 @@ fi
 
 step "Building the disk image"
 "$VENV/bin/dmgbuild" -s packaging/macos/dmg-settings.py -D app="$APP" \
-  -D background=packaging/macos/dmg-background.png Bible "$DMG"
+  -D background=packaging/macos/dmg-background.png "Hephzibah Bible" "$DMG"
 if [[ "$ADHOC" == "0" ]]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
   codesign --verify --strict --verbose=2 "$DMG"
@@ -287,10 +287,10 @@ echo "hdiutil verify: ok"
 mkdir -p "$MOUNT"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT" "$DMG" >/dev/null
 [[ "$(readlink "$MOUNT/Applications")" == /Applications ]] || die "the DMG has no Applications link"
-ditto "$MOUNT/Bible.app" "$TMP/installed/Bible.app"
+ditto "$MOUNT/Hephzibah Bible.app" "$TMP/installed/Hephzibah Bible.app"
 hdiutil detach "$MOUNT" -quiet
-cmp -s "$BIN" "$TMP/installed/Bible.app/Contents/MacOS/Bible" || die "the DMG holds a different build"
-codesign --verify --deep --strict --verbose=2 "$TMP/installed/Bible.app" ||
+cmp -s "$BIN" "$TMP/installed/Hephzibah Bible.app/Contents/MacOS/Bible" || die "the DMG holds a different build"
+codesign --verify --deep --strict --verbose=2 "$TMP/installed/Hephzibah Bible.app" ||
   die "the app copied out of the DMG fails strict signature checks"
 if [[ "$NOTARIZE" == "1" ]]; then
   step "Notarizing the disk image"

@@ -7,17 +7,13 @@ use bible_core::books::BookId;
 use bible_core::library::{Entry, EntryKind, Library};
 use bible_core::model::Translation;
 use bible_core::speech_match::{self, ReadingTracker, SpokenIntent, TrackerEvent};
-use eframe::egui::{self, Align2, Id, Rect, Stroke, Ui, pos2, vec2};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Action;
 use crate::app::Settings;
 use crate::semantic::{self, SemanticController};
 use crate::stt::SttController;
-use crate::stt::engine::SttStatus;
-use crate::stt::models::{self, SttModelId};
-use crate::theme::{self, Palette, text};
-use crate::widgets::{self, Button, Kind};
 
 use super::Presenter;
 use super::stage::{ResolvedVerse, StageContent, format_vref, truncate_utf8};
@@ -124,6 +120,22 @@ impl ParaphraseMode {
             ParaphraseMode::ConfirmOnly => ParaphraseMode::AutoSmart,
         }
     }
+}
+
+/// Source of a verse-to-verse step, tracked in the unified advance ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdvanceSource {
+    AutoReading,
+    VoiceCommand,
+    Manual,
+}
+
+/// Unified advance ledger entry preventing auto-advance + trailing "next verse" double-skips.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AdvanceRecord {
+    pub to: VerseRef,
+    pub at: f64,
+    pub source: AdvanceSource,
 }
 
 /// Deduplication key for voice navigation/control commands across interim + final STT chunks.
@@ -347,6 +359,37 @@ impl Presenter {
         }
     }
 
+    /// Evaluates real-time VAD speech/silence state for anticipatory end-of-verse page turns in
+    /// single-verse mode (when the faded next-verse wheel is hidden).
+    pub fn poll_vad_breath(
+        &mut self,
+        library: &Library,
+        settings: &Settings,
+        speaking: bool,
+        silence_ms: u32,
+        now: f64,
+    ) -> bool {
+        let stage = self.resolve(library, &settings.translation);
+        self.sync_tracker(&stage);
+        match self.tracker.on_vad_state(speaking, silence_ms, self.show_next_preview, now) {
+            TrackerEvent::AdvanceNext => {
+                if self.step_next_with_source(
+                    library,
+                    &settings.translation,
+                    now,
+                    AdvanceSource::AutoReading,
+                ) {
+                    self.rolling_words.clear();
+                    self.clear_voice_banner();
+                    self.live_status = Some(format!("Auto-advanced → {}", format_vref(self.verse)));
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Processes an incoming local STT transcript chunk (partial or final):
     /// 1. Explicit spoken references (`"John 3:16"`, `"Psalm twenty three"`, `"verse 18"`, `"next verse"`).
     /// 2. Live 2-verse reading tracker (advances seamlessly when finishing active verse or starting faded preview).
@@ -380,6 +423,14 @@ impl Presenter {
             return;
         }
         self.last_transcript = trimmed.to_string();
+        if is_final {
+            if self.recent_transcripts.last().map(String::as_str) != Some(trimmed) {
+                self.recent_transcripts.push(trimmed.to_string());
+                if self.recent_transcripts.len() > 8 {
+                    self.recent_transcripts.remove(0);
+                }
+            }
+        }
 
         // Maintain a rolling 28-word buffer across recent utterances so references spanning a
         // pause (e.g. "turn to" + "first corinthians 13 verse 4") are still caught.
@@ -436,11 +487,33 @@ impl Presenter {
         if let Some(intent) = intent {
             match intent {
                 SpokenIntent::NextVerse => {
+                    // Never execute relative step commands from the 14-word rolling history buffer.
+                    if matched_rolling {
+                        return;
+                    }
                     if self.should_skip_voice_command(VoiceCommandKey::NextVerse, is_final, now) {
                         self.rolling_words.clear();
                         return;
                     }
-                    if self.step_next(library, &settings.translation, now) {
+                    // Unified Advance Ledger: if ReadingTracker already auto-advanced onto this
+                    // verse within the last 2.5s (while the speaker was mid-breath saying "next"
+                    // before seeing the screen update) and they haven't started reading it yet,
+                    // absorb this trailing "next verse" so 13 -> 14 never double-skips to 15!
+                    // Clear the record so a SECOND "next verse" genuinely advances to 15.
+                    if let Some(adv) = self.last_advance
+                        && adv.source == AdvanceSource::AutoReading
+                        && adv.to == self.verse
+                        && (now - adv.at).abs() < 2.5
+                        && (self.tracker.current_ref() != Some(self.verse)
+                            || self.tracker.progress() < 0.15)
+                    {
+                        self.last_advance = None;
+                        self.rolling_words.clear();
+                        self.live_status = Some(format!("On {} (already advanced)", format_vref(self.verse)));
+                        return;
+                    }
+                    if self.step_next_with_source(library, &settings.translation, now, AdvanceSource::VoiceCommand)
+                    {
                         self.rolling_words.clear();
                         self.clear_voice_banner();
                         self.live_status = Some(format!("Voice command → {}", format_vref(self.verse)));
@@ -448,11 +521,15 @@ impl Presenter {
                     return;
                 }
                 SpokenIntent::PrevVerse => {
+                    if matched_rolling {
+                        return;
+                    }
                     if self.should_skip_voice_command(VoiceCommandKey::PrevVerse, is_final, now) {
                         self.rolling_words.clear();
                         return;
                     }
                     if self.step_prev(library, &settings.translation, now) {
+                        self.last_advance = None;
                         self.rolling_words.clear();
                         self.clear_voice_banner();
                         self.live_status = Some(format!("Previous verse → {}", format_vref(self.verse)));
@@ -611,7 +688,14 @@ impl Presenter {
                     if target != self.verse && !duplicate {
                         let base_label = format_vref(target);
                         if can_auto_jump {
+                            let lower_src = trimmed.to_ascii_lowercase();
+                            let is_passage_range = reference.verse_end.is_some()
+                                || lower_src.contains("from verse")
+                                || lower_src.contains("starting at")
+                                || lower_src.contains("read from");
+                            self.tracker.on_jump(is_passage_range);
                             self.set_verse(target, now);
+                            self.last_advance = None;
                             self.last_spoken_jump = Some((target, now));
                             self.clear_voice_banner();
                             self.rolling_words.clear();
@@ -659,7 +743,12 @@ impl Presenter {
             self.sync_tracker(&stage);
             match self.tracker.feed(trimmed, now) {
                 TrackerEvent::AdvanceNext => {
-                    if self.step_next(library, &settings.translation, now) {
+                    if self.step_next_with_source(
+                        library,
+                        &settings.translation,
+                        now,
+                        AdvanceSource::AutoReading,
+                    ) {
                         self.rolling_words.clear();
                         self.clear_voice_banner();
                         self.live_status = Some(format!("Auto-advanced → {}", format_vref(self.verse)));
@@ -896,481 +985,6 @@ impl Presenter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn show_stt_console_card(
-        &mut self,
-        ui: &mut Ui,
-        p: &Palette,
-        rect: Rect,
-        library: &Library,
-        settings: &mut Settings,
-        stt: &mut SttController,
-        now: f64,
-        actions: &mut Vec<Action>,
-    ) {
-        let ctx = ui.ctx().clone();
-        ui.painter().rect_filled(rect, 10.0, p.paper);
-        ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-
-        let left = rect.left() + 14.0;
-        let right = rect.right() - 14.0;
-        let row1_y = rect.top() + 20.0;
-
-        let (badge_kind, badge_text, status_detail) = match &stt.status {
-            SttStatus::Listening { model, device, using_silero } => (
-                widgets::BadgeKind::Success,
-                "LISTENING",
-                format!(
-                    "{} · {} · {}",
-                    model.short_label(),
-                    device,
-                    if *using_silero { "Silero VAD" } else { "Energy VAD" }
-                ),
-            ),
-            SttStatus::LoadingModel(m) => (
-                widgets::BadgeKind::Accent,
-                "LOADING",
-                format!("Loading {} ONNX model locally…", m.short_label()),
-            ),
-            SttStatus::Error(msg) => (widgets::BadgeKind::Neutral, "MIC / MODEL", msg.clone()),
-            SttStatus::Idle => {
-                if let Some(installed) = models::first_installed(library.data_dir(), settings.stt_model) {
-                    (
-                        widgets::BadgeKind::Neutral,
-                        "SPEECH IDLE",
-                        format!("{} ready (100% local) · press L to listen", installed.short_label()),
-                    )
-                } else {
-                    (
-                        widgets::BadgeKind::Neutral,
-                        "NO MODEL",
-                        "Download a local speech model below (runs offline on CPU)".into(),
-                    )
-                }
-            }
-        };
-
-        let b_rect = widgets::badge(ui.painter(), p, left, row1_y, badge_kind, badge_text);
-        let mut rx = right;
-        let (lock_r, lock_resp) = Button::new(
-            if self.advance_locked || !settings.stt_auto_advance { Kind::Ghost } else { Kind::Secondary },
-            if !settings.stt_auto_advance {
-                "Auto-Advance: Off"
-            } else if self.advance_locked {
-                "Advance: Locked"
-            } else {
-                "Auto-Advance: On"
-            },
-        )
-        .small()
-        .show_right(ui, p, rx, row1_y, Id::unique("op-stt-lock"));
-        if lock_resp.clicked() {
-            if !settings.stt_auto_advance {
-                settings.stt_auto_advance = true;
-                self.advance_locked = false;
-            } else {
-                self.advance_locked = !self.advance_locked;
-            }
-        }
-        rx = lock_r.left() - 6.0;
-
-        let (para_r, para_resp) = Button::new(
-            if settings.stt_paraphrase_mode == ParaphraseMode::ConfirmOnly {
-                Kind::Ghost
-            } else {
-                Kind::Secondary
-            },
-            settings.stt_paraphrase_mode.short_label(),
-        )
-        .small()
-        .show_right(ui, p, rx, row1_y, Id::unique("op-stt-para-mode"));
-        if para_resp.clicked() {
-            settings.stt_paraphrase_mode = settings.stt_paraphrase_mode.next();
-        }
-        rx = para_r.left() - 6.0;
-
-        let (jump_r, jump_resp) = Button::new(
-            if settings.stt_auto_jump { Kind::Secondary } else { Kind::Ghost },
-            if settings.stt_auto_jump { "Auto-Jump: On" } else { "Auto-Jump: Confirm" },
-        )
-        .small()
-        .show_right(ui, p, rx, row1_y, Id::unique("op-stt-jump-mode"));
-        if jump_resp.clicked() {
-            settings.stt_auto_jump = !settings.stt_auto_jump;
-        }
-        let max_detail_w = (jump_r.left() - (b_rect.right() + 10.0) - 8.0).max(40.0);
-        let detail_elided =
-            crate::pages::elide(ui.painter(), &status_detail, &text::SMALL.font(), max_detail_w);
-        ui.painter().text(
-            pos2(b_rect.right() + 10.0, row1_y),
-            Align2::LEFT_CENTER,
-            detail_elided,
-            text::SMALL.font(),
-            p.ink_2,
-        );
-
-        let row2_y = rect.top() + 46.0;
-
-        // Actionable OS Permission / Audio Error Banner inside Operator Console.
-        if let SttStatus::Error(err_msg) = stt.status.clone() {
-            let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 36.0));
-            ui.painter().rect_filled(bar, 8.0, p.accent_soft);
-            ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-            let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
-                ui,
-                p,
-                bar.right() - 6.0,
-                bar.center().y,
-                Id::unique("op-stt-err-dismiss"),
-            );
-            let (sys_r, sys_resp) = Button::new(Kind::Primary, "Open System Settings").small().show_right(
-                ui,
-                p,
-                dis_r.left() - 6.0,
-                bar.center().y,
-                Id::unique("op-stt-err-settings"),
-            );
-            let msg_elided = crate::pages::elide(
-                ui.painter(),
-                &err_msg,
-                &text::SMALL.font(),
-                (sys_r.left() - bar.left() - 18.0).max(60.0),
-            );
-            ui.painter().text(
-                pos2(bar.left() + 10.0, bar.center().y),
-                Align2::LEFT_CENTER,
-                msg_elided,
-                text::SMALL.font(),
-                p.ink,
-            );
-            if sys_resp.clicked() {
-                crate::stt::open_os_audio_privacy_settings(settings.stt_source_mode, &err_msg);
-            } else if dis_resp.clicked() {
-                stt.status = SttStatus::Idle;
-            }
-            return;
-        }
-
-        // Live download progress bar.
-        if let Some(dl) = &stt.download {
-            let summary = dl.summary();
-            ui.painter().text(pos2(left, row2_y), Align2::LEFT_TOP, summary, text::SMALL.font(), p.ink);
-            let bar = Rect::from_min_size(pos2(left, row2_y + 20.0), vec2((right - left).max(80.0), 6.0));
-            ui.painter().rect_filled(bar, 3.0, p.fill);
-            let frac = dl.fraction().unwrap_or(((now * 0.6) as f32).sin().abs());
-            let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height()));
-            ui.painter().rect_filled(fill, 3.0, p.accent);
-            return;
-        }
-
-        // Mutually exclusive VoiceBanner: PendingJump | AutoRecovery | QuickPicks.
-        // Borrow `&self.voice_banner` (zero per-frame Vec clones) and apply any clicked action after.
-        enum BannerAction {
-            None,
-            AcceptJump(VerseRef, Option<String>),
-            Dismiss,
-            UndoRecovery,
-            PickRecoveryAlt(usize),
-            PickQuick(usize),
-        }
-        let mut banner_action = BannerAction::None;
-        let mut handled_banner = false;
-        match &self.voice_banner {
-            VoiceBanner::PendingJump(pending) => {
-                handled_banner = true;
-                let banner = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 36.0));
-                ui.painter().rect_filled(banner, 8.0, p.accent_soft);
-                ui.painter().rect_stroke(banner, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                let (dr, dresp) = Button::new(Kind::Ghost, "Dismiss").small().show_right(
-                    ui,
-                    p,
-                    banner.right() - 8.0,
-                    banner.center().y,
-                    Id::unique("op-pending-dismiss"),
-                );
-                let (jr, jresp) = Button::new(Kind::Primary, &format!("Jump to {}", pending.label))
-                    .small()
-                    .show_right(ui, p, dr.left() - 6.0, banner.center().y, Id::unique("op-pending-jump"));
-                let label = crate::pages::elide(
-                    ui.painter(),
-                    &format!("{}: {}", pending.reason, pending.label),
-                    &theme::ui_semibold(12.5),
-                    (jr.left() - banner.left() - 18.0).max(50.0),
-                );
-                ui.painter().text(
-                    pos2(banner.left() + 10.0, banner.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    theme::ui_semibold(12.5),
-                    p.ink,
-                );
-                if jresp.clicked() {
-                    banner_action = BannerAction::AcceptJump(pending.vref, pending.translation.clone());
-                } else if dresp.clicked() {
-                    banner_action = BannerAction::Dismiss;
-                }
-            }
-            VoiceBanner::AutoRecovery(rec) => {
-                handled_banner = true;
-                let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
-                ui.painter().rect_filled(bar, 8.0, p.accent_soft);
-                ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
-                    ui,
-                    p,
-                    bar.right() - 6.0,
-                    bar.center().y,
-                    Id::unique("op-rec-dismiss"),
-                );
-                let mut x = bar.left() + 10.0;
-                let lbl = format!("Auto-projected {}", rec.projected_label);
-                let lg = ui.painter().layout_no_wrap(lbl, theme::ui_semibold(12.0), p.ink);
-                ui.painter().galley(pos2(x, bar.center().y - lg.size().y * 0.5), lg.clone(), p.ink);
-                x += lg.size().x + 10.0;
-
-                let (ur, uresp) = Button::new(Kind::Secondary, "Undo (Z)").small().show_left(
-                    ui,
-                    p,
-                    x,
-                    bar.center().y,
-                    Id::unique("op-rec-undo"),
-                );
-                x = ur.right() + 6.0;
-                let mut chosen_alt = None;
-                for (ai, alt) in rec.alternates.iter().take(2).enumerate() {
-                    let albl = format!("[{}] {}", ai + 2, alt.label);
-                    let (ar, aresp) = Button::new(Kind::Ghost, &albl).small().show_left(
-                        ui,
-                        p,
-                        x,
-                        bar.center().y,
-                        Id::unique(("op-rec-alt", ai)),
-                    );
-                    if aresp.clicked() {
-                        chosen_alt = Some(ai);
-                    }
-                    x = ar.right() + 4.0;
-                    if x + 80.0 > dis_r.left() {
-                        break;
-                    }
-                }
-                if dis_resp.clicked() {
-                    banner_action = BannerAction::Dismiss;
-                } else if uresp.clicked() {
-                    banner_action = BannerAction::UndoRecovery;
-                } else if let Some(ai) = chosen_alt {
-                    banner_action = BannerAction::PickRecoveryAlt(ai);
-                }
-                let secs_left = (rec.expires_at - now).max(0.0).ceil() as u32;
-                let sub = format!(
-                    "Press Z to restore {} · or 2–3 for alternates ({secs_left}s)",
-                    format_vref(rec.previous_verse)
-                );
-                let sub_elided =
-                    crate::pages::elide(ui.painter(), &sub, &text::SMALL.font(), (right - left).max(80.0));
-                ui.painter().text(
-                    pos2(left, bar.bottom() + 6.0),
-                    Align2::LEFT_TOP,
-                    sub_elided,
-                    text::SMALL.font(),
-                    p.ink_3,
-                );
-            }
-            VoiceBanner::QuickPicks { picks, .. } if !picks.is_empty() => {
-                handled_banner = true;
-                let bar = Rect::from_min_size(pos2(left, row2_y), vec2((right - left).max(120.0), 34.0));
-                ui.painter().rect_filled(bar, 8.0, p.accent_soft);
-                ui.painter().rect_stroke(bar, 8.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                let (dis_r, dis_resp) = Button::new(Kind::Ghost, "×").small().show_right(
-                    ui,
-                    p,
-                    bar.right() - 6.0,
-                    bar.center().y,
-                    Id::unique("op-quick-dismiss"),
-                );
-                let mut x = bar.left() + 8.0;
-                let mut chosen = None;
-                let mut hovered_idx: Option<usize> = None;
-                for (idx, sug) in picks.iter().take(3).enumerate() {
-                    let pct = (sug.score * 100.0).round().clamp(0.0, 100.0) as u32;
-                    let label = format!("[{}] {} ({pct}%)", idx + 1, sug.label);
-                    let kind = if idx == 0 { Kind::Primary } else { Kind::Secondary };
-                    let (br, resp) = Button::new(kind, &label).small().show_left(
-                        ui,
-                        p,
-                        x,
-                        bar.center().y,
-                        Id::unique(("op-quick-pick", idx)),
-                    );
-                    if resp.hovered() {
-                        hovered_idx = Some(idx);
-                    }
-                    if resp.clicked() {
-                        chosen = Some(idx);
-                    }
-                    x = br.right() + 6.0;
-                    if x + 90.0 > dis_r.left() {
-                        break;
-                    }
-                }
-                if dis_resp.clicked() {
-                    banner_action = BannerAction::Dismiss;
-                } else if let Some(idx) = chosen {
-                    banner_action = BannerAction::PickQuick(idx);
-                }
-                let preview_sug = hovered_idx.and_then(|i| picks.get(i)).or_else(|| picks.first());
-                let preview_line = if let Some(sug) = preview_sug {
-                    format!("{} — {}  ·  Press 1–3 to project", sug.label, sug.snippet)
-                } else if !self.last_transcript.is_empty() {
-                    format!("Heard: \"{}\" · Press 1–3 to project", self.last_transcript)
-                } else {
-                    "Press 1, 2, or 3 to project a match immediately".into()
-                };
-                let line_elided = crate::pages::elide(
-                    ui.painter(),
-                    &preview_line,
-                    &text::SMALL.font(),
-                    (right - left).max(80.0),
-                );
-                ui.painter().text(
-                    pos2(left, bar.bottom() + 6.0),
-                    Align2::LEFT_TOP,
-                    line_elided,
-                    text::SMALL.font(),
-                    p.ink_2,
-                );
-            }
-            VoiceBanner::QuickPicks { .. } | VoiceBanner::None => {}
-        }
-        if handled_banner {
-            match banner_action {
-                BannerAction::None => {}
-                BannerAction::AcceptJump(vref, trans) => {
-                    self.accept_pending_jump(vref, trans, library, settings, now, actions);
-                }
-                BannerAction::Dismiss => self.clear_voice_banner(),
-                BannerAction::UndoRecovery => {
-                    let _ = self.undo_auto_paraphrase(now);
-                }
-                BannerAction::PickRecoveryAlt(ai) => {
-                    let _ = self.select_recovery_alternate(ai, now);
-                }
-                BannerAction::PickQuick(idx) => {
-                    let _ = self.select_quick_pick(idx, now);
-                }
-            }
-            return;
-        }
-
-        // Inline 1-click model download when no speech model is installed yet.
-        if models::first_installed(library.data_dir(), settings.stt_model).is_none() {
-            let (p_rect, p_resp) =
-                Button::new(Kind::Primary, "Download Parakeet v3 (~464 MB · Best Accents)")
-                    .small()
-                    .show_left(ui, p, left, row2_y + 14.0, Id::unique("op-dl-parakeet"));
-            if p_resp.clicked() {
-                settings.stt_model = SttModelId::ParakeetV3Int8;
-                let wake_ctx = ctx.clone();
-                stt.start_download(library.data_dir().to_path_buf(), SttModelId::ParakeetV3Int8, move || {
-                    wake_ctx.request_repaint()
-                });
-            }
-            let (_, m_resp) = Button::new(Kind::Secondary, "Download Moonshine Tiny (~60 MB)")
-                .small()
-                .show_left(ui, p, p_rect.right() + 8.0, row2_y + 14.0, Id::unique("op-dl-moonshine"));
-            if m_resp.clicked() {
-                settings.stt_model = SttModelId::MoonshineTiny;
-                let wake_ctx = ctx.clone();
-                stt.start_download(library.data_dir().to_path_buf(), SttModelId::MoonshineTiny, move || {
-                    wake_ctx.request_repaint()
-                });
-            }
-            if let Some(notice) = &stt.last_download_notice {
-                ui.painter().text(
-                    pos2(left, row2_y + 38.0),
-                    Align2::LEFT_TOP,
-                    notice,
-                    text::SMALL.font(),
-                    p.ink_3,
-                );
-            }
-            return;
-        }
-
-        // Live audio level meter + active verse reading progress + heard transcript line.
-        let meter_w = 88.0;
-        let meter_rect = Rect::from_min_size(pos2(left, row2_y + 5.0), vec2(meter_w, 6.0));
-        ui.painter().rect_filled(meter_rect, 3.0, p.fill);
-        let level = (stt.level() * 3.5).clamp(0.0, 1.0);
-        if level > 0.01 {
-            let fill = Rect::from_min_size(meter_rect.min, vec2(meter_rect.width() * level, 6.0));
-            ui.painter().rect_filled(fill, 3.0, p.accent);
-        }
-
-        let prog = self.tracker.progress();
-        let prog_label = format!(
-            "Verse tracking: {:.0}%{}",
-            prog * 100.0,
-            if self.tracker.is_armed() { " · armed for next verse" } else { "" }
-        );
-        ui.painter().text(
-            pos2(meter_rect.right() + 12.0, row2_y + 8.0),
-            Align2::LEFT_CENTER,
-            prog_label,
-            text::SMALL.font(),
-            p.ink_2,
-        );
-        // Semantic Paraphrase Engine compact status / 1-click install chip on the right.
-        if stt.semantic.is_ready() {
-            let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Semantic AI");
-            widgets::badge(
-                ui.painter(),
-                p,
-                right - w,
-                row2_y + 8.0,
-                widgets::BadgeKind::Success,
-                "Semantic AI",
-            );
-        } else if stt.semantic.is_busy() {
-            let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Accent, "Semantic…");
-            widgets::badge(ui.painter(), p, right - w, row2_y + 8.0, widgets::BadgeKind::Accent, "Semantic…");
-        } else if !semantic::is_model_installed(library.data_dir()) {
-            let (_, sem_resp) = Button::new(Kind::Ghost, "+ Semantic (~23 MB)").small().show_right(
-                ui,
-                p,
-                right,
-                row2_y + 8.0,
-                Id::unique("op-stt-sem-install"),
-            );
-            if sem_resp.clicked() {
-                let wake_sem = ctx.clone();
-                stt.semantic
-                    .start_install(library.data_dir().to_path_buf(), move || wake_sem.request_repaint());
-            }
-        }
-
-        let transcript_line = if !self.last_transcript.is_empty() {
-            format!("Heard: \"{}\"", self.last_transcript)
-        } else if let Some(s) = &self.live_status {
-            s.clone()
-        } else {
-            "Shortcuts: L Listen · R Record · / Jump · Z Back · M Main · Space/→ Next · B Blank · P Wheel"
-                .into()
-        };
-        let line_elided = crate::pages::elide(
-            ui.painter(),
-            &transcript_line,
-            &text::SMALL.font(),
-            (right - left).max(80.0),
-        );
-        ui.painter().text(
-            pos2(left, row2_y + 26.0),
-            Align2::LEFT_TOP,
-            line_elided,
-            text::SMALL.font(),
-            p.ink_3,
-        );
-    }
 }
 
 pub(super) fn plain_verse_text(v: &ResolvedVerse) -> String {
@@ -1382,11 +996,13 @@ impl Presenter {
     /// whenever the active translation changes so live translation switches never retain stale tokens.
     pub(super) fn sync_tracker(&mut self, content: &StageContent) {
         if let StageContent::Ready { current, next, .. } = content {
-            if self.tracker_translation_id != current.translation_id {
+            if !self.tracker_translation_id.is_empty()
+                && self.tracker_translation_id != current.translation_id
+            {
                 self.tracker = ReadingTracker::new();
-                self.tracker_translation_id = current.translation_id.clone();
                 self.pending_voice_paraphrase = None;
             }
+            self.tracker_translation_id = current.translation_id.clone();
             let cur_text =
                 current.translation.find(current.vref).map(|v| v.plain_text()).unwrap_or_default();
             let (next_ref, next_text) = match next {

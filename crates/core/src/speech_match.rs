@@ -2244,6 +2244,23 @@ pub struct ReadingTracker {
     recent_spoken: Vec<(WordTok, f64)>,
     /// Previous chunk's normalized words so extending ASR partials don't duplicate tokens.
     last_chunk_words: Vec<String>,
+    /// Current speaker reading phase (`Waiting` | `Reading` | `Commenting`).
+    phase: ReadingPhase,
+    /// Consecutive verses read in a passage flow (0 = isolated verse, >=1 = active passage reading).
+    reading_streak: u8,
+    /// Timestamp when the speaker cleanly reached the final word of the active verse, awaiting
+    /// either next-verse words (immediate advance), commentary (cancel & hold), or a quiet breath
+    /// in single-verse mode when `reading_streak >= 1`.
+    finished_verse_at: Option<f64>,
+}
+
+/// High-level live reading phase for anticipatory page turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadingPhase {
+    #[default]
+    Waiting,
+    Reading,
+    Commenting,
 }
 
 impl Default for ReadingTracker {
@@ -2261,6 +2278,9 @@ impl Default for ReadingTracker {
             cooldown_secs: 1.4,
             recent_spoken: Vec::new(),
             last_chunk_words: Vec::new(),
+            phase: ReadingPhase::Waiting,
+            reading_streak: 0,
+            finished_verse_at: None,
         }
     }
 }
@@ -2314,6 +2334,76 @@ impl ReadingTracker {
         self.non_matching_chunks = 0;
         self.recent_spoken.clear();
         self.last_chunk_words.clear();
+        self.finished_verse_at = None;
+        self.phase = ReadingPhase::Waiting;
+    }
+
+    pub fn phase(&self) -> ReadingPhase {
+        self.phase
+    }
+
+    pub fn reading_streak(&self) -> u8 {
+        self.reading_streak
+    }
+
+    /// Notifies the tracker of a direct verse jump. Range/passage cues (e.g. "read from verse 12",
+    /// "verses 12 to 18") seed `reading_streak = 1` so hands-free single-verse flow activates
+    /// immediately; isolated single-verse jumps reset `reading_streak = 0` so dramatic pauses
+    /// after quoting one verse stay put.
+    pub fn on_jump(&mut self, is_passage_range: bool) {
+        self.reading_streak = if is_passage_range { 1 } else { 0 };
+        self.finished_verse_at = None;
+        self.phase = ReadingPhase::Waiting;
+    }
+
+    /// Notifies the tracker of a manual or voice `"next verse"` step. If the speaker had already
+    /// read a substantial share of the verse (`progress >= 0.4` or `armed`), bumps
+    /// `reading_streak` to at least `1` so subsequent verses glide hands-free.
+    pub fn on_step_next(&mut self) {
+        if self.armed || self.progress() >= 0.40 {
+            self.reading_streak = self.reading_streak.saturating_add(1).max(1);
+        }
+        self.finished_verse_at = None;
+        self.phase = ReadingPhase::Waiting;
+    }
+
+    /// Evaluates real-time VAD speech/silence state for anticipatory page turns.
+    ///
+    /// - When `preview_visible == true` (wheel ON), the speaker already sees Verse N+1 on screen,
+    ///   so silence NEVER guesses an advance — only speaking Verse N+1 (or `"next"`) advances.
+    /// - When `preview_visible == false` (single-verse mode, NO wheel), if the speaker cleanly
+    ///   finished the active verse AND is in a passage-reading flow (`reading_streak >= 1`) AND
+    ///   pauses quietly for a natural end-of-verse breath (`>= 650 ms`), smoothly advances to
+    ///   Verse N+1 without requiring `"next verse"`.
+    pub fn on_vad_state(
+        &mut self,
+        speaking: bool,
+        silence_ms: u32,
+        preview_visible: bool,
+        now_secs: f64,
+    ) -> TrackerEvent {
+        if speaking
+            || preview_visible
+            || self.finished_verse_at.is_none()
+            || self.next_words.is_empty()
+            || self.reading_streak == 0
+            || silence_ms < 650
+            || now_secs - self.last_advance_at < self.cooldown_secs
+        {
+            return TrackerEvent::Reading { progress: self.progress(), armed: self.armed };
+        }
+        self.last_advance_at = now_secs;
+        self.reading_streak = self.reading_streak.saturating_add(1);
+        self.non_matching_chunks = 0;
+        self.finished_verse_at = None;
+        self.recent_spoken.clear();
+        self.last_chunk_words.clear();
+        self.phase = ReadingPhase::Reading;
+        TrackerEvent::AdvanceNext
+    }
+
+    pub fn current_ref(&self) -> Option<VerseRef> {
+        self.current_ref
     }
 
     pub fn progress(&self) -> f32 {
@@ -2465,6 +2555,7 @@ impl ReadingTracker {
 
         if matched_current {
             self.non_matching_chunks = 0;
+            self.phase = ReadingPhase::Reading;
         }
 
         let prog = self.progress();
@@ -2481,7 +2572,7 @@ impl ReadingTracker {
             return TrackerEvent::Reading { progress: prog, armed: self.armed };
         }
 
-        // 2. Check Trigger A: Speaker has started reading the faded next-verse preview!
+        // 2. Check Trigger A: Speaker has started reading the next verse!
         if !self.next_words.is_empty() {
             let tail_start =
                 last_matched_spoken_idx.map(|i| i + 1).unwrap_or_else(|| spoken.len().saturating_sub(8));
@@ -2508,9 +2599,12 @@ impl ReadingTracker {
                     || matches_opening_of_next(&recent_tail, &self.next_words)
                 {
                     self.last_advance_at = now_secs;
+                    self.reading_streak = self.reading_streak.saturating_add(1);
                     self.non_matching_chunks = 0;
+                    self.finished_verse_at = None;
                     self.recent_spoken.clear();
                     self.last_chunk_words.clear();
+                    self.phase = ReadingPhase::Reading;
                     return TrackerEvent::AdvanceNext;
                 }
             } else {
@@ -2524,34 +2618,43 @@ impl ReadingTracker {
                     || matches_distinctive_opening_of_next(&recent_tail, &self.next_words, unread_cur)
                 {
                     self.last_advance_at = now_secs;
+                    self.reading_streak = self.reading_streak.saturating_add(1);
                     self.non_matching_chunks = 0;
+                    self.finished_verse_at = None;
                     self.recent_spoken.clear();
                     self.last_chunk_words.clear();
+                    self.phase = ReadingPhase::Reading;
                     return TrackerEvent::AdvanceNext;
                 }
             }
         }
 
-        // 3. Check Trigger B: Speaker cleanly finished the final word(s) of the active verse.
-        if self.armed && self.cursor >= len && len >= 2 {
-            self.last_advance_at = now_secs;
-            self.non_matching_chunks = 0;
-            self.recent_spoken.clear();
-            self.last_chunk_words.clear();
-            return TrackerEvent::AdvanceNext;
+        // 3. End-of-verse reached: do NOT flip immediately (so speakers who finish a verse and
+        //    pause or start explaining keep that verse on screen!). Record `finished_verse_at`
+        //    so single-verse passage reading can glide smoothly on the quiet breath via
+        //    `on_vad_state`, while immediate commentary cancels and holds the verse.
+        if matched_current && self.armed && self.cursor >= len && len >= 2 {
+            self.finished_verse_at.get_or_insert(now_secs);
         }
 
-        // 4. Commentary disengagement: if the speaker utters 2+ consecutive non-matching chunks
-        //    without advancing to the next verse, drop cursor/armed back to 0 so quote and
-        //    paraphrase matching re-enable while preaching commentary.
-        //    Ignore repeated identical partials or prefix-overlapping revisions of the previous
-        //    partial so steady ASR re-emissions don't erase progress, while distinct commentary
-        //    sentences (even those reusing words like "God loved") still disengage cleanly.
+        // 4. Commentary disengagement:
+        //    - If the speaker just finished the verse (`finished_verse_at.is_some()`) and their
+        //      very next non-overlapping words are commentary (neither current verse nor next
+        //      verse), immediately cancel the pending breath-advance and hold the verse!
+        //    - Otherwise after 2 consecutive non-matching chunks, drop cursor/armed/streak so
+        //      quote and paraphrase matching re-enable while preaching commentary.
         if !matched_current && !is_partial_overlap {
+            if self.finished_verse_at.is_some() {
+                self.finished_verse_at = None;
+                self.reading_streak = 0;
+                self.phase = ReadingPhase::Commenting;
+            }
             self.non_matching_chunks = self.non_matching_chunks.saturating_add(1);
             if self.non_matching_chunks >= 2 {
                 self.cursor = 0;
                 self.armed = false;
+                self.reading_streak = 0;
+                self.phase = ReadingPhase::Commenting;
             }
         }
 
@@ -2773,6 +2876,123 @@ fn sequence_in_slice(needle: &[&WordTok], haystack: &[WordTok]) -> bool {
     true
 }
 
+/// Hex-inspired Bible vocabulary post-correction: fixes frequent ASR misspellings of canonical
+/// Bible book names and distinct biblical terms so both live verse matching and recorded sermon
+/// transcripts stay accurate across diverse accents.
+pub fn normalize_bible_transcript(raw: &str) -> String {
+    let mut text = raw.to_string();
+    // Multi-word ASR mishearings of distinct biblical names/books first.
+    const PHRASE_FIXES: &[(&str, &str)] = &[
+        ("have ziba", "Hephzibah"),
+        ("hex zipper", "Hephzibah"),
+        ("hephzibah", "Hephzibah"),
+        ("song of solomon", "Song of Solomon"),
+        ("thessalonians", "Thessalonians"),
+        ("first thessalonians", "1 Thessalonians"),
+        ("second thessalonians", "2 Thessalonians"),
+        ("first corinthians", "1 Corinthians"),
+        ("second corinthians", "2 Corinthians"),
+        ("first chronicals", "1 Chronicles"),
+        ("second chronicals", "2 Chronicles"),
+    ];
+    for &(needle, replacement) in PHRASE_FIXES {
+        text = replace_word_phrase_ci(&text, needle, replacement);
+    }
+
+    // Single-word ASR misspellings of rare/distinct biblical terms & book names.
+    const WORD_FIXES: &[(&str, &str)] = &[
+        ("habakuk", "Habakkuk"),
+        ("habakkuk", "Habakkuk"),
+        ("habacuc", "Habakkuk"),
+        ("deuteronomy", "Deuteronomy"),
+        ("dutronomy", "Deuteronomy"),
+        ("ecclesiastes", "Ecclesiastes"),
+        ("eclesiastes", "Ecclesiastes"),
+        ("leviticus", "Leviticus"),
+        ("leviticas", "Leviticus"),
+        ("philippians", "Philippians"),
+        ("phillipians", "Philippians"),
+        ("colossians", "Colossians"),
+        ("colosians", "Colossians"),
+        ("galatians", "Galatians"),
+        ("galations", "Galatians"),
+        ("ephesians", "Ephesians"),
+        ("ephesions", "Ephesians"),
+        ("corinthians", "Corinthians"),
+        ("corintheans", "Corinthians"),
+        ("thessalonian", "Thessalonian"),
+        ("zephaniah", "Zephaniah"),
+        ("zechariah", "Zechariah"),
+        ("zachariah", "Zechariah"),
+        ("nehemiah", "Nehemiah"),
+        ("obadiah", "Obadiah"),
+        ("malachi", "Malachi"),
+        ("philemon", "Philemon"),
+        ("nebuchadnezzar", "Nebuchadnezzar"),
+        ("melchizedek", "Melchizedek"),
+        ("gethsemane", "Gethsemane"),
+        ("sela", "Selah"),
+        ("shepard", "shepherd"),
+    ];
+
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_alphabetic() {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let c = text[i..].chars().next().unwrap();
+                if c.is_alphabetic() {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &text[start..i];
+            let lower = word.to_ascii_lowercase();
+            if let Some(&(_, fixed)) = WORD_FIXES.iter().find(|&&(k, _)| k == lower) {
+                out.push_str(fixed);
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn replace_word_phrase_ci(haystack: &str, needle_lower: &str, replacement: &str) -> String {
+    let lower = haystack.to_ascii_lowercase();
+    if !lower.contains(needle_lower) {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0;
+    let nlen = needle_lower.len();
+    while let Some(rel) = lower[pos..].find(needle_lower) {
+        let idx = pos + rel;
+        let before_ok = idx == 0 || !haystack[..idx].chars().next_back().unwrap().is_alphanumeric();
+        let after_idx = idx + nlen;
+        let after_ok =
+            after_idx >= haystack.len() || !haystack[after_idx..].chars().next().unwrap().is_alphanumeric();
+        if before_ok && after_ok {
+            out.push_str(&haystack[pos..idx]);
+            out.push_str(replacement);
+            pos = after_idx;
+        } else {
+            out.push_str(&haystack[pos..idx + 1]);
+            pos = idx + 1;
+        }
+    }
+    out.push_str(&haystack[pos..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2919,21 +3139,60 @@ mod tests {
     }
 
     #[test]
-    fn live_two_verse_tracker_advances_on_clean_verse_completion() {
+    fn live_reading_flow_holds_for_preaching_and_glides_on_breath_without_wheel() {
         let v1_ref = VerseRef::new(BookId(18), 23, 1);
         let v2_ref = VerseRef::new(BookId(18), 23, 2);
         let v1 = "The LORD is my shepherd; I shall not want.";
         let v2 = "He maketh me to lie down in green pastures: he leadeth me beside the still waters.";
 
-        let mut tracker = ReadingTracker::new();
-        tracker.sync_verses(v1_ref, v1, Some(v2_ref), Some(v2));
+        // 1. Isolated single verse (reading_streak == 0): finishing the verse + dramatic pause
+        //    MUST HOLD on verse 1 (never prematurely flips while preaching!).
+        let mut t1 = ReadingTracker::new();
+        t1.sync_verses(v1_ref, v1, Some(v2_ref), Some(v2));
+        let _ = t1.feed("the lord is my shepard", 1.0);
+        let e_done = t1.feed("i shall not want", 2.5);
+        assert!(matches!(e_done, TrackerEvent::Reading { armed: true, .. }), "should hold after last word: {e_done:?}");
+        assert!(
+            matches!(t1.on_vad_state(false, 900, false, 3.4), TrackerEvent::Reading { .. }),
+            "isolated single verse must stay put during dramatic pause"
+        );
 
-        let e1 = tracker.feed("the lord is my shepard", 1.0);
-        assert!(matches!(e1, TrackerEvent::Reading { .. }));
+        // 2. Passage-reading flow (reading_streak >= 1, e.g. cued range or consecutive verses):
+        //    - With wheel ON (preview_visible = true), silence still holds (speaker sees v2).
+        //    - With wheel OFF (preview_visible = false), quiet end-of-verse breath (>= 650 ms)
+        //      smoothly glides to verse 2 hands-free!
+        let mut t2 = ReadingTracker::new();
+        t2.sync_verses(v1_ref, v1, Some(v2_ref), Some(v2));
+        t2.on_jump(true); // cued passage range ("read from verse 1")
+        let _ = t2.feed("the lord is my shepherd", 1.0);
+        assert!(matches!(t2.feed("i shall not want", 2.5), TrackerEvent::Reading { armed: true, .. }));
+        assert!(
+            matches!(t2.on_vad_state(false, 800, true, 3.3), TrackerEvent::Reading { .. }),
+            "wheel ON must not guess on silence"
+        );
+        assert_eq!(
+            t2.on_vad_state(false, 700, false, 3.3),
+            TrackerEvent::AdvanceNext,
+            "wheel OFF in passage flow should advance smoothly after quiet breath"
+        );
 
-        // Completes final words of verse 1 cleanly -> advances even before starting verse 2.
-        let e2 = tracker.feed("i shall not want", 2.5);
-        assert_eq!(e2, TrackerEvent::AdvanceNext);
+        // 3. Immediate commentary after finishing verse cancels pending breath advance & holds!
+        let mut t3 = ReadingTracker::new();
+        t3.sync_verses(v1_ref, v1, Some(v2_ref), Some(v2));
+        t3.on_jump(true);
+        let _ = t3.feed("the lord is my shepherd i shall not want", 1.0);
+        let _ = t3.feed("now notice what david is declaring here church", 2.0);
+        assert_eq!(t3.phase(), ReadingPhase::Commenting);
+        assert_eq!(t3.reading_streak(), 0);
+        assert!(
+            matches!(t3.on_vad_state(false, 1200, false, 3.2), TrackerEvent::Reading { .. }),
+            "commentary must cancel breath advance and hold verse 1"
+        );
+
+        // 4. Hex-inspired Bible vocabulary post-correction fixes common ASR mishearings.
+        assert_eq!(normalize_bible_transcript("turn to habakuk chapter two"), "turn to Habakkuk chapter two");
+        assert_eq!(normalize_bible_transcript("open have ziba bible"), "open Hephzibah bible");
+        assert_eq!(normalize_bible_transcript("the lord is my shepard"), "the lord is my shepherd");
     }
 
     #[test]

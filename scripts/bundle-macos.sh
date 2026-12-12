@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds dist/Bible.app on macOS. scripts/release-macos.sh wraps it to make the signed,
+# Builds dist/Hephzibah Bible.app on macOS. scripts/release-macos.sh wraps it to make the signed,
 # notarized DMG and zip (see RELEASING.md).
 #
 #   scripts/bundle-macos.sh              # native architecture, ad-hoc signature
@@ -21,7 +21,7 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 COPYRIGHT="$(sed -n 's/^Copyright (c) /Copyright © /p' LICENSE | head -1)"
-APP="dist/Bible.app"
+APP="dist/Hephzibah Bible.app"
 ENTITLEMENTS="packaging/macos/entitlements.plist"
 # Sparkle checks this feed for updates and installs only archives signed with the private half
 # of this key, which `generate_keys --account bible-rs` keeps in the release Mac's login keychain
@@ -78,8 +78,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Bible</string>
-  <key>CFBundleDisplayName</key><string>Bible</string>
+  <key>CFBundleName</key><string>Hephzibah Bible</string>
+  <key>CFBundleDisplayName</key><string>Hephzibah Bible</string>
   <key>CFBundleIdentifier</key><string>dev.bible-rs.app</string>
   <key>CFBundleExecutable</key><string>Bible</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -93,8 +93,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSRequiresAquaSystemAppearance</key><false/>
-  <key>NSMicrophoneUsageDescription</key><string>Bible uses the microphone locally on your computer to detect spoken Bible verses, record sermons, and advance Presentation Mode. Audio never leaves your device.</string>
-  <key>NSAudioCaptureUsageDescription</key><string>Bible captures system audio locally on your computer to cleanly record and transcribe sermons or calls (Zoom, Google Meet, WhatsApp) and track spoken verses. Audio never leaves your device.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Hephzibah Bible uses the microphone locally on your computer to detect spoken Bible verses, record sessions, and advance Presentation Mode. Audio never leaves your device.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Hephzibah Bible captures system audio locally on your computer to cleanly record and transcribe sermons or calls (Zoom, Google Meet, WhatsApp) and track spoken verses. Audio never leaves your device.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

@@ -125,7 +125,7 @@ impl AppMenu {
                 &PredefinedMenuItem::separator(),
                 &item("check_updates", "Check for &Updates…", None),
                 &PredefinedMenuItem::separator(),
-                &item("about", "&About Bible", None),
+                &item("about", "&About Hephzibah Bible", None),
             ],
         )
         .ok()?;

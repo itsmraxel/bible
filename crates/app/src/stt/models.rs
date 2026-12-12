@@ -54,13 +54,25 @@ impl SttModelId {
         }
     }
 
+    pub fn tier_label(self) -> &'static str {
+        match self {
+            SttModelId::ParakeetV3Int8 => "Best Accuracy",
+            SttModelId::MoonshineMedium => "Balanced",
+            SttModelId::MoonshineTiny => "Light & Fast",
+        }
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             SttModelId::ParakeetV3Int8 => {
-                "Recommended · ~464 MB · Best accuracy for Nigerian, African & global accents"
+                "~464 MB · Best accuracy for African, British, American & global accents"
             }
-            SttModelId::MoonshineMedium => "~290 MB · Fast streaming English with lower RAM",
-            SttModelId::MoonshineTiny => "~60 MB · Smallest & fastest download for quick testing",
+            SttModelId::MoonshineMedium => {
+                "~290 MB · Great everyday balance of speed and accuracy with lower RAM"
+            }
+            SttModelId::MoonshineTiny => {
+                "~60 MB · Smallest and fastest — built for older or low-RAM laptops"
+            }
         }
     }
 

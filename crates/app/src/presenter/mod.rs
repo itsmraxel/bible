@@ -59,13 +59,12 @@ use console::{ChapterListCache, SearchCache, show_recording_pill_left, show_tran
 use stage::{StageColors, StageGalleyCache, blend_color, paint_stage, truncate_utf8};
 use voice::{VoiceCommandKey, plain_verse_text};
 
-/// Active tab in the Operator Console right-hand desk.
+/// Active tab in the calm Operator Desk right-hand rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum OperatorTab {
     #[default]
+    Verify,
     Chapter,
-    Search,
-    Service,
 }
 
 pub struct Presenter {
@@ -106,9 +105,7 @@ pub struct Presenter {
     pub verse_history: Vec<VerseRef>,
     /// Pre-service / sermon cue list (also pre-warmable into YouVersion's local cache).
     pub service_queue: Vec<VerseRef>,
-    /// Input box for adding passages to the Service Queue.
-    service_input: String,
-    /// Status notice shown after clicking "Preload Cache" in the Service tab.
+    /// Status notice shown after clicking "Preload Cache".
     preload_notice: Option<String>,
     /// Spring animation driven from 0 -> 1 whenever `verse` changes.
     verse_anim: Spring,
@@ -158,6 +155,12 @@ pub struct Presenter {
     last_cmd_fired: Option<(VoiceCommandKey, f64)>,
     /// Cooldown for Tier-1 automatic paraphrase projections so stage never ping-pongs.
     last_paraphrase_jump: Option<(VerseRef, f64)>,
+    /// Unified advance ledger shared across ReadingTracker auto-advance, voice "next verse", and
+    /// manual steps — absorbs trailing "next verse" commands right after an automatic page turn
+    /// so verse 13 never double-skips to 15/16.
+    last_advance: Option<voice::AdvanceRecord>,
+    /// Rolling log of recent finalized utterances for the calm Side Transcript Verification rail.
+    pub recent_transcripts: Vec<String>,
     /// Chapter currently being browsed/previewed in the Operator Chapter tab without changing
     /// the live projected verse on stage (Browse-before-Live).
     pub browse_chapter: Option<ChapterIdx>,
@@ -189,7 +192,7 @@ impl Default for Presenter {
             stage_theme: StageTheme::PureBlack,
             verse: VerseRef::new(BookId(42), 3, 16), // John 3:16 default
             jump_input: String::new(),
-            operator_tab: OperatorTab::Chapter,
+            operator_tab: OperatorTab::Verify,
             picker_open: false,
             picker_book: None,
             picker_filter: String::new(),
@@ -198,7 +201,6 @@ impl Default for Presenter {
             main_text: None,
             verse_history: Vec::new(),
             service_queue: Vec::new(),
-            service_input: String::new(),
             preload_notice: None,
             verse_anim: Spring::new(1.0),
             anim_verse: None,
@@ -223,6 +225,8 @@ impl Default for Presenter {
             interim_cmd_fired: None,
             last_cmd_fired: None,
             last_paraphrase_jump: None,
+            last_advance: None,
+            recent_transcripts: Vec::new(),
             browse_chapter: None,
             last_scrolled_verse: None,
             focus_jump_requested: false,
@@ -309,7 +313,7 @@ impl Presenter {
             return true;
         }
         self.search_input = trimmed.clone();
-        self.operator_tab = OperatorTab::Search;
+        self.operator_tab = OperatorTab::Verify;
         self.jump_input.clear();
         self.live_status = Some(format!("Searching \"{trimmed}\"…"));
         false
@@ -454,12 +458,11 @@ impl Presenter {
         }
     }
 
-    /// Selects an Operator Console right-desk tab by name (`chapter`, `search`, `service`).
+    /// Selects an Operator Desk right-rail tab by name (`verify`, `search`, `chapter`).
     pub fn set_operator_tab(&mut self, name: &str) {
         self.operator_tab = match name {
-            "search" => OperatorTab::Search,
-            "service" => OperatorTab::Service,
-            _ => OperatorTab::Chapter,
+            "chapter" => OperatorTab::Chapter,
+            _ => OperatorTab::Verify,
         };
     }
 
@@ -621,8 +624,23 @@ impl Presenter {
 
     /// Steps to the next verse (seamlessly crossing chapter and book boundaries).
     pub fn step_next(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
-        if let Some(next) = next_verse_ref(library, translation_id, self.verse) {
+        self.step_next_with_source(library, translation_id, now, voice::AdvanceSource::Manual)
+    }
+
+    fn step_next_with_source(
+        &mut self,
+        library: &Library,
+        translation_id: &str,
+        now: f64,
+        source: voice::AdvanceSource,
+    ) -> bool {
+        let from = self.verse;
+        if let Some(next) = next_verse_ref(library, translation_id, from) {
+            if source != voice::AdvanceSource::AutoReading {
+                self.tracker.on_step_next();
+            }
             self.set_verse_dir(next, 1.0, now);
+            self.last_advance = Some(voice::AdvanceRecord { to: next, at: now, source });
             true
         } else {
             false
@@ -761,6 +779,19 @@ impl Presenter {
                 self.sync_tracker(&updated);
                 content = updated;
             }
+        }
+        // Anticipatory breath-window advance (single-verse mode with no wheel): when the speaker
+        // cleanly finished a verse mid-passage and pauses quietly (>= 650 ms VAD silence), smoothly
+        // glide to the next verse without requiring "next verse".
+        if stt.is_active()
+            && settings.stt_auto_advance
+            && !self.advance_locked
+            && self.poll_vad_breath(library, settings, stt.vad_speaking, stt.vad_silence_ms, now)
+        {
+            verse_changed = true;
+            let updated = self.resolve(library, &settings.translation);
+            self.sync_tracker(&updated);
+            content = updated;
         }
         // Complete any off-UI-thread semantic paraphrase lookup that finished this frame.
         if self.poll_pending_voice_paraphrase(library, settings, &mut stt.semantic, now)
@@ -1198,7 +1229,7 @@ impl Presenter {
         now: f64,
     ) {
         let mut builder = ViewportBuilder::default()
-            .with_title("Bible — Projector")
+            .with_title("Hephzibah Bible — Projector")
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([640.0, 360.0]);
         #[cfg(target_os = "macos")]
@@ -2445,10 +2476,53 @@ mod tests {
 
         p.operator_tab = OperatorTab::Chapter;
         p.jump_input = "good shepherd".into();
-        assert!(!p.submit_jump_input(3.0), "keyword should fall back to Search tab");
-        assert_eq!(p.operator_tab, OperatorTab::Search);
+        assert!(!p.submit_jump_input(3.0), "keyword should fall back to Verify tab");
+        assert_eq!(p.operator_tab, OperatorTab::Verify);
         assert_eq!(p.search_input, "good shepherd");
         assert!(p.jump_input.is_empty());
+    }
+
+    #[test]
+    fn ruc251_unified_advance_ledger_absorbs_overlapping_next_verse_and_glides_on_breath() {
+        let lib = test_library();
+        let mut settings = Settings::default();
+        settings.translation = "kjv".into();
+        settings.stt_auto_advance = true;
+        settings.stt_auto_jump = true;
+        let mut actions = Vec::new();
+
+        // Start on John 3:13 with wheel OFF (single-verse mode) in passage flow.
+        let mut p = Presenter::default();
+        p.show_next_preview = false;
+        let jn3_13 = VerseRef::new(BookId(42), 3, 13);
+        let jn3_14 = VerseRef::new(BookId(42), 3, 14);
+        let jn3_15 = VerseRef::new(BookId(42), 3, 15);
+        p.set_verse(jn3_13, 1.0);
+        p.tracker.on_jump(true); // cued passage read ("read from verse 13")
+
+        // Speaker finishes reading John 3:13 cleanly -> holds until quiet breath!
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "and no man hath ascended up to heaven but he that came down from heaven even the son of man which is in heaven",
+            true,
+            2.0,
+            &mut actions,
+        );
+        assert_eq!(p.verse, jn3_13, "must hold on 3:13 until breath or v14 words");
+
+        // Speaker pauses quietly for 700 ms (waiting for v14 with no wheel) -> glides 13 -> 14!
+        assert!(p.poll_vad_breath(&lib, &settings, false, 700, 3.0));
+        assert_eq!(p.verse, jn3_14);
+
+        // Speaker said "next verse" mid-breath 0.4s later before noticing v14 appeared ->
+        // MUST BE ABSORBED by unified advance ledger so 13 -> 14 never double-skips to 15!
+        p.process_transcript(&lib, &mut settings, "next verse", true, 3.4, &mut actions);
+        assert_eq!(p.verse, jn3_14, "overlapping 'next verse' right after auto-advance must stay on 3:14");
+
+        // A SECOND explicit "next verse" genuinely advances 14 -> 15!
+        p.process_transcript(&lib, &mut settings, "next verse", true, 4.5, &mut actions);
+        assert_eq!(p.verse, jn3_15, "second explicit 'next verse' should move 3:14 -> 3:15");
     }
 
     #[test]

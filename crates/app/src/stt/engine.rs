@@ -55,6 +55,8 @@ pub enum SttStatus {
 pub enum SttEvent {
     Status(SttStatus),
     Transcript { text: String, is_final: bool },
+    /// Real-time VAD speech/silence state (used for anticipatory breath-window page turns).
+    Vad { speaking: bool, silence_ms: u32 },
 }
 
 /// Abstraction over the local ASR backend so the speech segmentation loop can be unit-tested
@@ -122,6 +124,7 @@ pub struct SpeechSegmenter {
     segment: Vec<f32>,
     in_speech: bool,
     last_interim_len: usize,
+    silence_ms: u32,
 }
 
 impl SpeechSegmenter {
@@ -134,7 +137,16 @@ impl SpeechSegmenter {
             segment: Vec::with_capacity(TARGET_SAMPLE_RATE as usize * 4),
             in_speech: false,
             last_interim_len: 0,
+            silence_ms: 0,
         }
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.in_speech
+    }
+
+    pub fn silence_ms(&self) -> u32 {
+        self.silence_ms
     }
 
     /// Feeds 16 kHz mono samples and invokes `on_segment(samples, is_final)` whenever an interim
@@ -144,6 +156,7 @@ impl SpeechSegmenter {
     /// speech does not trigger quadratic CPU re-transcription.
     pub fn push_samples(&mut self, samples: &[f32], mut on_segment: impl FnMut(&[f32], bool)) {
         self.pending.extend_from_slice(samples);
+        let frame_ms = ((self.frame_size as u32) * 1000 / TARGET_SAMPLE_RATE).max(1);
         let mut cursor = 0;
         while cursor + self.frame_size <= self.pending.len() {
             let frame = &self.pending[cursor..cursor + self.frame_size];
@@ -151,6 +164,7 @@ impl SpeechSegmenter {
 
             let speech_now = self.vad.is_speech(frame).unwrap_or(false);
             if speech_now {
+                self.silence_ms = 0;
                 if !self.in_speech {
                     self.in_speech = true;
                     self.segment.clear();
@@ -172,13 +186,16 @@ impl SpeechSegmenter {
                     let start = self.segment.len().saturating_sub(INTERIM_WINDOW_SAMPLES);
                     on_segment(&self.segment[start..], false);
                 }
-            } else if self.in_speech {
-                self.in_speech = false;
-                if self.segment.len() >= MIN_SEGMENT_SAMPLES {
-                    on_segment(&self.segment, true);
+            } else {
+                self.silence_ms = self.silence_ms.saturating_add(frame_ms).min(10_000);
+                if self.in_speech {
+                    self.in_speech = false;
+                    if self.segment.len() >= MIN_SEGMENT_SAMPLES {
+                        on_segment(&self.segment, true);
+                    }
+                    self.segment.clear();
+                    self.last_interim_len = 0;
                 }
-                self.segment.clear();
-                self.last_interim_len = 0;
             }
         }
         if cursor > 0 {
@@ -195,6 +212,7 @@ impl SpeechSegmenter {
         self.pending.clear();
         self.in_speech = false;
         self.last_interim_len = 0;
+        self.silence_ms = 0;
         self.vad.reset();
     }
 }
@@ -263,6 +281,7 @@ pub fn spawn_worker(
             let queue = Arc::new((Mutex::new(InferenceQueue::default()), Condvar::new()));
             let queue_ingest = queue.clone();
             let stop_ingest = stop_flag.clone();
+            let vad_tx = event_tx.clone();
 
             // Dedicated fast VAD ingest thread: drains `audio_rx` continuously so live audio
             // frames are never dropped while ONNX runs on CPU. Spawn BEFORE reporting Listening
@@ -271,6 +290,8 @@ pub fn spawn_worker(
                 .name("stt-vad-ingest".into())
                 .spawn(move || {
                     let mut segmenter = SpeechSegmenter::new(vad);
+                    let mut last_vad_speaking = false;
+                    let mut last_vad_silence_bucket = 0u32;
                     let enqueue = |samples: &[f32], is_final: bool| {
                         let (lock, cvar) = &*queue_ingest;
                         if let Ok(mut q) = lock.lock() {
@@ -281,7 +302,20 @@ pub fn spawn_worker(
 
                     while !stop_ingest.load(Ordering::Relaxed) {
                         match audio_rx.recv_timeout(Duration::from_millis(60)) {
-                            Ok(chunk) => segmenter.push_samples(&chunk, enqueue),
+                            Ok(chunk) => {
+                                segmenter.push_samples(&chunk, enqueue);
+                                let speaking = segmenter.is_speaking();
+                                let silence_ms = segmenter.silence_ms();
+                                // Emit VAD state on speech<->silence transitions and every 150 ms
+                                // during the first 2.1 s of silence (so breath-window advances fire
+                                // promptly without flooding the channel).
+                                let bucket = if speaking { 0 } else { (silence_ms / 150).min(14) };
+                                if speaking != last_vad_speaking || bucket != last_vad_silence_bucket {
+                                    last_vad_speaking = speaking;
+                                    last_vad_silence_bucket = bucket;
+                                    let _ = vad_tx.send(SttEvent::Vad { speaking, silence_ms });
+                                }
+                            }
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
@@ -349,9 +383,9 @@ pub fn spawn_worker(
                     break;
                 }
                 if let Ok(text) = transcriber.transcribe_16k(&samples) {
-                    let cleaned = text.trim();
+                    let cleaned = bible_core::speech_match::normalize_bible_transcript(text.trim());
                     if !cleaned.is_empty() {
-                        let _ = event_tx.send(SttEvent::Transcript { text: cleaned.to_string(), is_final });
+                        let _ = event_tx.send(SttEvent::Transcript { text: cleaned, is_final });
                         wake();
                     }
                 }

@@ -161,12 +161,12 @@ impl Default for Settings {
             pinned_books: Vec::new(),
             book_grouping: BookGrouping::Testament,
             study_library: None,
-            stt_model: crate::stt::models::SttModelId::ParakeetV3Int8,
+            stt_model: crate::stt::hardware::recommended_model(),
             stt_source_mode: crate::stt::audio::AudioSourceMode::Microphone,
             stt_device: None,
             stt_auto_jump: true,
             stt_auto_advance: true,
-            stt_paraphrase_mode: crate::presenter::ParaphraseMode::AutoSmart,
+            stt_paraphrase_mode: crate::presenter::ParaphraseMode::ConfirmOnly,
             presenter_projector_mode: false,
             presenter_stage_theme: crate::presenter::StageTheme::PureBlack,
             presenter_show_next_preview: true,
@@ -2878,7 +2878,7 @@ impl eframe::App for BibleApp {
         if let Some(onboarding) = &mut self.onboarding {
             let done = egui::CentralPanel::default()
                 .frame(Frame::NONE)
-                .show(ui, |ui| onboarding.show(ui, &self.library, &mut self.settings, &mut self.stt, &mut actions))
+                .show(ui, |ui| onboarding.show(ui, &self.library, &mut self.settings, &mut actions))
                 .inner;
             if done {
                 self.onboarding = None;

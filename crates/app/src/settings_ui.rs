@@ -2291,7 +2291,35 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
     }
     ui.add_space(16.0);
 
-    group_title(ui, p, "Local Speech Models (Offline ONNX)");
+    group_title(ui, p, "Local Speech Models (Offline)");
+    let hw_rec = crate::stt::hardware::recommendation();
+    {
+        let width = ui.available_width();
+        let (banner, _) = ui.allocate_exact_size(vec2(width, 46.0), Sense::hover());
+        ui.painter().rect_filled(banner, 10.0, p.accent_soft);
+        ui.painter().rect_stroke(banner, 10.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        let headline = format!(
+            "Recommended for your computer ({}): {} ({})",
+            hw_rec.computer_summary,
+            hw_rec.model.tier_label(),
+            hw_rec.model.short_label()
+        );
+        ui.painter().text(
+            pos2(banner.left() + 14.0, banner.top() + 14.0),
+            Align2::LEFT_CENTER,
+            crate::pages::elide(ui.painter(), &headline, &theme::ui_semibold(12.0), (width - 28.0).max(80.0)),
+            theme::ui_semibold(12.0),
+            p.accent,
+        );
+        ui.painter().text(
+            pos2(banner.left() + 14.0, banner.top() + 31.0),
+            Align2::LEFT_CENTER,
+            crate::pages::elide(ui.painter(), &hw_rec.reason, &text::SMALL.font(), (width - 28.0).max(80.0)),
+            text::SMALL.font(),
+            p.ink_2,
+        );
+    }
+    ui.add_space(8.0);
     let models = SttModelId::ALL;
     let heights = vec![64.0; models.len()];
     let mut start_dl: Option<SttModelId> = None;
@@ -2299,6 +2327,7 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
 
     rows_card(ui, p, &heights, |ui, i, r| {
         let model = models[i];
+        let is_recommended = model == hw_rec.model;
         let installed = stt_models::is_installed(&data_dir, model);
         let selected = settings.stt_model == model;
         let downloading_this = stt.is_downloading(model);
@@ -2306,7 +2335,12 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
         let right = r.right() - 16.0;
         let cy = r.center().y;
 
-        row_label(ui, p, r, model.label(), Some(model.description()));
+        let title = if is_recommended {
+            format!("{} — {} · Recommended", model.tier_label(), model.short_label())
+        } else {
+            format!("{} — {}", model.tier_label(), model.short_label())
+        };
+        row_label(ui, p, r, &title, Some(model.description()));
 
         if downloading_this {
             if let Some(dl) = &stt.download {
@@ -2363,7 +2397,7 @@ fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &m
             } else {
                 format!("Download (~{} MB)", model.approx_size_mb())
             };
-            let kind = if model == SttModelId::ParakeetV3Int8 { Kind::Primary } else { Kind::Secondary };
+            let kind = if is_recommended { Kind::Primary } else { Kind::Secondary };
             let (_, dl_resp) = Button::new(kind, &dl_label)
                 .small()
                 .show_right(ui, p, right, cy, ui.scope_id().with(("stt-dl", i)));
@@ -2817,7 +2851,7 @@ fn about(ui: &mut Ui, p: &Palette) {
     centred(
         r.top() + 100.0,
         40.0,
-        "Bible",
+        crate::platform::APP_NAME,
         FontId::new(32.0, theme::family(theme::SERIF_DISPLAY)),
         p.ink,
         -0.015,
