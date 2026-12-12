@@ -223,7 +223,13 @@ impl Presenter {
         let right_limit = tr_r.left() - 12.0;
 
         // Left-aligned live controls: LIVE dot · Ref · Prev / Next · Blank · Listen · Audio · Rec
-        let mut x = top_rect.left() + 16.0;
+        // Inset past macOS traffic lights when the main window isn't fullscreen.
+        let left_inset = if cfg!(target_os = "macos") && !ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            86.0
+        } else {
+            16.0
+        };
+        let mut x = top_rect.left() + left_inset;
         let live_badge = if self.blackout { "BLANK" } else { "LIVE" };
         let live_color = if self.blackout { p.ink_3 } else { Color32::from_rgb(0x2E, 0x9E, 0x5B) };
         let b_rect = Rect::from_min_size(pos2(x, cy - 10.0), vec2(52.0, 20.0));
