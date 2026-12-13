@@ -11,7 +11,6 @@ pub mod cli;
 pub mod compare_popover;
 pub mod deep_link;
 pub mod icons;
-pub mod import_sheet;
 pub mod keymap;
 #[cfg(target_os = "macos")]
 pub mod macos_menu;
@@ -27,27 +26,28 @@ pub mod motion;
 #[cfg(any(target_os = "macos", windows))]
 pub mod native_menu;
 pub mod note_popover;
-pub mod objects;
 pub mod offline;
 pub mod onboarding;
 pub mod pages;
 pub mod palette;
 pub mod panel;
 pub mod platform;
+pub mod presenter;
 pub mod probe;
 pub mod reader;
 pub mod reading;
+pub mod semantic;
+pub mod sermon;
 pub mod settings_ui;
 pub mod share_sheet;
 pub mod shortcuts_overlay;
 pub mod sidebar;
-pub mod study_sync;
+pub mod stt;
 pub mod theme;
 pub mod time;
 pub mod update_ui;
 pub mod updater;
 pub mod verse_menu;
-pub mod webview;
 pub mod widgets;
 #[cfg(windows)]
 pub mod windows_menu;
@@ -61,7 +61,13 @@ pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("BIBLE_RS_HOME") {
         return PathBuf::from(d);
     }
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("bible-rs")
+    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    let new_dir = base.join("hephzibah-bible");
+    let legacy_dir = base.join("bible-rs");
+    if !new_dir.exists() && legacy_dir.exists() {
+        return legacy_dir;
+    }
+    new_dir
 }
 
 /// `BIBLE_RS_OFFSCREEN=1`: the app is rendered without a window (`examples/shot.rs`).
@@ -220,8 +226,8 @@ pub fn run() -> eframe::Result {
         .expect("spawn init thread");
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Bible")
-        .with_app_id("bible-rs")
+        .with_title(platform::APP_NAME)
+        .with_app_id("hephzibah-bible")
         .with_inner_size(if first_run { onboarding::SIZE } else { egui::vec2(1280.0, 800.0) })
         .with_min_inner_size([620.0, 420.0]);
     if in_app_bundle() {
@@ -247,7 +253,7 @@ pub fn run() -> eframe::Result {
     let probe = std::env::var_os("BIBLE_RS_STARTUP_PROBE").is_some();
     deep_link::install();
     eframe::run_native(
-        "Bible",
+        platform::APP_NAME,
         options,
         Box::new(move |cc| {
             trace(t0, "window + GPU context ready");

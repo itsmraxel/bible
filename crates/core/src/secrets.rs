@@ -1,18 +1,52 @@
-//! API key storage.
+//! API key storage with optional build-time bundled defaults.
 //!
-//! On macOS keys live in the login Keychain and on Windows in the Credential Manager (both via the
-//! `keyring` crate). Elsewhere — where a Secret Service daemon is often missing (headless machines,
-//! CI) — they are kept in a JSON file that only the current user can read (mode 0600). Windows
-//! builds used that file too until they had the Credential Manager; a key still in it moves over
-//! the first time it is read.
+//! - On Windows, user keys live in the Windows Credential Manager (via `keyring`).
+//! - On macOS and Linux, user keys live in a private JSON file readable only by the current user
+//!   (`secrets.json`, mode `0600`), avoiding macOS Keychain password prompts on dev builds and
+//!   unsigned/ad-hoc `.app` distributions.
+//! - Builds can optionally bake in default API keys at compile time via environment variables or a
+//!   gitignored `.env.keys` file (`crates/core/build.rs`). End users automatically inherit those
+//!   keys and can delete/disable them or save their own keys at any time.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+/// Sentinel stored in the user's secret store when they explicitly remove a build-time bundled
+/// key so the app stops falling back to the built-in default until they enter a custom key or
+/// restore the built-in key.
+const BUILTIN_DISABLED: &str = "__hephzibah_builtin_disabled__";
+
+/// Where an API key is currently coming from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeySource {
+    /// User entered and saved their own key.
+    Custom,
+    /// Using the key bundled into this build at compile time.
+    BuiltIn,
+    /// This build has a bundled key, but the user explicitly removed/disabled it.
+    DisabledBuiltIn,
+    /// No custom key and no bundled key.
+    Missing,
+}
+
+/// Returns the optional API key baked into this binary at compile time (via env vars or `.env.keys`).
+pub fn bundled_api_key(name: &str) -> Option<&'static str> {
+    if std::env::var_os("BIBLE_RS_KEYCHAIN_SERVICE").is_some()
+        || std::env::var_os("BIBLE_RS_NO_BUNDLED_KEYS").is_some()
+    {
+        return None;
+    }
+    let raw = match name {
+        "youversion-api-key" => option_env!("HEPHZIBAH_YOUVERSION_API_KEY"),
+        _ => None,
+    }?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 #[derive(Debug, Clone)]
 pub struct SecretStore {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     file: PathBuf,
 }
 
@@ -22,73 +56,119 @@ impl SecretStore {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        if cfg!(target_os = "macos") {
-            "macOS Keychain"
-        } else if cfg!(windows) {
+        if cfg!(windows) {
             "Windows Credential Manager"
         } else {
             "local secrets file (mode 0600)"
         }
     }
 
-    /// Stores a value; an empty value deletes it.
+    /// Returns the effective API key: user's saved key, `None` if they disabled the built-in key,
+    /// or the compile-time bundled key if present.
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.get_with_builtin(key, bundled_api_key(key))
+    }
+
+    /// Reports whether `key` is coming from a custom user entry, a build-time bundled default,
+    /// a user-disabled built-in key, or nothing.
+    pub fn source(&self, key: &str) -> ApiKeySource {
+        self.source_with_builtin(key, bundled_api_key(key))
+    }
+
+    /// Stores a custom key, or removes/disables the key when `value` is empty.
     pub fn put(&self, key: &str, value: &str) -> Result<()> {
-        if value.trim().is_empty() { self.delete(key) } else { self.set(key, value.trim()) }
+        self.put_with_builtin(key, value, bundled_api_key(key))
+    }
+
+    /// Removes any user override or disabled marker so the build-time bundled key (if any) applies.
+    pub fn restore_builtin(&self, key: &str) -> Result<()> {
+        self.delete_raw(key)
+    }
+
+    fn get_with_builtin(&self, key: &str, builtin: Option<&str>) -> Option<String> {
+        match self.get_raw(key) {
+            Some(v) if v == BUILTIN_DISABLED => None,
+            Some(v) if !v.trim().is_empty() => Some(v),
+            _ => builtin.map(str::to_string),
+        }
+    }
+
+    fn source_with_builtin(&self, key: &str, builtin: Option<&str>) -> ApiKeySource {
+        match self.get_raw(key) {
+            Some(v) if v == BUILTIN_DISABLED => {
+                if builtin.is_some() {
+                    ApiKeySource::DisabledBuiltIn
+                } else {
+                    ApiKeySource::Missing
+                }
+            }
+            Some(v) if !v.trim().is_empty() => ApiKeySource::Custom,
+            _ => {
+                if builtin.is_some() {
+                    ApiKeySource::BuiltIn
+                } else {
+                    ApiKeySource::Missing
+                }
+            }
+        }
+    }
+
+    fn put_with_builtin(&self, key: &str, value: &str, builtin: Option<&str>) -> Result<()> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            if builtin.is_some() {
+                self.set_raw(key, BUILTIN_DISABLED)
+            } else {
+                self.delete_raw(key)
+            }
+        } else {
+            self.set_raw(key, trimmed)
+        }
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
 mod backend {
     use super::*;
 
-    /// The Keychain service (on Windows, the credentials are named `<key>.<service>`). Tests must
-    /// never see or overwrite the user's keys: unit tests use their own service, and
-    /// `BIBLE_RS_KEYCHAIN_SERVICE` (set by the integration tests) overrides it.
+    /// Windows Credential Manager service (`<key>.<service>`). Tests use their own service.
     fn service() -> String {
         std::env::var("BIBLE_RS_KEYCHAIN_SERVICE")
             .unwrap_or_else(|_| if cfg!(test) { "bible-rs-tests" } else { "bible-rs" }.into())
     }
 
     impl SecretStore {
-        pub fn get(&self, key: &str) -> Option<String> {
+        pub(super) fn get_raw(&self, key: &str) -> Option<String> {
             match keyring::Entry::new(&service(), key).ok()?.get_password() {
                 Ok(value) => Some(value),
-                #[cfg(windows)]
                 Err(keyring::Error::NoEntry) => self.move_from_file(key),
                 Err(_) => None,
             }
         }
 
-        pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        pub(super) fn set_raw(&self, key: &str, value: &str) -> Result<()> {
             keyring::Entry::new(&service(), key)?.set_password(value)?;
-            // Saved; an old copy left in the file no longer matters for reading, so tidying it
-            // up can fail quietly.
-            #[cfg(windows)]
             let _ = self.remove_from_file(key);
             Ok(())
         }
 
-        pub fn delete(&self, key: &str) -> Result<()> {
+        pub(super) fn delete_raw(&self, key: &str) -> Result<()> {
             match keyring::Entry::new(&service(), key)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => {}
                 Err(e) => return Err(e.into()),
             }
-            // Otherwise the next read would bring the old key back from the file.
-            #[cfg(windows)]
             self.remove_from_file(key)?;
             Ok(())
         }
 
         /// A key that an earlier Windows build kept in the file: saved to the Credential Manager,
         /// then taken out of the file (which keeps it if saving fails).
-        #[cfg(windows)]
         fn move_from_file(&self, key: &str) -> Option<String> {
             let value = self.load().remove(key)?;
-            let _ = self.set(key, &value);
+            let _ = self.set_raw(key, &value);
             Some(value)
         }
 
-        #[cfg(windows)]
         fn remove_from_file(&self, key: &str) -> Result<()> {
             let mut map = self.load();
             if map.remove(key).is_some() {
@@ -99,9 +179,8 @@ mod backend {
     }
 }
 
-/// The JSON file of keys: the store away from macOS and Windows, and on Windows the one that
-/// earlier builds left behind.
-#[cfg(not(target_os = "macos"))]
+/// The private user-only JSON file of keys (`0600` on Unix): primary store on macOS and Linux,
+/// and legacy migration source on Windows.
 mod file {
     use std::collections::BTreeMap;
 
@@ -132,32 +211,36 @@ mod file {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(windows))]
 mod backend {
     use super::*;
 
     impl SecretStore {
-        pub fn get(&self, key: &str) -> Option<String> {
+        pub(super) fn get_raw(&self, key: &str) -> Option<String> {
             self.load().remove(key)
         }
 
-        pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        pub(super) fn set_raw(&self, key: &str, value: &str) -> Result<()> {
             let mut map = self.load();
             map.insert(key.to_string(), value.to_string());
             self.save(&map)
         }
 
-        pub fn delete(&self, key: &str) -> Result<()> {
+        pub(super) fn delete_raw(&self, key: &str) -> Result<()> {
             let mut map = self.load();
             if map.remove(key).is_some() {
-                self.save(&map)?;
+                if map.is_empty() {
+                    let _ = std::fs::remove_file(&self.file);
+                } else {
+                    self.save(&map)?;
+                }
             }
             Ok(())
         }
     }
 }
 
-#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 
@@ -166,17 +249,46 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bible-rs-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = SecretStore::new(&dir);
-        assert_eq!(store.get("esv-api-key"), None);
-        store.put("esv-api-key", " abc123 ").unwrap();
-        assert_eq!(store.get("esv-api-key").as_deref(), Some("abc123"));
+        assert_eq!(store.get_with_builtin("esv-api-key", None), None);
+        store.put_with_builtin("esv-api-key", " abc123 ", None).unwrap();
+        assert_eq!(store.get_with_builtin("esv-api-key", None).as_deref(), Some("abc123"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(dir.join("secrets.json")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        store.put("esv-api-key", "").unwrap();
-        assert_eq!(store.get("esv-api-key"), None);
+        store.put_with_builtin("esv-api-key", "", None).unwrap();
+        assert_eq!(store.get_with_builtin("esv-api-key", None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundled_key_can_be_disabled_overridden_and_restored() {
+        let dir = std::env::temp_dir().join(format!("bible-rs-secrets-builtin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SecretStore::new(&dir);
+        let builtin = Some("bundled-yv-key");
+
+        // Falls back to bundled key by default.
+        assert_eq!(store.get_with_builtin("youversion-api-key", builtin).as_deref(), Some("bundled-yv-key"));
+        assert_eq!(store.source_with_builtin("youversion-api-key", builtin), ApiKeySource::BuiltIn);
+
+        // User deletes the bundled key -> becomes None (DisabledBuiltIn), does NOT fall back.
+        store.put_with_builtin("youversion-api-key", "", builtin).unwrap();
+        assert_eq!(store.get_with_builtin("youversion-api-key", builtin), None);
+        assert_eq!(store.source_with_builtin("youversion-api-key", builtin), ApiKeySource::DisabledBuiltIn);
+
+        // User enters their own key -> overrides bundled key.
+        store.put_with_builtin("youversion-api-key", "my-own-key", builtin).unwrap();
+        assert_eq!(store.get_with_builtin("youversion-api-key", builtin).as_deref(), Some("my-own-key"));
+        assert_eq!(store.source_with_builtin("youversion-api-key", builtin), ApiKeySource::Custom);
+
+        // User restores built-in key -> bundled key becomes active again.
+        store.restore_builtin("youversion-api-key").unwrap();
+        assert_eq!(store.get_with_builtin("youversion-api-key", builtin).as_deref(), Some("bundled-yv-key"));
+        assert_eq!(store.source_with_builtin("youversion-api-key", builtin), ApiKeySource::BuiltIn);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

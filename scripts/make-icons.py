@@ -3,10 +3,9 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy==2.3.4", "pillow==11.3.0"]
 # ///
-"""Makes every app and site icon from the logo master, packaging/logo/bible-logo-source.png.
+"""Makes every desktop app icon from the logo master, packaging/logo/bible-logo-source.png.
 
     uv run scripts/make-icons.py
-    (cd site && sh scripts/og.sh)   # then the share image, which shows site/static/icon.png
 
 The master is a screenshot of the logo's rounded square on a dark background, about 179 px
 across. Each icon is that square alone with transparent corners, resampled with Lanczos straight
@@ -69,20 +68,17 @@ def extend_edges(master):
     return Image.fromarray(np.clip(rgb.round(), 0, 255).astype(np.uint8))
 
 
-def square(extended, n, corners=True):
-    """The logo's square at n x n px, transparent outside its rounded corners. With corners=False
-    it is opaque and the corners are filled in, for iOS, which rounds them itself."""
+def square(extended, n):
+    """The logo's square at n x n px, transparent outside its rounded corners."""
     box = (LEFT, TOP, LEFT + SIDE, TOP + SIDE)
     out = extended.resize((n, n), Image.LANCZOS, box=box)
     scale = n / SIDE
     if scale > 1.5:
         # Upscaling softens the edges; a light unsharp mask, scaled to the enlargement, restores some.
         out = out.filter(ImageFilter.UnsharpMask(radius=0.35 * scale, percent=40, threshold=0))
-    alpha = np.full((n, n), 255, np.uint8)
-    if corners:
-        ys, xs = np.mgrid[0:n, 0:n] + 0.5
-        d = rounded_square_distance(xs, ys, n / 2, n / 2, n / 2, RADIUS * scale)
-        alpha = (np.clip(0.5 - d, 0, 1) * 255).round().astype(np.uint8)
+    ys, xs = np.mgrid[0:n, 0:n] + 0.5
+    d = rounded_square_distance(xs, ys, n / 2, n / 2, n / 2, RADIUS * scale)
+    alpha = (np.clip(0.5 - d, 0, 1) * 255).round().astype(np.uint8)
     return Image.fromarray(np.dstack([np.asarray(out), alpha]))
 
 
@@ -110,9 +106,6 @@ def main():
     # The logo the app draws on its welcome screen and in Settings > About (onboarding.rs).
     save(square(extended, 256), "crates/app/assets/logo.png")
 
-    # iOS rounds the corners itself and wants an opaque square.
-    save(square(extended, 1024, corners=False).convert("RGB"), "apps/ios/Bible/Assets.xcassets/AppIcon.appiconset/AppIcon.png")
-
     # The Windows .exe's icon, which crates/app/build.rs embeds, and the installer's. Each size has
     # its own square and margin, so the small ones land on whole pixels.
     ico = {16: (14, 1), 20: (18, 1), 24: (20, 2), 32: (26, 3), 40: (34, 3), 48: (40, 4), 64: (52, 6), 96: (78, 9), 128: (104, 12), 256: (208, 24)}
@@ -120,14 +113,6 @@ def main():
     path = ROOT / "packaging/windows/bible-rs.ico"
     images[-1].save(path, format="ICO", sizes=[(n, n) for n in ico], append_images=images[:-1])
     print(f"{path.relative_to(ROOT)}  {', '.join(map(str, ico))}")
-
-    # The site's favicon, the logo in its nav, footer and hero, the reader's logo, and the
-    # home-screen icon, which iOS rounds like an app icon. The Mac app's Ark page copies the favicon.
-    icon = on_canvas(extended, 256, 206, 25)
-    for path in ("site/static/icon.png", "site/static/favicon.png", "crates/app/web/favicon.png"):
-        save(icon, path)
-    save(square(extended, 256), "site/static/logo.png")
-    save(square(extended, 180, corners=False).convert("RGB"), "site/static/apple-touch-icon.png")
 
 
 if __name__ == "__main__":

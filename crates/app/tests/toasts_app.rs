@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx};
-use bible_rs::app::{BibleApp, Startup, initialize, online_counter};
-use bible_rs::theme;
+use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
+use hephzibah_bible::theme;
 use eframe::egui::{self, Key, Modifiers};
 use egui_kittest::Harness;
 
@@ -114,7 +114,7 @@ fn toasts_stay_centred_and_bookmark_toasts_collapse() {
 
     // With motion, at 50 frames a second: the oldest fades out over its last 0.2 s, then the
     // ones above slide down 48 pt into its place over 0.15 s, all on the centre line.
-    if bible_rs::motion::system_reduces_motion() {
+    if hephzibah_bible::motion::system_reduces_motion() {
         eprintln!("skipping the motion half: Reduce Motion is on in System Settings");
         let _ = std::fs::remove_dir_all(&dir);
         return;

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Builds dist/Bible.app on macOS. scripts/release-macos.sh wraps it to make the signed,
-# notarized DMG and zip (see RELEASING.md).
+# Builds dist/Hephzibah Bible.app on macOS.
 #
-#   scripts/bundle-macos.sh              # native architecture, ad-hoc signature
+#   scripts/bundle-macos.sh              # native architecture, ad-hoc signature (no Apple Developer ID needed)
 #   UNIVERSAL=1 scripts/bundle-macos.sh  # arm64 + x86_64 universal binary
-#   SIGN_IDENTITY="Developer ID Application: …" scripts/bundle-macos.sh  # timestamped signature
+#   SIGN_IDENTITY="Developer ID Application: …" scripts/bundle-macos.sh  # signed + hardened runtime
+#
+# API keys placed in a gitignored `.env.keys` file (or exported as HEPHZIBAH_* env vars) are
+# automatically compiled into the binary by crates/core/build.rs.
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -16,47 +18,50 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  # CFBundleShortVersionString and CFBundleVersion take at most three integers.
   echo "workspace version '$VERSION' is not MAJOR.MINOR.PATCH" >&2
   exit 1
 fi
 COPYRIGHT="$(sed -n 's/^Copyright (c) /Copyright © /p' LICENSE | head -1)"
-APP="dist/Bible.app"
+APP="dist/Hephzibah Bible.app"
 ENTITLEMENTS="packaging/macos/entitlements.plist"
-# Sparkle checks this feed for updates and installs only archives signed with the private half
-# of this key, which `generate_keys --account bible-rs` keeps in the release Mac's login keychain
-# (RELEASING.md). Every release must be signed with the same key.
-FEED_URL="https://github.com/michaelshimeles/bible/releases/latest/download/appcast.xml"
-SPARKLE_PUBLIC_KEY="Pq8ULcnRQOe3FxC6l7qBrhZ4VS3W53yxzZeO9z9dmY0="
-SPARKLE="$(scripts/fetch-sparkle.sh)"
+FEED_URL="${FEED_URL:-https://github.com/itsmraxel/bible/releases/latest/download/appcast.xml}"
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-}"
 
-# The window code calls NSWindow.toolbarStyle, new in macOS 11, and the x86_64 target would
-# otherwise default to 10.12. This also reaches the C code that cc builds (SQLite, zstd).
+# Only embed Sparkle when signing with a Developer ID and a Sparkle public key is configured
+# (or explicitly requested via INCLUDE_SPARKLE=1). Unsigned / ad-hoc builds skip Sparkle so they
+# run cleanly on any Mac with no library-validation errors and no network fetch at build time.
+USE_SPARKLE=0
+if [[ "${INCLUDE_SPARKLE:-0}" == "1" || ( -n "${SIGN_IDENTITY:-}" && -n "$SPARKLE_PUBLIC_KEY" ) ]]; then
+  USE_SPARKLE=1
+  SPARKLE="$(scripts/fetch-sparkle.sh)"
+fi
+
 export MACOSX_DEPLOYMENT_TARGET=11.0
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-  cargo build --release -p bible-rs --target aarch64-apple-darwin --target x86_64-apple-darwin
-  BIN="$(mktemp -d)/bible-rs"
+  cargo build --release -p hephzibah-bible --bin hephzibah-bible \
+    --target aarch64-apple-darwin --target x86_64-apple-darwin
+  BIN="$(mktemp -d)/hephzibah-bible"
   lipo -create -output "$BIN" \
-    target/aarch64-apple-darwin/release/bible-rs \
-    target/x86_64-apple-darwin/release/bible-rs
+    target/aarch64-apple-darwin/release/hephzibah-bible \
+    target/x86_64-apple-darwin/release/hephzibah-bible
 else
-  cargo build --release -p bible-rs
-  BIN="target/release/bible-rs"
+  cargo build --release -p hephzibah-bible --bin hephzibah-bible
+  BIN="target/release/hephzibah-bible"
 fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
-cp "$BIN" "$APP/Contents/MacOS/Bible"
+cp "$BIN" "$APP/Contents/MacOS/Hephzibah Bible"
 
-# Sparkle, loaded once the first frame is up (src/updater.rs). The app isn't sandboxed, so
-# Sparkle's XPC services aren't needed; headers and modules are build-time only.
-FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
-ditto "$SPARKLE/Sparkle.framework" "$FRAMEWORK"
-for part in XPCServices Headers PrivateHeaders Modules; do
-  rm -rf "${FRAMEWORK:?}/$part" "${FRAMEWORK:?}/Versions/B/$part"
-done
+if [[ "$USE_SPARKLE" == "1" ]]; then
+  FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
+  ditto "$SPARKLE/Sparkle.framework" "$FRAMEWORK"
+  for part in XPCServices Headers PrivateHeaders Modules; do
+    rm -rf "${FRAMEWORK:?}/$part" "${FRAMEWORK:?}/Versions/B/$part"
+  done
+fi
 
 # App icon from the 1024 px PNG.
 ICONSET="$(mktemp -d)/AppIcon.iconset"
@@ -69,19 +74,27 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-# CFBundleURLTypes registers bible:// links (src/deep_link.rs) with Launch Services.
-# The bundle ID is part of the signature's designated requirement, which the Keychain checks
-# before handing stored API keys back: changing it after a release makes every user approve
-# access again.
+SPARKLE_PLIST=""
+if [[ "$USE_SPARKLE" == "1" ]]; then
+  SPARKLE_PLIST=$(cat <<SP
+  <key>SUFeedURL</key><string>${FEED_URL}</string>
+  <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_KEY}</string>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SUEnableAutomaticChecks</key><true/>
+SP
+)
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Bible</string>
-  <key>CFBundleDisplayName</key><string>Bible</string>
-  <key>CFBundleIdentifier</key><string>dev.bible-rs.app</string>
-  <key>CFBundleExecutable</key><string>Bible</string>
+  <key>CFBundleName</key><string>Hephzibah Bible</string>
+  <key>CFBundleDisplayName</key><string>Hephzibah Bible</string>
+  <key>CFBundleIdentifier</key><string>app.hephzibah.bible</string>
+  <key>CFBundleExecutable</key><string>Hephzibah Bible</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -93,37 +106,37 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSRequiresAquaSystemAppearance</key><false/>
+  <key>NSMicrophoneUsageDescription</key><string>Hephzibah Bible uses the microphone locally on your computer to detect spoken Bible verses, record sessions, and advance Presentation Mode. Audio never leaves your device.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Hephzibah Bible captures system audio locally on your computer to cleanly record and transcribe sermons or calls (Zoom, Google Meet, WhatsApp) and track spoken verses. Audio never leaves your device.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
-      <key>CFBundleURLName</key><string>dev.bible-rs.passage</string>
+      <key>CFBundleURLName</key><string>app.hephzibah.bible.passage</string>
       <key>CFBundleURLSchemes</key><array><string>bible</string></array>
       <key>CFBundleTypeRole</key><string>Viewer</string>
     </dict>
   </array>
   <key>NSHumanReadableCopyright</key><string>${COPYRIGHT}. MIT License. Bundled translations are public domain.</string>
-  <key>SUFeedURL</key><string>${FEED_URL}</string>
-  <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_KEY}</string>
-  <key>SURequireSignedFeed</key><true/>
-  <key>SUVerifyUpdateBeforeExtraction</key><true/>
-  <key>SUEnableAutomaticChecks</key><true/>
+${SPARKLE_PLIST}
 </dict>
 </plist>
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-# Hardened runtime either way. An ad-hoc signature (required on Apple silicon) runs only on the
-# Mac that built it; a Developer ID signature gets a secure timestamp, which notarization needs.
-# Sparkle's helpers are signed inside out before the app; the framework must carry the app's
-# team, or library validation stops the hardened runtime from loading it.
+# Signed Developer ID builds use Hardened Runtime + secure timestamp (for notarization).
+# Unsigned / ad-hoc builds use a plain ad-hoc signature (required on Apple Silicon) without
+# Hardened Runtime so recipients can run the app on any Mac after clearing quarantine.
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
   SIGN=(codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY")
 else
-  SIGN=(codesign --force --options runtime --sign -)
+  SIGN=(codesign --force --sign -)
 fi
-"${SIGN[@]}" "$FRAMEWORK/Versions/B/Autoupdate"
-"${SIGN[@]}" "$FRAMEWORK/Versions/B/Updater.app"
-"${SIGN[@]}" "$FRAMEWORK"
+
+if [[ "$USE_SPARKLE" == "1" ]]; then
+  "${SIGN[@]}" "$FRAMEWORK/Versions/B/Autoupdate"
+  "${SIGN[@]}" "$FRAMEWORK/Versions/B/Updater.app"
+  "${SIGN[@]}" "$FRAMEWORK"
+fi
 "${SIGN[@]}" --entitlements "$ENTITLEMENTS" "$APP"
 
-echo "Built $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/Bible"))"
+echo "Built $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/Hephzibah Bible"))"

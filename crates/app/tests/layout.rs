@@ -1,8 +1,8 @@
 //! Typesetting tests: run the real layout engine with the bundled fonts and translations.
 
 use bible_core::books::{BookId, ChapterIdx};
-use bible_rs::reader::layout::{self, ChapterLayout, ColumnText, Ctx, Mode, Typography};
-use bible_rs::theme::{self, Theme};
+use hephzibah_bible::reader::layout::{self, ChapterLayout, ColumnText, Ctx, Mode, Typography};
+use hephzibah_bible::theme::{self, Theme};
 use eframe::egui;
 
 fn with_fonts<R>(f: impl FnOnce(&egui::Context) -> R) -> R {

@@ -1,17 +1,18 @@
 [package]
-name = "bible-rs"
-description = "A fast, native Bible reader"
+name = "hephzibah-bible"
+description = "Hephzibah Bible — a fast, native Bible reader and live presenter"
+default-run = "hephzibah-bible"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [lib]
-name = "bible_rs"
+name = "hephzibah_bible"
 path = "src/lib.rs"
 
 [[bin]]
-name = "bible-rs"
+name = "hephzibah-bible"
 path = "src/main.rs"
 
 [dependencies]
@@ -38,6 +39,13 @@ dirs = "6"
 
 # PNG encoding for shared verse images.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Lightweight local speech-to-text (cpal audio capture + ONNX Parakeet TDT / Moonshine + Silero VAD).
+cpal = "0.18"
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero"] }
+ort = { version = "=2.0.0-rc.12", default-features = false }
+flate2 = "1"
+tar = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -51,6 +59,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 
 # Native menu bar and window chrome (macOS only).
 [target.'cfg(target_os = "macos")'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-coreml"] }
 muda = { version = "0.21", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -81,12 +90,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 raw-window-handle = "0.6"
 winit = { version = "0.30", default-features = false }
-# The 3D objects (objects/*.json): the website's pages in a WKWebView, served from the binary.
-wry = { version = "0.57", default-features = false }
 
 # Windows: the native menu bar, and the Win32 calls for links, local time, the console and the
 # system's animation setting.
 [target.'cfg(windows)'.dependencies]
+transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-directml"] }
 muda = { version = "0.21", default-features = false }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
@@ -99,12 +107,14 @@ windows-sys = { version = "0.61", features = [
 ] }
 # Updates: GitHub over HTTPS (the same ureq and rustls as bible-core), and the installer's SHA-256.
 sha2 = "0.10"
-ureq = { version = "3", default-features = false }
 
 [build-dependencies]
 serde_json.workspace = true
 # The Windows executable's icon, version information and manifest (packaging/windows).
 embed-resource = "3"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 sha2 = "0.10"

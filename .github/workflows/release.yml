@@ -107,7 +107,7 @@ jobs:
         run: |
           sparkle="$(scripts/fetch-sparkle.sh)"
           printf '%s' "$SPARKLE_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle-ed25519"
-          "$sparkle/bin/generate_keys" --account bible-rs -f "$RUNNER_TEMP/sparkle-ed25519"
+          "$sparkle/bin/generate_keys" --account hephzibah-bible -f "$RUNNER_TEMP/sparkle-ed25519"
           rm -f "$RUNNER_TEMP/sparkle-ed25519"
 
       - name: Build, sign, notarize, staple
@@ -115,26 +115,24 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bible-rs-${{ github.ref_name }}-macos
+          name: hephzibah-bible-${{ github.ref_name }}-macos
           path: |
-            dist/bible-rs-*universal.dmg
-            dist/bible-rs-*-universal.zip
-            dist/bible-rs-*-SHA256SUMS.txt
+            dist/hephzibah-bible-*universal.dmg
+            dist/hephzibah-bible-*-universal.zip
+            dist/hephzibah-bible-*-SHA256SUMS.txt
             dist/appcast.xml
           if-no-files-found: error
 
-      # bible-rs-universal.dmg is the name the website's download buttons point at, and appcast.xml
-      # the feed installed copies check.
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/bible-rs-*universal.dmg dist/bible-rs-*-universal.zip dist/bible-rs-*-SHA256SUMS.txt dist/appcast.xml)
+          assets=(dist/hephzibah-bible-*universal.dmg dist/hephzibah-bible-*-universal.zip dist/hephzibah-bible-*-SHA256SUMS.txt dist/appcast.xml)
           draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
           case "$draft" in
             none)
               gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-                --title "Bible ${GITHUB_REF_NAME#v}" "${assets[@]}" ;;
+                --title "Hephzibah Bible ${GITHUB_REF_NAME#v}" "${assets[@]}" ;;
             true) # a draft made by hand keeps its notes; only the files change
               gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber ;;
             *) # never swap the files of a published release behind a maintainer's back
@@ -218,12 +216,12 @@ jobs:
         run: MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe" scripts/package-windows.sh
 
       - name: Installer contents
-        run: 7z l dist/bible-rs-*-windows-x64-setup.exe
+        run: 7z l dist/hephzibah-bible-*-windows-x64-setup.exe
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bible-rs-${{ github.ref_name }}-windows-x64${{ vars.WINDOWS_SIGNING != 'artifact-signing' && '-unsigned' || '' }}
+          name: hephzibah-bible-${{ github.ref_name }}-windows-x64${{ vars.WINDOWS_SIGNING != 'artifact-signing' && '-unsigned' || '' }}
           path: |
-            dist/bible-rs-*-windows-x64-setup.exe
-            dist/bible-rs-*-windows-x64-SHA256SUMS.txt
+            dist/hephzibah-bible-*-windows-x64-setup.exe
+            dist/hephzibah-bible-*-windows-x64-SHA256SUMS.txt
           if-no-files-found: error

@@ -60,7 +60,6 @@ impl AppMenu {
             "&File",
             true,
             &[
-                &item("import_translation", "&Import Translation…", Some("CmdOrCtrl+I")),
                 &item("translations", "&Manage Translations && API Keys…", None),
                 &PredefinedMenuItem::separator(),
                 &item("export_md", "&Export Notes as Markdown…", Some("CmdOrCtrl+E")),
@@ -94,6 +93,8 @@ impl AppMenu {
                 &item("parallel", "&Parallel Translations", Some("CmdOrCtrl+Shift+P")),
                 &item("sidebar", "Side&bar", Some("CmdOrCtrl+B")),
                 &PredefinedMenuItem::separator(),
+                &item("present", "&Presentation Mode", Some("F5")),
+                &item("projector", "Projector &Window", None),
                 &focus,
             ],
         )
@@ -123,7 +124,7 @@ impl AppMenu {
                 &PredefinedMenuItem::separator(),
                 &item("check_updates", "Check for &Updates…", None),
                 &PredefinedMenuItem::separator(),
-                &item("about", "&About Bible", None),
+                &item("about", "&About Hephzibah Bible", None),
             ],
         )
         .ok()?;

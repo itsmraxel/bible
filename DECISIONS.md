@@ -141,8 +141,7 @@ verse's text (`start`, and `end`, which is empty when it runs to the verse's end
 verse, the words themselves (`quote`). A stretch across verses is stored as the tail of the first
 verse, the middle verses whole, and the head of the last. Keeping everything per verse leaves
 lookups as they were (one map read per verse while painting) and lets each verse's highlights be
-merged on their own. The range logic is in `bible-core` (`highlight.rs`), so the Mac, web and phone
-apps can't disagree about it.
+merged on their own. The range logic is in `bible-core` (`highlight.rs`).
 
 **Offsets and translations.** Highlights are keyed by canonical reference and show in every
 translation, but char offsets only mean something in the text they were counted in. A highlight of
@@ -162,27 +161,18 @@ leaves the rest. Edits are made against the text being read, so a verse that's e
 again in that text's offsets, exactly as it was shown. A highlight that had fallen back to the whole
 verse there becomes whole-verse.
 
-**Choosing words.** On the Mac and the web, clicking a verse selects it and shift-click extends to
+**Choosing words.** Clicking a verse selects it and shift-click extends to
 whole verses, as before. Dragging across text chooses words within one chapter, and shift-click
 carries that choice on. Keys 1 to 6, 0 and the verse menu act on the chosen words when there are
 some, and copying copies just them. Chosen words belong to the translation they were counted in:
-switching translation lets go of them and leaves their verses selected. The web uses the browser's
-own selection, so a touch screen gets
-a long press and its handles, plus a bar of swatches under the selection, since it has no number
-keys or right-click.
+switching translation lets go of them and leaves their verses selected.
 
 **Migration.** The SQLite file's `user_version` goes from 0 to 1. The highlights table gains
 `char_start`, `char_end`, `quote` and `edited`, and `char_start` joins its key. The old rows are
 copied across as whole-verse highlights with their colour and date. JSON exports add `start`,
-`end` and `quote` only for parts of verses, and `edited` only when it differs from `created`, so older exports (and the web app's saved snapshots) import as
+`end` and `quote` only for parts of verses, and `edited` only when it differs from `created`, so older exports import as
 whole verses, and an older app reading a newer export sees whole verses. An older app opening a
 migrated file still reads its highlights but can't save new ones.
-
-**The phone.** The iPhone app shares the store, so it migrates the same way and keeps every
-highlight, but it still draws and edits whole verses: part of a verse shows there as the whole
-verse in its colour. Its Highlights list has a row per highlight, and removing a row removes only
-that one. Choosing words needs hand-drawn selection handles over its custom text
-drawing, so it's left for later.
 
 ## macOS integration
 
@@ -243,7 +233,7 @@ drawing, so it's left for later.
 - dmgbuild lays out the DMG. It writes Finder's `.DS_Store` itself, so it needs no Finder
   scripting and runs headless in CI. lzma compression (ULMO) makes the DMG 16 % smaller than zlib.
 - Releases carry the DMG twice: `bible-rs-<version>-universal.dmg`, and `bible-rs-universal.dmg`
-  for the website, whose Download button points at `releases/latest/download/` with a fixed name.
+  as a stable filename for `releases/latest/download/`.
 - The app is called Bible: the bundle (`Bible.app`), its executable, the menu bar, the window and
   the disk image's volume. The bundle ID (`dev.bible-rs.app`), the data folder and the keychain
   service keep bible-rs, so an installed copy's notes, settings and API keys carry over, as do
@@ -257,7 +247,7 @@ drawing, so it's left for later.
   than linking it, so it adds nothing to launch, and builds without it fall back to the releases
   page.
 - The feed is `appcast.xml` on the latest GitHub release, so publishing a release is what ships it
-  to installed copies, as it already did for the website. Each feed lists one version, the newest;
+  to installed copies. Each feed lists one version, the newest;
   Sparkle needs no more to update. Both the zip and the feed are signed with an EdDSA key
   (`SURequireSignedFeed`), and the zip's signature is checked before it is unpacked
   (`SUVerifyUpdateBeforeExtraction`, without which Sparkle refuses to start when the feed must be
@@ -369,197 +359,6 @@ The interface follows the high-fidelity designs in the Paper file "Bible" (Scree
   There is no Linux package to carry a `.desktop` handler yet, and no single-instance handoff,
   so a second link opens a second window.
 
-## iPhone: SwiftUI and UIKit over the Rust core
-
-The phone app lives in the same repository (`apps/ios`) and shares `bible-core` with the Mac:
-the `.bbl` model and bundled texts, search, references, the study store and copy formatting.
-What differs is the toolkit, and here the Mac's choice is overruled.
-
-| Option | Why not (on a phone) |
-|---|---|
-| **egui on iOS** (eframe via winit) | Text fields get no native keyboard behaviour: no autocorrect, dictation, selection handles or hardware-keyboard shortcuts. AccessKit has no UIKit adapter, so VoiceOver would see an empty view. Scrolling would be egui's own physics, not `UIScrollView`'s deceleration, rubber-banding and scroll-to-top. No Dynamic Type. On the Mac each of these was a small cost; on a phone they are most of the experience. |
-| Flutter, React Native | A second runtime and bridge in front of the same Rust core, with text drawn by their engines rather than Core Text. |
-| Tauri mobile | A web view: the start-up time and memory the Mac app avoided. |
-| **SwiftUI + UIKit over UniFFI** ✔ | Native text input, VoiceOver, Dynamic Type, scrolling and sheets. The Rust interface is described once, and Swift (and later Kotlin) bindings are generated from it. |
-
-- **The Rust boundary is `crates/ffi` (`bible-ffi`), exported with UniFFI.** It returns plain
-  records: a chapter as blocks (prose, poetry with levels, headings, Psalm titles) of styled runs
-  (verse numbers, words of Christ, additions, small capitals), search hits with their match
-  ranges, references, and study data. Everything that isn't drawing stays in Rust, so an
-  Android app would draw the same structure. Match ranges are UTF-16 offsets, which Swift's
-  `NSString` and Kotlin's `String` index directly. Calls are coarse (a chapter, a page of hits),
-  so UniFFI's per-call cost of copying records through a buffer is small next to the work.
-  A hand-written C ABI (cbindgen) would avoid that copy, but every string, list and error would
-  need glue code written twice, once per platform.
-- **Packaging:** `scripts/build-ios.sh` builds the crate as a static library for the device
-  (`aarch64-apple-ios`) and the simulator (`aarch64-apple-ios-sim`), generates the Swift
-  bindings, wraps both libraries in `BibleFFI.xcframework`, generates the Xcode project from the
-  checked-in `apps/ios/project.yml` (XcodeGen) and builds the app. The library is a static one,
-  so nothing extra is loaded at launch. The bundled translations come with it, embedded in the
-  library as on the Mac.
-- **Chrome is SwiftUI; the reader is UIKit.** SwiftUI's `Text` can't report which character
-  was tapped or where a verse's glyphs are, and lazy stacks with rows of varying height jump
-  when scrolled to an item far away. Both are central to a reader that selects verses and jumps
-  to references. The reader is a `UIScrollView` whose content is typeset with TextKit, so
-  scrolling keeps the system's physics.
-- **The scroll holds a window of chapters, like the Mac's.** Chapters are typeset as they come
-  within a screen and a half and dropped beyond four; adding or dropping one above moves the
-  content and the offset together, so the text on screen stays still and the scroll runs from
-  Genesis 1 to Revelation 22. The chapter just past each end of the window is typeset ahead on
-  a background queue (TextKit 1 is safe off the main thread while no view owns the layout), so
-  a fling never waits for it; a jump typesets its chapter on the spot. The text is drawn into
-  256-pt tiles, so only what is on screen is ever drawn.
-- **TextKit 1, not 2.** `NSLayoutManager` gives the glyph rectangles of any verse directly,
-  which highlights, selection, taps and the note markers all need. A layout-manager delegate
-  centres each line's face in its line box, as CSS and the Mac app do, so line spacing matches.
-  A phone column has no margin, so verse-per-line numbers and poetry numbers sit in a narrow
-  gutter at the start of the column; in paragraphs they are superscripts, as on the Mac.
-- **One set of design tokens.** Colours come from `crates/app/assets/design-tokens.json`, compiled
-  into `bible-ffi` and read through `palette(theme:)`, and the fonts are the Mac's files.
-  Literata's optical size is pinned at its default (12) rather than following the point size,
-  which would change widths and line breaks. The reading size follows Dynamic Type.
-- **Settings and the reading position** are one JSON value in the study store's settings table
-  (`ios`), written 1.5 s after a change and when the app goes to the background.
-- **No network, no encryption.** The phone build turns off `bible-core`'s `tls` feature, so the
-  app contains no TLS or other encryption code. Its Info.plist sets
-  `ITSAppUsesNonExemptEncryption` to `NO`, and the App Store's export questions don't apply.
-  `scripts/build-ios.sh` fails if TLS comes back. Online translations on the phone will need the
-  feature back and a new answer. The privacy manifest, `PrivacyInfo.xcprivacy`, declares no data
-  collected and gives reasons for the two kinds of file API that SQLite calls.
-- **Not on the phone yet:** online translations, import, parallel and compare. Online
-  translations need their keys in the iOS Keychain (the `keyring` crate the Mac uses has no iOS
-  store) and the same caching limits as on the Mac. Import needs the document picker.
-- **Measured** in an iPhone 17 Pro simulator on an M4 Pro, Release build:
-  - Launch: the first page is drawn about 340 ms after the process starts (median of 7 warm
-    launches). Almost all of it is iOS starting the process and the scene; the app's own work
-    (opening the core, typesetting and drawing John 1) is about 25 ms.
-  - Search: `love one another` returns 19 verses in about 1 ms.
-  - Scrolling: a tile draws in 0.2 ms on average (1.1 ms at most). Chapters are typeset in
-    1–7 ms each on the background queue, never during a frame. The first chapter takes 13–19 ms,
-    because it includes decoding the translation.
-
-## Web: the core in WebAssembly, the reader in the DOM
-
-The web reader (`/read` on the site, `site/src/routes/read`) is the Mac app in a browser tab: the
-same typesetting, themes, palette, search, study tools, pages and shortcuts. Every chapter is
-also a static page that search engines can index.
-
-| Option | Why not |
-|---|---|
-| **egui on the web** (eframe to a canvas) | One canvas: no text selection, find in page, screen readers, translation tools or reader mode, and nothing for a search engine to index. A few megabytes of wasm before the first word. |
-| A JavaScript port of the core | Two implementations of search, references, the study store and the chapter layout, which would drift apart. |
-| **bible-core in wasm, a Svelte reader drawing DOM text** ✔ | One core for Mac, iPhone and web. The browser lays out the text, so selection, accessibility and find in page work, and each chapter can be served as plain HTML. |
-
-- **The boundary is `crates/web` (`bible-web`), through wasm-bindgen.** It is the same shape as
-  `bible-ffi`: a chapter as blocks of styled runs (`bible_core::content`, shared by both), search
-  hits with match ranges, references, copy formats, study data, history and plans. The study
-  store keeps everything in memory and writes to SQLite only with the `native` feature, so in
-  the browser it runs in memory and the page saves its JSON export in `localStorage` (debounced,
-  and when the tab is hidden). `scripts/build-web.sh` builds it (with SIMD, which makes search's
-  scans several times faster) into `site/src/lib/read/wasm/`. The output is committed, so the site
-  builds without Rust: 612 KB, 196 KB with brotli.
-- **Every chapter of every bundled translation is a prerendered page** (7 × 1,189 = 8,323), at
-  `/read/<translation>/<book>/<chapter>`, with its title, a description taken from its first
-  verses, a canonical URL and a sitemap entry. The server runs the same wasm module in Node to typeset
-  the chapter with the default settings, so the page is readable before any script runs.
-  `/read` itself restores the saved place, or shows the welcome on a first visit. It carries John 1
-  until then, but it is the way into the reader and not John 1's page. So it is its own canonical
-  URL, its title and description name the translations, and the sitemap lists it.
-- **The reader's places are real links that it follows itself.** Its controls were buttons, so a
-  chapter page had no `<a href>` at all. The sidebar's books and chapters (rendered on the server
-  for the book being read), the book picker and the translation menu are now links
-  (`ui/follow.ts`). A plain click still moves the reader in place; a modified click opens a new
-  tab. Previous and next chapter, the trail up to the book and translation, and the chapter in the
-  other translations had no control to turn into a link. They are a navigation that stays out of
-  sight until it has keyboard focus (`chrome/PageLinks.svelte`). The window looks and behaves as
-  before.
-- **Translations, books and verses have plain pages** (`/read/kjv`, `/read/kjv/john`,
-  `/read/kjv/john/3/16`). They are text and links in the reader's type and theme, prerendered
-  without the app or any client-side JavaScript. Every reader page carries JSON-LD (a WebPage of
-  the site, with its breadcrumb trail), and `/sitemap.xml` is an index of a file per kind of page.
-  Verse pages exist for the KJV, BSB and WEB only, and the other four translations' verses link to
-  their place in the chapter (`#v16`). All seven would nearly double the output and triple the
-  build time:
-
-  | Verse pages for | Pages | Files | Static output | Local build (M-series) |
-  |---|---|---|---|---|
-  | none (chapters only, before) | 8,327 | 16,712 | 0.6 GB | 18 s |
-  | **KJV, BSB, WEB** ✔ | 102,082 | 110,499 | 2.2 GB | about 2 min |
-  | all seven | 226,471 | 234,892 | 4.2 GB | about 6 min |
-- **A shared verse's link shows the verse.** Every verse and passage has an address the server
-  sees, `/read/<translation>/<book>/<chapter>/<verse>` or `.../16-18` for verses in one chapter,
-  and the verse menu's **Copy Link** copies it (an imported translation's link is the KJV's). The
-  KJV's, BSB's and WEB's single verses stay prerendered and indexed. Every other one (a passage, a
-  verse of the other four translations or the NLT) is rendered when it's asked for
-  (`prerender = 'auto'`), kept out of search results (`noindex`), so the build and the sitemaps
-  stay as they were. Each carries `og:title` "John 3:16 (KJV)", the verse's exact words as the
-  description (cut at a word with "…" past 300 characters) and an image drawn on request,
-  `/og/<translation>/<book>/<chapter>/<verse>.png` (satori and resvg, in the share card's
-  Literata), which the CDN keeps. The pages rendered on request read the core and the
-  translations through SvelteKit's `read` (`src/lib/read/bundled.ts`). The NLT's words are never
-  put in a page or an image: its verse's page, preview and image name the reference and the
-  translation only, and its button opens the reader at the verse. An address that names no verse
-  is a 404 with the site's own preview.
-- **Topic pages keep references, not text.** Marketing's 50 topics (`site/src/lib/topics/`) list
-  each verse by book, chapter and verse; the page takes the KJV and BSB text from the core as it's
-  prerendered, so a topic can never quote a verse differently from its verse page. A reference
-  the core doesn't have, or a title that doesn't end in the site's name, stops the build. Each verse
-  links to its verse pages, and each verse page links back to the topics that list it.
-- **The site and the apps have different names.** The apps are "Bible" (`NAME`). The website is
-  "Simply My Bible" (`SITE_NAME`, at simplymybible.com). It ends every title and is `og:site_name`
-  and the WebSite's name in the JSON-LD.
-- **Hydration never shows a wrong layout.** The first client render matches the server's.
-  Saved settings are applied after mount. An inline script in `app.html` sets the theme and
-  accent before the first paint. When saved settings change the typesetting (verse per line,
-  parallel columns, no headings, a different place), the same script hides the text until the core
-  has typeset it again, with a 5 s fallback.
-- **Typesetting is CSS with the Mac's metrics.** The same Literata and Inter files, cut to the
-  axis ranges and characters the reader uses (`site/scripts/fonts.sh`), with the same pinned
-  optical sizes. CSS centres each line's glyphs in the line box, as the Mac app does. Highlights,
-  the selection and the flash are stacked background layers sized to the 28 pt line box. With
-  `box-decoration-break: clone` they wrap exactly as egui paints them. Colours come from
-  `design-tokens.json` through `site/scripts/tokens.js`. Line breaks agree with the Mac's except
-  for the odd word at the column edge, because the browser's shaping and harfrust's differ by a
-  fraction of a pixel per line.
-- **Continuous scrolling keeps a window of chapters and an anchor.** The anchor is the verse at
-  the top of the reading area and how far into it (or how far above it, in a chapter head). Any
-  relayout puts it back: fonts arriving, a resize, a settings change, chapters added above.
-  Scrolling up or down never shifts the text on screen.
-- **Translations are static files.** The bundled `.bbl` files are served from `/translations/`
-  and fetched when first used. A service worker scoped to `/read` precaches the app, its wasm and
-  fonts, keeps translations cache-first and pages network-first, so the reader works offline after
-  one visit.
-- **Importing runs in a worker, with its own wasm module.** The Mac's importers (USFM, OSIS,
-  Zefania, SWORD, locked modules included) take their files from memory as well as from disk
-  (`import::peek_files`, `import::import_files`). They sit behind bible-core's `import` feature,
-  which brings the zip and gzip readers but not SQLite or the HTTP client. `scripts/build-web.sh`
-  builds `bible-web` twice: the reader's module without the importers (710 KB) and
-  `bible_import` with them (964 KB). Only `import.worker.ts` loads the second module, the first
-  time someone imports, so the reader doesn't pay for it and a long conversion never blocks the
-  page. On wasm the `.bbl` is compressed with ruzstd's fastest level, since zstd's C library
-  isn't available there. The converted bytes go to IndexedDB, and the list of imports to
-  `localStorage` next to the settings. An imported translation has no static page, so while it
-  is the reading translation the address stays `/read`.
-- **The NLT is the web's one online translation, through the site's own proxy.** ESV, API.Bible
-  and NET still aren't offered: they need the reader's own key, which a page would expose, and
-  their APIs aren't all open to browsers (CORS). The NLT has a site key (`NLT_API_KEY`, set in
-  Vercel), so `/api/nlt` (`site/src/routes/api/nlt`) asks Tyndale for a chapter or less at a
-  time and returns the verses' HTML with Tyndale's credit line. It refuses whole books and
-  passages across chapters, and allows 20 chapters a minute and 300 a day for each address. Each
-  function instance counts these on its own, so they slow one client down rather than cap the site.
-  Browsers get `Cache-Control: no-store`, and Vercel's edge keeps a chapter for a day
-  (`Vercel-CDN-Cache-Control`), but nothing from a one-chapter book, which could be the whole book. The page
-  parses the HTML with the core's NLT parser (`bible_core::nlt_html`, shared with the Mac's
-  `online::nlt`), and the core holds that one chapter until the reader moves on. So the reader
-  shows one NLT chapter at a time, ending in Tyndale's credit line and links to the chapters
-  either side, instead of scrolling on. Nothing of it is prerendered, stored or cached offline.
-  Search, the study lists and exports use the translation read before the NLT, and a highlight
-  of some words in the NLT colours their verses whole, since a partial highlight keeps the words
-  it covers. `/read/nlt/<book>/<chapter>` shows the KJV page for that chapter (a `reroute`
-  hook), with its canonical address and description. Vercel adds `X-Robots-Tag: noindex`, and the
-  reader adds the robots meta tag while it shows the NLT. Offline, rate-limited or failing, the
-  reader goes back to the translation read before, with a toast to retry.
-
 ## Windows
 
 The Windows app is the same egui app with the macOS-only pieces given Windows counterparts
@@ -596,40 +395,10 @@ The Windows app is the same egui app with the macOS-only pieces given Windows co
 - **API keys in the Credential Manager** through the same `keyring` crate as the Keychain on
   macOS.
 
-## Objects in 3D: open specs, three.js, and the same page in the Mac app
-
-The first object is the Ark of the Covenant (`/ark-of-the-covenant`), from Marketing's spec and
-prototype.
-
-- **The spec is data, checked against the text.** `objects/ark.json` gives every part and every
-  number with the verse it comes from and the KJV and BSB words that state it, or marks it
-  interpretive with a note ([objects/README.md](objects/README.md)). The check
-  (`site/src/lib/objects/check.mjs`) finds each quote in its verse in the repository's own text,
-  so the spec can't cite a verse for a number the verse doesn't hold. CI runs it, and so does the
-  page's build.
-- **Plain three.js, not Threlte.** Marketing's spec suggested Threlte. The model is procedural
-  geometry with a timeline (the assembly), camera moves and picking, all imperative, which is
-  what their prototype already did in three.js. Threlte would add a declarative layer and tie the
-  scene to Svelte's version for none of that. `scene.ts` has no Svelte in it, and the page and
-  the app's embed load the same module.
-- **three.js loads only on the object's page, after it paints.** It is a 156 KB (gzipped) dynamic
-  import. The reader's service worker precaches every immutable file, so a build plugin
-  (`viewerFiles` in `site/vite.config.ts`) names the viewer's chunks for the worker to skip, and
-  reading offline never downloads them. A chapter page grew by 1.7 KB of gzipped script for the
-  glyph.
-- **Hotspots read in the reader's translation without the core.** The 25 cited verses in each
-  bundled translation are prerendered into `verses.json` (26 KB, 4 KB gzipped); only a
-  translation imported into the browser loads the core. The page's HTML carries the KJV, the
-  text search engines index.
-- **No figure for scale.** The floor's grid shows the scale, one square to a cubit, as the
-  viewer's hint says. The first version also stood a 5 ft 9 in figure beside the ark, with a
-  toggle, and Micky chose to drop it. The scene draws the model in cubits, so the Common/Royal
-  switch changes only the inches and centimetres in the panel.
-
 ## What was traded away
 
 - Highlights of part of a verse fall back to the whole verse in a translation that words it
-  differently, and the iPhone app shows them whole-verse for now.
+  differently.
 - No footnotes or cross-references from the source texts (dropped at import).
 - SWORD modules in versifications other than KJV(A)/NRSV(A) (e.g. Vulgate, Synodal) aren't supported yet;
   deuterocanonical books are skipped everywhere to keep the 66-book grid.

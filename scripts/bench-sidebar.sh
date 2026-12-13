@@ -13,9 +13,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${BIN:-$ROOT/target/release/bible-rs}"
+BIN="${BIN:-$ROOT/target/release/hephzibah-bible}"
 TOGGLES="${TOGGLES:-8}"
-[[ -x "$BIN" ]] || (cd "$ROOT" && cargo build --release -p bible-rs)
+[[ -x "$BIN" ]] || (cd "$ROOT" && cargo build --release -p hephzibah-bible)
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 

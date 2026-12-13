@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx};
-use bible_rs::app::{BibleApp, Startup, initialize, online_counter};
-use bible_rs::sidebar::BookGrouping;
-use bible_rs::theme::{self, Theme};
+use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
+use hephzibah_bible::sidebar::BookGrouping;
+use hephzibah_bible::theme::{self, Theme};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Shape};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};

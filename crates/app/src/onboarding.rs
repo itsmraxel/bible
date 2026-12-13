@@ -8,17 +8,17 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::emath::GuiRounding;
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use bible_core::library::Library;
 use bible_core::model::MarkKind;
 use bible_core::{BookId, VerseRef, bundled};
 
-use crate::actions::Action;
+use crate::actions::{Action, SettingsTab};
 use crate::app::Settings;
 use crate::icons;
 use crate::theme::{self, Palette, Theme, text};
-use crate::widgets::{self, css_baseline, flow, line, paint_on_baseline, paint_runs};
+use crate::widgets::{self, Button, Kind, css_baseline, flow, line, paint_on_baseline, paint_runs};
 
 /// The onboarding window's size.
 pub const SIZE: egui::Vec2 = vec2(960.0, 680.0);
@@ -26,7 +26,7 @@ pub const SIZE: egui::Vec2 = vec2(960.0, 680.0);
 /// Translations offered on the first step, in the design's order.
 const OFFERED: [&str; 6] = ["kjv", "web", "bsb", "asv", "ylt", "dby"];
 
-const STEPS: [&str; 3] = ["Translation", "Theme", "Ready"];
+const STEPS: [&str; 2] = ["Translation", "Theme"];
 
 const FOOTER: f32 = 72.0;
 
@@ -66,7 +66,8 @@ impl Onboarding {
         settings: &mut Settings,
         actions: &mut Vec<Action>,
     ) -> bool {
-        // Past the last designed step, the reader opens.
+        // Past the two calm setup steps, Hephzibah Bible opens immediately (speech models are
+        // chosen on demand with hardware-matched recommendations when clicking Listen or in Settings).
         if self.step >= 2 {
             return true;
         }
@@ -85,18 +86,21 @@ impl Onboarding {
         match self.step {
             0 => {
                 self.welcome(ui, p, full, library, settings, actions);
-                let hint = "Have a licensed translation (NASB, ESV, NLT…)? You can import it or add an API key \
-                            later in Settings.";
+                let hint = "Have a YouVersion API key or licensed translation?";
                 let cy = footer.center().y;
                 let icon = Rect::from_center_size(pos2(footer.left() + 32.0 + 8.0, cy), vec2(16.0, 16.0));
                 icons::heavy(|| icons::download(ui.painter(), icon, p.ink_2));
-                ui.painter().text(
-                    pos2(icon.right() + 8.0, cy),
-                    Align2::LEFT_CENTER,
-                    hint,
-                    text::SMALL.font(),
-                    p.ink_2,
-                );
+                let hg = ui.painter().layout_no_wrap(hint.into(), text::SMALL.font(), p.ink_2);
+                let hx = icon.right() + 8.0;
+                ui.painter().galley(pos2(hx, cy - hg.size().y * 0.5), hg.clone(), p.ink_2);
+                let (_, yv_resp) = Button::new(Kind::Secondary, "Set up YouVersion…")
+                    .small()
+                    .show_left(ui, p, hx + hg.size().x + 10.0, cy, ui.scope_id().with("onb-youversion"));
+                if yv_resp.clicked() {
+                    self.step = 2;
+                    actions.push(Action::OpenSettings(SettingsTab::Translations));
+                    return true;
+                }
             }
             _ => {
                 self.appearance(ui, p, full, settings, actions);
@@ -110,13 +114,15 @@ impl Onboarding {
                 }
             }
         }
-        let w = widgets::primary_button_width(ui, "Continue", true);
+
+        let primary_label = if self.step == 1 { "Start Reading" } else { "Continue" };
+        let w = widgets::primary_button_width(ui, primary_label, true);
         let r = Rect::from_min_size(pos2(footer.right() - 32.0 - w, footer.center().y - 16.0), vec2(w, 32.0));
         if widgets::primary_button(
             ui,
             p,
             r,
-            "Continue",
+            primary_label,
             Some(icons::arrow_right),
             ui.scope_id().with("continue"),
         )
@@ -125,8 +131,8 @@ impl Onboarding {
             next = true;
         }
         if next {
-            if self.step == 0 {
-                self.step = 1;
+            if self.step < 1 {
+                self.step += 1;
             } else {
                 return true;
             }
@@ -148,7 +154,7 @@ impl Onboarding {
         let cx = full.center().x;
         let top = full.top();
         app_icon(&painter, Rect::from_center_size(pos2(cx, top + 68.0 + 32.0), vec2(64.0, 64.0)));
-        centered(&painter, cx, top + 144.0, 48.0, "Welcome to Bible", display(40.0), p.ink, -0.015);
+        centered(&painter, cx, top + 144.0, 48.0, "Welcome to Hephzibah Bible", display(40.0), p.ink, -0.015);
         centered(
             &painter,
             cx,
@@ -362,6 +368,7 @@ impl Onboarding {
             settings.theme_system = !settings.theme_system;
         }
     }
+
 }
 
 /// The palette the onboarding window itself uses.
@@ -407,7 +414,7 @@ fn steps(painter: &Painter, p: &Palette, full: Rect, current: usize) {
         })
         .collect();
     let width: f32 =
-        items.iter().map(|(g, _)| 20.0 + 8.0 + g.size().x).sum::<f32>() + 2.0 * 32.0 + 4.0 * 10.0;
+        items.iter().map(|(g, _)| 20.0 + 8.0 + g.size().x).sum::<f32>() + (STEPS.len().saturating_sub(1) as f32) * (32.0 + 20.0);
     let cy = full.top() + 26.0;
     let mut x = full.center().x - width / 2.0;
     for (i, (g, color)) in items.into_iter().enumerate() {
@@ -551,3 +558,4 @@ fn samples() -> Samples {
         .unwrap_or_default();
     Samples { john, psalm }
 }
+

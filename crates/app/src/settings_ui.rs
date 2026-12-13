@@ -2,12 +2,11 @@
 //! Data and About, as icon tabs under a 52 pt title bar. It is a window of its own; when the app
 //! renders offscreen (screenshots) it fills the main window instead.
 
-use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use bible_core::library::{EntryKind, Library};
 use bible_core::model::Origin;
-use bible_core::online::apibible::RemoteBible;
+use bible_core::online::youversion::YouVersionBible;
 use bible_core::online::{OnlineConfig, ProviderKind};
 use bible_core::study::StudyStore;
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -20,6 +19,10 @@ use crate::app::{Settings, TaskResult};
 use crate::icons;
 use crate::reader::layout::{Mode, Typography};
 use crate::sidebar::BookGrouping;
+use crate::stt::SttController;
+use crate::presenter::ParaphraseMode;
+use crate::stt::audio::AudioSourceMode;
+use crate::stt::models::{self as stt_models, SttModelId};
 use crate::theme::{self, Palette, Theme, text};
 use crate::widgets::{self, Button, Kind};
 
@@ -31,10 +34,11 @@ const MARGIN: f32 = 32.0;
 
 type IconFn = fn(&Painter, Rect, Color32);
 
-const TABS: [(SettingsTab, &str, IconFn); 6] = [
+const TABS: [(SettingsTab, &str, IconFn); 7] = [
     (SettingsTab::Reading, "Reading", icons::text_size),
     (SettingsTab::Appearance, "Appearance", icons::sun),
     (SettingsTab::Translations, "Translations", icons::book),
+    (SettingsTab::Presentation, "Present", icons::expand),
     (SettingsTab::Shortcuts, "Shortcuts", icons::keyboard),
     (SettingsTab::Data, "Data", icons::tray),
     (SettingsTab::About, "About", icons::info),
@@ -42,12 +46,11 @@ const TABS: [(SettingsTab, &str, IconFn); 6] = [
 
 pub struct SettingsUi {
     tab: SettingsTab,
-    esv_key: String,
-    nlt_key: String,
-    apibible_key: String,
-    bibles: Option<Result<Vec<RemoteBible>, String>>,
-    loading_bibles: bool,
-    bible_filter: String,
+    youversion_key: String,
+    youversion_langs: String,
+    youversion_bibles: Option<Result<Vec<YouVersionBible>, String>>,
+    loading_youversion: bool,
+    youversion_filter: String,
     message: Option<String>,
     /// Every bundled translation in the Installed list, rather than the reading ones.
     show_all_bundled: bool,
@@ -56,32 +59,35 @@ pub struct SettingsUi {
     recording: Option<&'static str>,
     /// Data: Erase… was pressed and waits for the second click.
     confirm_erase: bool,
-    /// Data: the study library folder and how its sync stands (set by the app each frame).
-    pub sync: crate::study_sync::SyncView,
 }
 
 impl SettingsUi {
     pub fn new(tab: SettingsTab, library: &Library) -> Self {
+        let custom_key = |name: &'static str| {
+            if library.api_key_source(name) == bible_core::secrets::ApiKeySource::Custom {
+                library.api_key(name).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        };
         Self {
             tab,
-            esv_key: library.api_key("esv-api-key").unwrap_or_default(),
-            nlt_key: library.api_key("nlt-api-key").unwrap_or_default(),
-            apibible_key: library.api_key("api-bible-key").unwrap_or_default(),
-            bibles: None,
-            loading_bibles: false,
-            bible_filter: String::new(),
+            youversion_key: custom_key("youversion-api-key"),
+            youversion_langs: "en".into(),
+            youversion_bibles: None,
+            loading_youversion: false,
+            youversion_filter: String::new(),
             message: None,
             show_all_bundled: false,
             shortcut_filter: String::new(),
             recording: None,
             confirm_erase: false,
-            sync: Default::default(),
         }
     }
 
-    pub fn bibles_loaded(&mut self, r: Result<Vec<RemoteBible>, String>) {
-        self.loading_bibles = false;
-        self.bibles = Some(r);
+    pub fn youversion_bibles_loaded(&mut self, r: Result<Vec<YouVersionBible>, String>) {
+        self.loading_youversion = false;
+        self.youversion_bibles = Some(r);
     }
 
     /// Shortcuts (frame 26): every shortcut by group; a row that does one thing takes a new
@@ -252,7 +258,7 @@ impl SettingsUi {
 
         group_title(ui, p, "Your library");
         let (h, n, b) = study.counts();
-        let stats = [(h, "highlights"), (b, "bookmarks"), (n, "notes"), (study.plans().len(), "plans")];
+        let stats = [(h, "highlights"), (b, "bookmarks"), (n, "notes")];
         rows_card(ui, p, &[72.0, 44.0], |ui, i, r| {
             let painter = ui.painter().clone();
             if i == 0 {
@@ -272,7 +278,7 @@ impl SettingsUi {
                         a.max(b)
                     })
                     .collect();
-                let spare = ((r.width() - 32.0) - widths.iter().sum::<f32>() - 48.0).max(0.0) / 4.0;
+                let spare = ((r.width() - 32.0) - widths.iter().sum::<f32>() - 32.0).max(0.0) / 3.0;
                 let mut x = r.left() + 16.0;
                 for ((n, l), w) in stats.iter().zip(widths) {
                     crate::pages::text(
@@ -326,8 +332,6 @@ impl SettingsUi {
             }
         });
         ui.add_space(24.0);
-
-        self.study_library(ui, p, study, actions);
 
         group_title(ui, p, "Export");
         rows_card(ui, p, &[56.0, 56.0, 44.0], |ui, i, r| {
@@ -483,7 +487,7 @@ impl SettingsUi {
                     p,
                     r,
                     "Erase all study data",
-                    Some("Highlights, notes, bookmarks, plans and history. Translations stay."),
+                    Some("Highlights, notes, bookmarks and history. Translations stay."),
                 );
                 let (_, resp) = Button::new(Kind::Destructive, "Erase…").small().show_right(
                     ui,
@@ -497,139 +501,6 @@ impl SettingsUi {
                 }
             }
         });
-    }
-
-    /// Data → Study Library (beta): the folder the study syncs with, how that stands, and the
-    /// copies kept of notes edited on two devices.
-    fn study_library(&self, ui: &mut Ui, p: &Palette, study: &StudyStore, actions: &mut Vec<Action>) {
-        group_title(ui, p, "Study Library (beta)");
-        let view = &self.sync;
-        match &view.folder {
-            None => rows_card(ui, p, &[56.0], |ui, _, r| {
-                row_label(
-                    ui,
-                    p,
-                    r,
-                    "Sync with a folder",
-                    Some(
-                        "Keep your study in iCloud Drive, Dropbox or Syncthing to use it on your other devices.",
-                    ),
-                );
-                let (_, resp) = Button::new(Kind::Secondary, "Choose Folder…")
-                    .small()
-                    .icon(icons::tray)
-                    .show_right(ui, p, r.right() - 16.0, r.center().y, ui.scope_id().with("library-choose"));
-                if resp.clicked() {
-                    actions.push(Action::ChooseStudyLibrary);
-                }
-            }),
-            Some(folder) => rows_card(ui, p, &[44.0, 56.0], |ui, i, r| {
-                let right = r.right() - 16.0;
-                let cy = r.center().y;
-                if i == 0 {
-                    row_label(ui, p, r, "Location", None);
-                    let (stop, resp) = Button::new(Kind::Plain, "Stop Syncing").small().show_right(
-                        ui,
-                        p,
-                        right,
-                        cy,
-                        ui.scope_id().with("library-stop"),
-                    );
-                    if resp.clicked() {
-                        actions.push(Action::StopStudyLibrary);
-                    }
-                    let (change, resp) = Button::new(Kind::Secondary, "Change…").small().show_right(
-                        ui,
-                        p,
-                        stop.left() - 8.0,
-                        cy,
-                        ui.scope_id().with("library-change"),
-                    );
-                    if resp.clicked() {
-                        actions.push(Action::ChooseStudyLibrary);
-                    }
-                    let painter = ui.painter();
-                    let path = crate::pages::elide(
-                        painter,
-                        &tilde(folder),
-                        &FontId::monospace(12.0),
-                        change.left() - 10.0 - (r.left() + 120.0),
-                    );
-                    painter.text(
-                        pos2(change.left() - 10.0, cy),
-                        Align2::RIGHT_CENTER,
-                        path,
-                        FontId::monospace(12.0),
-                        p.ink_2,
-                    );
-                } else {
-                    row_label(ui, p, r, &view.label, view.detail.as_deref());
-                    let label = if view.syncing { "Syncing…" } else { "Sync Now" };
-                    let (_, resp) = Button::new(Kind::Secondary, label).small().show_right(
-                        ui,
-                        p,
-                        right,
-                        cy,
-                        ui.scope_id().with("library-sync"),
-                    );
-                    if resp.clicked() && !view.syncing {
-                        actions.push(Action::SyncStudyLibrary);
-                    }
-                }
-            }),
-        }
-        ui.add_space(24.0);
-
-        let copies = study.note_conflicts();
-        if copies.is_empty() {
-            return;
-        }
-        group_title(ui, p, "Conflict copies");
-        let rows = vec![56.0; copies.len()];
-        rows_card(ui, p, &rows, |ui, i, r| {
-            let (v, copy) = &copies[i];
-            let right = r.right() - 16.0;
-            let cy = r.center().y;
-            let (dismiss, resp) = Button::new(Kind::Plain, "Dismiss").small().show_right(
-                ui,
-                p,
-                right,
-                cy,
-                ui.scope_id().with(("conflict-dismiss", i)),
-            );
-            if resp.clicked() {
-                actions.push(Action::DismissConflict(*v, copy.stamp.clone()));
-            }
-            let (keep, resp) = Button::new(Kind::Secondary, "Use This").small().show_right(
-                ui,
-                p,
-                dismiss.left() - 8.0,
-                cy,
-                ui.scope_id().with(("conflict-use", i)),
-            );
-            if resp.clicked() {
-                actions.push(Action::UseConflict(*v, copy.stamp.clone()));
-            }
-            let painter = ui.painter();
-            let x = r.left() + 16.0;
-            let width = keep.left() - 16.0 - x;
-            let current = study.note(*v).map_or("deleted", |n| n.body.as_str());
-            let title = crate::pages::elide(
-                painter,
-                &format!("{v} · now “{}”", first_line(current)),
-                &text::UI.font(),
-                width,
-            );
-            painter.text(pos2(x, cy - 8.0), Align2::LEFT_CENTER, title, text::UI.font(), p.ink);
-            let body = crate::pages::elide(
-                painter,
-                &format!("Other version: “{}”", first_line(&copy.body)),
-                &text::SMALL.font(),
-                width,
-            );
-            painter.text(pos2(x, cy + 10.0), Align2::LEFT_CENTER, body, text::SMALL.font(), p.ink_3);
-        });
-        ui.add_space(24.0);
     }
 
     /// Puts a shortcut row into recording (demo steps).
@@ -649,9 +520,9 @@ impl SettingsUi {
         library: &mut Library,
         settings: &mut Settings,
         study: &StudyStore,
+        stt: &mut SttController,
         actions: &mut Vec<Action>,
         tx: &Sender<TaskResult>,
-        import: &mut Option<(PathBuf, Option<String>)>,
     ) -> bool {
         if crate::offscreen() {
             // A screenshot of the window: fill the main window with it.
@@ -662,7 +533,7 @@ impl SettingsUi {
                 .show(ctx, |ui| {
                     ui.set_min_size(screen.size());
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-                    self.window(&mut child, library, settings, study, actions, tx, import);
+                    self.window(&mut child, library, settings, study, stt, actions, tx);
                 });
             return true;
         }
@@ -689,8 +560,11 @@ impl SettingsUi {
             }
             let rect = ui.max_rect();
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            self.window(&mut child, library, settings, study, actions, tx, import);
+            self.window(&mut child, library, settings, study, stt, actions, tx);
         });
+        if !open {
+            stt.stop_audio_test();
+        }
         open
     }
 
@@ -702,9 +576,9 @@ impl SettingsUi {
         library: &mut Library,
         settings: &mut Settings,
         study: &StudyStore,
+        stt: &mut SttController,
         actions: &mut Vec<Action>,
         tx: &Sender<TaskResult>,
-        import: &mut Option<(PathBuf, Option<String>)>,
     ) {
         let p = settings.theme.palette();
         let rect = ui.max_rect();
@@ -748,6 +622,9 @@ impl SettingsUi {
                 color,
             );
             if resp.clicked() {
+                if self.tab == SettingsTab::Presentation && tab != SettingsTab::Presentation {
+                    stt.stop_audio_test();
+                }
                 self.tab = tab;
             }
             x += 76.0 + 4.0;
@@ -779,8 +656,9 @@ impl SettingsUi {
                             SettingsTab::Reading => reading(ui, library, settings, actions),
                             SettingsTab::Appearance => appearance(ui, settings, actions),
                             SettingsTab::Translations => {
-                                self.translations(ui, library, settings, actions, tx, import)
+                                self.translations(ui, library, settings, actions, tx)
                             }
+                            SettingsTab::Presentation => presentation(ui, library, settings, stt),
                             SettingsTab::Shortcuts => self.shortcuts(ui, settings),
                             SettingsTab::Data => self.data(ui, library, settings, study, actions),
                             SettingsTab::About => about(ui, p),
@@ -800,7 +678,6 @@ impl SettingsUi {
         settings: &mut Settings,
         actions: &mut Vec<Action>,
         tx: &Sender<TaskResult>,
-        import: &mut Option<(PathBuf, Option<String>)>,
     ) {
         let p = settings.theme.palette();
         let abbrev_of =
@@ -1049,286 +926,147 @@ impl SettingsUi {
         }
         ui.add_space(24.0);
 
-        // Import.
-        group_title(ui, p, "Import");
-        rows_card(ui, p, &[56.0], |ui, _, r| {
-            row_label(ui, p, r, "Add a translation you own", Some("USFM, OSIS, Zefania or SWORD · ⌘I"));
-            let (folder, resp) = Button::new(Kind::Secondary, "Import Folder…")
-                .icon(icons::folder)
-                .show_right(ui, p, r.right() - 16.0, r.center().y, ui.scope_id().with("import-folder"));
-            if resp.clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import a USFM folder or an unpacked SWORD module")
-                    .pick_folder()
-            {
-                *import = Some((path, None));
-            }
-            let (_, resp) = Button::new(Kind::Secondary, "Import File…").icon(icons::doc).show_right(
-                ui,
-                p,
-                folder.left() - 8.0,
-                r.center().y,
-                ui.scope_id().with("import-file"),
-            );
-            if resp.clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import a translation (USFM, OSIS, Zefania, SWORD)")
-                    .add_filter("Bible files", &["xml", "osis", "usfm", "sfm", "zip", "conf", "txt"])
-                    .pick_file()
-            {
-                *import = Some((path, None));
-            }
-        });
-        ui.add_space(8.0);
-        footnote(
-            ui,
-            p,
-            concat!(
-                "Converted text is stored only on ",
-                crate::platform::this_computer!(),
-                ". Copyrighted translations are never bundled."
-            ),
-        );
-        ui.add_space(24.0);
-
-        // Online translations: the publishers' own APIs.
-        group_title(ui, p, "Online translations");
-        let esv_saved = library.api_key("esv-api-key").unwrap_or_default();
-        let nlt_saved = library.api_key("nlt-api-key").unwrap_or_default();
-        let bible_saved = library.api_key("api-bible-key").unwrap_or_default();
-        let added = |kind: &ProviderKind| {
-            library.entries().iter().any(|e| e.online().is_some_and(|o| o.config.provider == *kind))
-        };
-        let (has_esv, has_nlt, has_net) =
-            (added(&ProviderKind::Esv), added(&ProviderKind::Nlt), added(&ProviderKind::Net));
-        let mut esv_clicked = false;
-        let mut nlt_clicked = false;
-        let mut add_net = false;
-        let mut save_bible = false;
-        let mut list_bibles = false;
-        rows_card(ui, p, &[56.0, 56.0, 56.0, 56.0, 48.0], |ui, i, r| {
+        // Primary online catalog: YouVersion Platform API (1,200+ languages).
+        group_title(ui, p, "YouVersion Platform");
+        let (yv_source, yv_effective, yv_custom_saved) = api_key_state(library, "youversion-api-key");
+        let mut yv_action: Option<&'static str> = None;
+        let mut list_yv = false;
+        rows_card(ui, p, &[56.0, 56.0], |ui, i, r| {
             let right = r.right() - 16.0;
             let cy = r.center().y;
-            let field_at = |x: f32| Rect::from_min_size(pos2(x - 10.0 - 220.0, cy - 16.0), vec2(220.0, 32.0));
             match i {
                 0 => {
-                    row_label(ui, p, r, "ESV (Crossway)", Some("api.esv.org · free key, non-commercial"));
-                    // Without a key: where to get one. A pasted key adds the ESV in one click.
-                    let trailing = if self.esv_key.trim() != esv_saved {
-                        Trailing::Button(Kind::Primary, if has_esv { "Save" } else { "Add ESV" })
-                    } else if esv_saved.is_empty() {
-                        Trailing::Button(Kind::Secondary, "Get Free Key…")
-                    } else if !has_esv {
-                        Trailing::Button(Kind::Primary, "Add ESV")
-                    } else {
-                        Trailing::Badge("Connected")
-                    };
-                    let get_key = matches!(trailing, Trailing::Button(_, "Get Free Key…"));
-                    let (x, clicked) = trailing.show(ui, p, right, cy, "esv");
-                    if clicked && get_key {
-                        crate::app::open_url(bible_core::online::esv::SIGN_UP_URL);
-                    } else {
-                        esv_clicked = clicked;
-                    }
-                    key_field(
+                    yv_action = api_key_row(
                         ui,
                         p,
-                        field_at(x),
-                        &mut self.esv_key,
-                        "Paste your ESV API key",
-                        egui::Id::unique("esv-key"),
+                        r,
+                        "YouVersion App Key",
+                        "api.youversion.com",
+                        "1,200+ languages",
+                        "Paste your YouVersion App Key",
+                        yv_source,
+                        &yv_custom_saved,
+                        &mut self.youversion_key,
+                        "youversion",
+                        "youversion-key",
+                        Trailing::Button(Kind::Secondary, "Get App Key…"),
+                        Some("https://platform.youversion.com"),
+                        None,
                     );
                 }
-                1 => {
-                    row_label(ui, p, r, "NLT (Tyndale)", Some("api.nlt.to · free, no key needed"));
-                    let trailing = if !has_nlt {
-                        Trailing::Button(Kind::Primary, "Add NLT")
-                    } else if self.nlt_key.trim() != nlt_saved {
-                        Trailing::Button(Kind::Primary, "Save")
-                    } else {
-                        Trailing::Badge("Added")
-                    };
-                    let (x, clicked) = trailing.show(ui, p, right, cy, "nlt");
-                    nlt_clicked = clicked;
-                    key_field(
-                        ui,
-                        p,
-                        field_at(x),
-                        &mut self.nlt_key,
-                        "Optional key (higher limits)",
-                        egui::Id::unique("nlt-key"),
-                    );
-                }
-                2 => {
+                _ => {
                     row_label(
                         ui,
                         p,
                         r,
-                        "NET Bible (bible.org)",
-                        Some("labs.bible.org · free, no key needed"),
+                        "Browse versions",
+                        Some("Language codes, e.g. en, fr, yo, ig, ha"),
                     );
-                    let trailing = if has_net {
-                        Trailing::Badge("Added")
-                    } else {
-                        Trailing::Button(Kind::Primary, "Add NET")
-                    };
-                    add_net = trailing.show(ui, p, right, cy, "net").1;
-                }
-                3 => {
-                    row_label(ui, p, r, "API.Bible", Some("scripture.api.bible · your own key"));
-                    let trailing = if self.apibible_key != bible_saved {
-                        Trailing::Button(Kind::Primary, "Save")
-                    } else if !bible_saved.is_empty() {
-                        Trailing::Badge("Connected")
-                    } else {
-                        Trailing::None
-                    };
-                    let (x, clicked) = trailing.show(ui, p, right, cy, "bible");
-                    save_bible = clicked;
-                    key_field(
-                        ui,
-                        p,
-                        field_at(x),
-                        &mut self.apibible_key,
-                        "API.Bible key",
-                        egui::Id::unique("api-bible-key"),
-                    );
-                }
-                _ => {
-                    row_label(ui, p, r, "Available with your API.Bible key", None);
-                    let label = if self.loading_bibles { "Listing…" } else { "List My Bibles…" };
-                    let enabled = !self.loading_bibles && !self.apibible_key.trim().is_empty();
-                    let (_, resp) = Button::new(Kind::Secondary, label)
+                    let label = if self.loading_youversion { "Listing…" } else { "List Bibles…" };
+                    let has_key = !self.youversion_key.trim().is_empty() || !yv_effective.is_empty();
+                    let (btn_rect, resp) = Button::new(Kind::Secondary, label)
                         .small()
                         .icon(icons::list)
-                        .enabled(enabled)
-                        .show_right(ui, p, right, cy, ui.scope_id().with("list-bibles"));
-                    list_bibles = resp.clicked();
+                        .enabled(!self.loading_youversion && has_key)
+                        .show_right(ui, p, right, cy, ui.scope_id().with("list-yv-bibles"));
+                    list_yv = resp.clicked();
+                    let lang_rect = Rect::from_min_size(
+                        pos2(btn_rect.left() - 10.0 - 120.0, cy - 16.0),
+                        vec2(120.0, 32.0),
+                    );
+                    widgets::text_field(
+                        ui,
+                        p,
+                        lang_rect,
+                        &mut self.youversion_langs,
+                        "en",
+                        None,
+                        false,
+                        false,
+                        egui::Id::unique("youversion-langs"),
+                    );
                 }
             }
         });
-        // At most one is clicked per frame.
-        let mut add: Option<OnlineConfig> = None;
-        if esv_clicked {
-            let saved = library.set_api_key("esv-api-key", &self.esv_key);
-            self.message = saved.as_ref().err().map(|e| format!("Couldn't save the key: {e:#}"));
-            // Without its key the ESV couldn't load, so it's only added once the key is saved.
-            if saved.is_ok() && !has_esv && !self.esv_key.trim().is_empty() {
-                let cfg = OnlineConfig {
-                    id: "esv".into(),
-                    abbrev: "ESV".into(),
-                    name: "English Standard Version".into(),
-                    provider: ProviderKind::Esv,
-                    copyright: bible_core::online::esv::COPYRIGHT.into(),
-                };
-                add = Some(cfg);
-            }
-        }
-        if nlt_clicked {
-            if self.nlt_key.trim() != nlt_saved
-                && let Err(e) = library.set_api_key("nlt-api-key", &self.nlt_key)
-            {
-                self.message = Some(format!("Couldn't save the key: {e:#}"));
-            }
-            if !has_nlt {
-                let cfg = OnlineConfig {
-                    id: "nlt".into(),
-                    abbrev: "NLT".into(),
-                    name: "New Living Translation".into(),
-                    provider: ProviderKind::Nlt,
-                    copyright: bible_core::online::nlt::COPYRIGHT.into(),
-                };
-                add = Some(cfg);
-            }
-        }
-        if add_net {
-            add = Some(OnlineConfig {
-                id: "net".into(),
-                abbrev: "NET".into(),
-                name: "NET Bible".into(),
-                provider: ProviderKind::Net,
-                copyright: bible_core::online::net::COPYRIGHT.into(),
-            });
-        }
-        if let Some(cfg) = add {
-            match library.add_online(cfg) {
-                Ok(id) => actions.push(Action::SetTranslation(id)),
-                Err(e) => self.message = Some(format!("{e:#}")),
-            }
-        }
-        if save_bible {
-            match library.set_api_key("api-bible-key", &self.apibible_key) {
-                Ok(()) => self.message = None,
-                Err(e) => self.message = Some(format!("Couldn't save the key: {e:#}")),
-            }
-        }
-        if list_bibles {
-            self.loading_bibles = true;
-            let key = self.apibible_key.trim().to_string();
-            let base = library.api_bible_base.clone();
+        apply_api_key_action(library, "youversion-api-key", &mut self.youversion_key, yv_action, &mut self.message);
+        if list_yv {
+            self.loading_youversion = true;
+            let typed = self.youversion_key.trim();
+            let key = if !typed.is_empty() {
+                let _ = library.set_api_key("youversion-api-key", typed);
+                typed.to_string()
+            } else {
+                yv_effective.clone()
+            };
+            let base = library.youversion_base.clone();
+            let langs: Vec<String> = self
+                .youversion_langs
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
             let tx = tx.clone();
-            let _ = library.set_api_key("api-bible-key", &key);
             std::thread::spawn(move || {
-                let r = bible_core::online::apibible::list_bibles(&base, &key, Some("eng"))
+                let refs: Vec<&str> = langs.iter().map(String::as_str).collect();
+                let r = bible_core::online::youversion::list_bibles(&base, &key, &refs)
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(TaskResult::Bibles(r));
+                let _ = tx.send(TaskResult::YouVersionBibles(r));
             });
         }
-        ui.add_space(8.0);
-        footnote(
-            ui,
-            p,
-            &format!(
-                "Chapters are fetched as you read and shown with the publisher’s notice; cached text \
-                 follows each one’s terms (ESV and NLT: at most 500 verses). The NLT needs no key: 50 \
-                 verses a request and 500 requests a day, or 500 and 5,000 with a free key from \
-                 api.nlt.to. Keys live in the {}.",
-                library.secrets().backend_name()
-            ),
-        );
-        if let Some(m) = &self.message {
-            ui.add_space(8.0);
-            footnote(ui, p, m);
-        }
-
-        // API.Bible's list, once fetched: add any of them.
-        match &self.bibles {
+        match &self.youversion_bibles {
             Some(Ok(list)) => {
-                ui.add_space(24.0);
-                group_title(ui, p, "Your API.Bible translations");
+                ui.add_space(12.0);
                 let (fr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
                 widgets::text_field(
                     ui,
                     p,
                     fr,
-                    &mut self.bible_filter,
-                    "Filter (e.g. NASB, LSB, NLT)",
+                    &mut self.youversion_filter,
+                    "Filter YouVersion Bibles (e.g. NIV, ESV, NLT, KJV, yo)",
                     Some(icons::search),
                     false,
                     false,
-                    egui::Id::unique("bible-filter"),
+                    egui::Id::unique("yv-bible-filter"),
                 );
                 ui.add_space(8.0);
-                let f = self.bible_filter.to_lowercase();
-                let shown: Vec<&RemoteBible> = list
+                let f = self.youversion_filter.trim().to_lowercase();
+                let total_matches = list
                     .iter()
                     .filter(|b| {
                         f.is_empty()
-                            || b.name.to_lowercase().contains(&f)
+                            || b.display_name().to_lowercase().contains(&f)
+                            || b.title.to_lowercase().contains(&f)
                             || b.abbreviation.to_lowercase().contains(&f)
+                            || b.language_tag.to_lowercase().contains(&f)
                     })
-                    .take(40)
+                    .count();
+                let shown: Vec<&YouVersionBible> = list
+                    .iter()
+                    .filter(|b| {
+                        f.is_empty()
+                            || b.display_name().to_lowercase().contains(&f)
+                            || b.title.to_lowercase().contains(&f)
+                            || b.abbreviation.to_lowercase().contains(&f)
+                            || b.language_tag.to_lowercase().contains(&f)
+                    })
+                    .take(60)
                     .collect();
-                let mut add: Option<RemoteBible> = None;
+                let mut add_yv: Option<YouVersionBible> = None;
                 let heights = vec![44.0; shown.len().max(1)];
                 rows_card(ui, p, &heights, |ui, i, r| {
                     let Some(b) = shown.get(i) else {
-                        row_label(ui, p, r, "No matches", None);
+                        let empty = if list.is_empty() {
+                            "No versions returned for those language codes"
+                        } else {
+                            "No matches"
+                        };
+                        row_label(ui, p, r, empty, None);
                         return;
                     };
                     let installed = library.entries().iter().any(|e| {
                         e.online().is_some_and(|o| {
-                            o.config.provider == ProviderKind::ApiBible { bible_id: b.id.clone() }
+                            o.config.provider == ProviderKind::YouVersion { bible_id: b.id }
                         })
                     });
                     let painter = ui.painter().clone();
@@ -1339,15 +1077,21 @@ impl SettingsUi {
                         theme::ui_bold(11.0),
                         p.accent,
                     );
-                    let name = crate::pages::elide(&painter, &b.name, &text::UI.font(), r.width() - 200.0);
+                    let lang_reserve = if b.language_tag.is_empty() { 0.0 } else { 52.0 };
+                    let name = crate::pages::elide(
+                        &painter,
+                        b.display_name(),
+                        &text::UI.font(),
+                        (r.width() - 200.0 - lang_reserve).max(60.0),
+                    );
                     painter.text(
-                        pos2(r.left() + 72.0, r.center().y),
+                        pos2(r.left() + 80.0, r.center().y),
                         Align2::LEFT_CENTER,
                         name,
                         text::UI.font(),
                         p.ink,
                     );
-                    if installed {
+                    let right_edge = if installed {
                         let w = widgets::badge_width(&painter, widgets::BadgeKind::Neutral, "Added");
                         widgets::badge(
                             &painter,
@@ -1356,29 +1100,52 @@ impl SettingsUi {
                             r.center().y,
                             widgets::BadgeKind::Neutral,
                             "Added",
-                        );
-                    } else if Button::new(Kind::Secondary, "Add")
-                        .small()
-                        .show_right(
-                            ui,
-                            p,
-                            r.right() - 16.0,
-                            r.center().y,
-                            ui.scope_id().with(("add-bible", &b.id)),
                         )
-                        .1
-                        .clicked()
-                    {
-                        add = Some((*b).clone());
+                        .left()
+                    } else {
+                        let (btn_rect, resp) = Button::new(Kind::Secondary, "Add")
+                            .small()
+                            .show_right(
+                                ui,
+                                p,
+                                r.right() - 16.0,
+                                r.center().y,
+                                ui.scope_id().with(("add-yv-bible", b.id)),
+                            );
+                        if resp.clicked() {
+                            add_yv = Some((*b).clone());
+                        }
+                        btn_rect.left()
+                    };
+                    if !b.language_tag.is_empty() {
+                        painter.text(
+                            pos2(right_edge - 12.0, r.center().y),
+                            Align2::RIGHT_CENTER,
+                            &b.language_tag,
+                            text::SMALL.font(),
+                            p.ink_3,
+                        );
                     }
                 });
-                if let Some(b) = add {
+                if total_matches > shown.len() {
+                    ui.add_space(6.0);
+                    footnote(
+                        ui,
+                        p,
+                        &format!(
+                            "Showing {} of {} matching versions — refine the filter to narrow results.",
+                            shown.len(),
+                            total_matches
+                        ),
+                    );
+                }
+                if let Some(b) = add_yv {
                     let cfg = OnlineConfig {
-                        id: format!("api-{}", bible_core::import::slug(&b.abbreviation)),
+                        id: format!("yv-{}", b.id),
                         abbrev: b.abbreviation.clone(),
-                        name: b.name.clone(),
-                        provider: ProviderKind::ApiBible { bible_id: b.id.clone() },
-                        copyright: String::new(),
+                        name: b.display_name().to_string(),
+                        provider: ProviderKind::YouVersion { bible_id: b.id },
+                        copyright: b.attribution(),
                     };
                     match library.add_online(cfg) {
                         Ok(id) => actions.push(Action::SetTranslation(id)),
@@ -1392,22 +1159,153 @@ impl SettingsUi {
             }
             None => {}
         }
+        ui.add_space(12.0);
+        footnote(
+            ui,
+            p,
+            &format!(
+                "Chapters are fetched as you read via YouVersion Platform and shown with the publisher’s notice. \
+                 Bundled public-domain translations remain available offline. Keys live in the {}.",
+                library.secrets().backend_name()
+            ),
+        );
+        if let Some(m) = &self.message {
+            ui.add_space(8.0);
+            footnote(ui, p, m);
+        }
     }
 }
 
+/// Returns `(source, effective_key, custom_saved_key)` for a provider API key.
+fn api_key_state(library: &Library, key_name: &'static str) -> (bible_core::secrets::ApiKeySource, String, String) {
+    let source = library.api_key_source(key_name);
+    let effective = library.api_key(key_name).unwrap_or_default();
+    let custom = if source == bible_core::secrets::ApiKeySource::Custom { effective.clone() } else { String::new() };
+    (source, effective, custom)
+}
+
+/// Renders a provider API key row supporting build-time bundled defaults, user overrides, and
+/// removal/restore, returning the triggered action (`"save"`, `"add"`, `"remove_builtin"`, `"restore"`).
+#[allow(clippy::too_many_arguments)]
+fn api_key_row(
+    ui: &mut Ui,
+    p: &Palette,
+    r: Rect,
+    title: &str,
+    host: &str,
+    default_desc: &str,
+    default_hint: &str,
+    source: bible_core::secrets::ApiKeySource,
+    custom_saved: &str,
+    field: &mut String,
+    btn_id: &str,
+    field_id: &str,
+    missing_trailing: Trailing<'_>,
+    get_url: Option<&str>,
+    primary_override: Option<(&str, &'static str)>,
+) -> Option<&'static str> {
+    use bible_core::secrets::ApiKeySource;
+    let sub = match source {
+        ApiKeySource::BuiltIn => format!("{host} · built-in key active"),
+        ApiKeySource::DisabledBuiltIn => format!("{host} · built-in key removed"),
+        _ => format!("{host} · {default_desc}"),
+    };
+    row_label(ui, p, r, title, Some(&sub));
+    let right = r.right() - 16.0;
+    let cy = r.center().y;
+    let typed = field.trim();
+    let (trailing, act) = if let Some((lbl, act)) = primary_override {
+        (Trailing::Button(Kind::Primary, lbl), act)
+    } else if typed != custom_saved {
+        (Trailing::Button(Kind::Primary, if typed.is_empty() { "Remove" } else { "Save" }), "save")
+    } else {
+        match source {
+            ApiKeySource::BuiltIn => (Trailing::Button(Kind::Secondary, "Remove"), "remove_builtin"),
+            ApiKeySource::DisabledBuiltIn => (Trailing::Button(Kind::Secondary, "Restore Built-in"), "restore"),
+            ApiKeySource::Custom => (Trailing::Badge("Connected"), ""),
+            ApiKeySource::Missing => (missing_trailing, if get_url.is_some() { "get" } else { "" }),
+        }
+    };
+    let (x, clicked) = trailing.show(ui, p, right, cy, btn_id);
+    let mut out = None;
+    if clicked {
+        if act == "get" {
+            if let Some(url) = get_url {
+                crate::app::open_url(url);
+            }
+        } else if !act.is_empty() {
+            out = Some(act);
+        }
+    }
+    let hint = match source {
+        ApiKeySource::BuiltIn => "Using built-in key · paste yours to override",
+        ApiKeySource::DisabledBuiltIn => "Built-in key removed · paste your own",
+        _ => default_hint,
+    };
+    let field_rect = Rect::from_min_size(pos2(x - 10.0 - 220.0, cy - 16.0), vec2(220.0, 32.0));
+    key_field(ui, p, field_rect, field, hint, egui::Id::unique(field_id));
+    out
+}
+
+/// Applies a row action (`"save"`, `"remove_builtin"`, `"restore"`). Returns `true` when a
+/// non-empty custom key was saved.
+fn apply_api_key_action(
+    library: &Library,
+    key_name: &'static str,
+    field: &mut String,
+    action: Option<&str>,
+    message: &mut Option<String>,
+) -> bool {
+    match action {
+        Some("save") => match library.set_api_key(key_name, field) {
+            Ok(()) => {
+                *message = None;
+                !field.trim().is_empty()
+            }
+            Err(e) => {
+                *message = Some(format!("Couldn't save the key: {e:#}"));
+                false
+            }
+        },
+        Some("remove_builtin") => match library.set_api_key(key_name, "") {
+            Ok(()) => {
+                field.clear();
+                *message = None;
+                false
+            }
+            Err(e) => {
+                *message = Some(format!("Couldn't remove the key: {e:#}"));
+                false
+            }
+        },
+        Some("restore") => match library.restore_builtin_api_key(key_name) {
+            Ok(()) => {
+                field.clear();
+                *message = None;
+                false
+            }
+            Err(e) => {
+                *message = Some(format!("Couldn't restore the built-in key: {e:#}"));
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Right-aligned compact progress bar with status text above it.
+fn progress_bar(ui: &Ui, p: &Palette, right: f32, cy: f32, width: f32, frac: f32, label: &str) {
+    let bar = Rect::from_min_size(pos2(right - width, cy + 4.0), vec2(width, 6.0));
+    ui.painter().rect_filled(bar, 3.0, p.fill);
+    ui.painter().rect_filled(
+        Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), 6.0)),
+        3.0,
+        p.accent,
+    );
+    ui.painter().text(pos2(right, cy - 8.0), Align2::RIGHT_CENTER, label, text::SMALL.font(), p.ink_2);
+}
+
 /// A group: a 13 pt semibold title, then its content 8 pt below; groups are 24 pt apart.
-/// A path with the home folder as `~`.
-fn tilde(path: &std::path::Path) -> String {
-    let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
-    let path = path.to_string_lossy().into_owned();
-    if !home.is_empty() && path.starts_with(&home) { format!("~{}", &path[home.len()..]) } else { path }
-}
-
-/// A note's first line, for a one-line row.
-fn first_line(body: &str) -> &str {
-    body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
-}
-
 fn group_title(ui: &mut Ui, p: &Palette, title: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, title, text::UI_STRONG.font(), p.ink);
@@ -1692,6 +1590,8 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mu
     typo.red_letters = red;
     ui.add_space(24.0);
 
+
+
     // Footer: the fonts' licence, and a reset.
     let (r, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
     ui.painter().text(
@@ -1705,8 +1605,508 @@ fn reading(ui: &mut Ui, library: &Library, settings: &mut Settings, actions: &mu
     let w = widgets::secondary_button_width(ui, label);
     let b = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, 32.0));
     if widgets::secondary_button(ui, p, b, label, ui.scope_id().with("reset")).clicked() {
-        *typo = Typography::default();
+        settings.typo = Typography::default();
     }
+}
+
+
+/// Dedicated Settings › Present tab: audio source, pre-flight mic/system check, live speech
+/// projection controls, local ONNX speech models, and semantic paraphrase engine.
+fn presentation(ui: &mut Ui, library: &Library, settings: &mut Settings, stt: &mut SttController) {
+    let p = settings.theme.palette();
+    let ctx = ui.ctx().clone();
+    let data_dir = library.data_dir().to_path_buf();
+
+    if stt.download.is_some() || stt.semantic.is_busy() || stt.is_testing_audio() || stt.is_active() || stt.is_recording() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    }
+
+    // Actionable OS Permission / Audio Error Banner (when mic or system-audio capture failed).
+    if let crate::stt::engine::SttStatus::Error(msg) = stt.status.clone() {
+        let width = ui.available_width();
+        let (card, _) = ui.allocate_exact_size(vec2(width, 64.0), Sense::hover());
+        ui.painter().rect_filled(card, 12.0, p.accent_soft);
+        ui.painter().rect_stroke(card, 12.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+        let right = card.right() - 14.0;
+        let cy = card.center().y;
+        let (dis_r, dis_resp) = Button::new(Kind::Ghost, "Dismiss")
+            .small()
+            .show_right(ui, p, right, cy, ui.scope_id().with("stt-err-dismiss"));
+        let (sys_r, sys_resp) = Button::new(Kind::Primary, "Open System Settings")
+            .small()
+            .show_right(ui, p, dis_r.left() - 6.0, cy, ui.scope_id().with("stt-err-privacy"));
+        let text_w = (sys_r.left() - card.left() - 28.0).max(80.0);
+        ui.painter().text(
+            pos2(card.left() + 16.0, cy - 10.0),
+            Align2::LEFT_CENTER,
+            "Audio input permission or device issue",
+            theme::ui_semibold(13.0),
+            p.ink,
+        );
+        let err_line = crate::pages::elide(ui.painter(), &msg, &text::SMALL.font(), text_w);
+        ui.painter().text(
+            pos2(card.left() + 16.0, cy + 10.0),
+            Align2::LEFT_CENTER,
+            err_line,
+            text::SMALL.font(),
+            p.ink_2,
+        );
+        if sys_resp.clicked() {
+            crate::stt::open_os_audio_privacy_settings(settings.stt_source_mode, &msg);
+        } else if dis_resp.clicked() {
+            stt.status = crate::stt::engine::SttStatus::Idle;
+        }
+        ui.add_space(16.0);
+    }
+
+    group_title(ui, p, "Presentation & Live Speech");
+    let devices: Vec<String> = stt.input_devices().to_vec();
+    let mut refresh_devices = false;
+    let mut toggle_audio_test = false;
+    let mut audio_cfg_changed = false;
+    let is_testing = stt.is_testing_audio();
+    let is_live = stt.is_active() || stt.is_recording();
+    let level = (stt.level() * 3.5).clamp(0.0, 1.0);
+
+    rows_card(ui, p, &[56.0, 48.0, 52.0, 56.0, 56.0, 56.0, 56.0, 56.0, 52.0], |ui, i, r| {
+        let right = r.right() - 16.0;
+        let cy = r.center().y;
+        match i {
+            0 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Audio source",
+                    Some(settings.stt_source_mode.description()),
+                );
+                let field_w = 260.0;
+                let field = Rect::from_min_size(pos2(right - field_w, cy - 16.0), vec2(field_w, 32.0));
+                let resp = widgets::select_field(
+                    ui,
+                    p,
+                    field,
+                    settings.stt_source_mode.label(),
+                    None,
+                    ui.scope_id().with("stt-source-mode"),
+                );
+                crate::menu::popup(&resp, p).show(|ui| {
+                    ui.set_min_width(290.0);
+                    for mode in AudioSourceMode::ALL {
+                        let on = settings.stt_source_mode == mode;
+                        if ui.selectable_label(on, mode.label()).clicked() && !on {
+                            settings.stt_source_mode = mode;
+                            audio_cfg_changed = true;
+                        }
+                    }
+                });
+            }
+            1 => {
+                row_label(ui, p, r, "Microphone", Some("Used for Mic and Call Mode (System Audio + Mic)"));
+                let (ref_r, ref_resp) = Button::new(Kind::Ghost, "Refresh").small().show_right(
+                    ui,
+                    p,
+                    right,
+                    cy,
+                    ui.scope_id().with("stt-refresh-mic"),
+                );
+                if ref_resp.clicked() {
+                    refresh_devices = true;
+                }
+                let field_w = 220.0;
+                let field = Rect::from_min_size(pos2(ref_r.left() - 8.0 - field_w, cy - 16.0), vec2(field_w, 32.0));
+                let current_label = settings.stt_device.as_deref().unwrap_or("System Default");
+                let resp = widgets::select_field(
+                    ui,
+                    p,
+                    field,
+                    current_label,
+                    None,
+                    ui.scope_id().with("stt-mic-select"),
+                );
+                crate::menu::popup(&resp, p).show(|ui| {
+                    ui.set_min_width(240.0);
+                    if ui.selectable_label(settings.stt_device.is_none(), "System Default").clicked()
+                        && settings.stt_device.is_some()
+                    {
+                        settings.stt_device = None;
+                        audio_cfg_changed = true;
+                    }
+                    for dev in &devices {
+                        let on = settings.stt_device.as_deref() == Some(dev.as_str());
+                        if ui.selectable_label(on, dev).clicked() && !on {
+                            settings.stt_device = Some(dev.clone());
+                            audio_cfg_changed = true;
+                        }
+                    }
+                });
+            }
+            2 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Audio level check",
+                    Some(if is_live {
+                        "Live audio stream active"
+                    } else if is_testing {
+                        "Speak or play audio to verify your input level before going live"
+                    } else {
+                        "Verify microphone or system audio permissions before a service"
+                    }),
+                );
+                let meter_right = if is_live {
+                    let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Live");
+                    widgets::badge(ui.painter(), p, right - w, cy, widgets::BadgeKind::Success, "Live");
+                    right - w - 12.0
+                } else {
+                    let (btn_r, btn_resp) = Button::new(
+                        if is_testing { Kind::Primary } else { Kind::Secondary },
+                        if is_testing { "Stop Test" } else { "Test Audio" },
+                    )
+                    .small()
+                    .show_right(ui, p, right, cy, ui.scope_id().with("stt-audio-test"));
+                    if btn_resp.clicked() {
+                        toggle_audio_test = true;
+                    }
+                    btn_r.left() - 12.0
+                };
+                let bar_w = 110.0;
+                let bar = Rect::from_min_size(pos2(meter_right - bar_w, cy - 4.0), vec2(bar_w, 8.0));
+                ui.painter().rect_filled(bar, 4.0, p.fill);
+                if level > 0.01 {
+                    let fill_color = if level > 0.85 {
+                        Color32::from_rgb(0xD9, 0x4E, 0x43)
+                    } else {
+                        p.accent
+                    };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar.min, vec2(bar.width() * level, 8.0)),
+                        4.0,
+                        fill_color,
+                    );
+                }
+            }
+            3 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-jump on spoken reference",
+                    Some("Jump immediately when a verse is announced; off shows 1-click confirmation"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("stt-auto-jump"),
+                    &mut settings.stt_auto_jump,
+                );
+            }
+            4 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-advance while reading",
+                    Some("Advance seamlessly when the speaker finishes a verse or starts the faded preview"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("stt-auto-advance"),
+                    &mut settings.stt_auto_advance,
+                );
+            }
+            5 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-project strong paraphrases",
+                    Some("Off by default — paraphrases always appear in Live & Verify for 1-click projection"),
+                );
+                let mut auto_para = settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
+                if widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("stt-paraphrase-auto"),
+                    &mut auto_para,
+                )
+                .clicked()
+                {
+                    settings.stt_paraphrase_mode = if auto_para {
+                        ParaphraseMode::AutoSmart
+                    } else {
+                        ParaphraseMode::ConfirmOnly
+                    };
+                }
+            }
+            6 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Open Operator Desk + Projector Window",
+                    Some("Recommended — keeps controls & live transcript on your screen and pure verses on the projector"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("presenter-dual-window"),
+                    &mut settings.presenter_projector_mode,
+                );
+            }
+            7 => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Auto-run clean transcript",
+                    Some("Automatically run offline speech transcription when a recording stops"),
+                );
+                widgets::toggle(
+                    ui,
+                    p,
+                    pos2(right, cy),
+                    ui.scope_id().with("sermon-auto-clean"),
+                    &mut settings.sermon_auto_clean_transcribe,
+                );
+            }
+            _ => {
+                row_label(
+                    ui,
+                    p,
+                    r,
+                    "Sermon recordings",
+                    Some("Crash-safe 48 kHz WAV parts + .md, .txt, and .srt transcripts (6h+ ready)"),
+                );
+                let (_, open_resp) = Button::new(Kind::Secondary, crate::platform::SHOW_IN_FILE_BROWSER)
+                    .small()
+                    .show_right(ui, p, right, cy, ui.scope_id().with("stt-open-sermons"));
+                if open_resp.clicked() {
+                    let dir = crate::sermon::sermons_root(&data_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    crate::app::reveal(&dir);
+                }
+            }
+        }
+    });
+    if refresh_devices {
+        stt.refresh_devices();
+    }
+    if toggle_audio_test {
+        if stt.is_testing_audio() {
+            stt.stop_audio_test();
+        } else {
+            stt.start_audio_test(settings.stt_source_mode, settings.stt_device.as_deref());
+        }
+    } else if audio_cfg_changed && stt.is_testing_audio() {
+        stt.start_audio_test(settings.stt_source_mode, settings.stt_device.as_deref());
+    }
+    ui.add_space(16.0);
+
+    group_title(ui, p, "Local Speech Models (Offline)");
+    let hw_rec = crate::stt::hardware::recommendation();
+    {
+        let width = ui.available_width();
+        let (banner, _) = ui.allocate_exact_size(vec2(width, 46.0), Sense::hover());
+        ui.painter().rect_filled(banner, 10.0, p.accent_soft);
+        ui.painter().rect_stroke(banner, 10.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        let headline = format!(
+            "Recommended for your computer ({}): {} ({})",
+            hw_rec.computer_summary,
+            hw_rec.model.tier_label(),
+            hw_rec.model.short_label()
+        );
+        ui.painter().text(
+            pos2(banner.left() + 14.0, banner.top() + 14.0),
+            Align2::LEFT_CENTER,
+            crate::pages::elide(ui.painter(), &headline, &theme::ui_semibold(12.0), (width - 28.0).max(80.0)),
+            theme::ui_semibold(12.0),
+            p.accent,
+        );
+        ui.painter().text(
+            pos2(banner.left() + 14.0, banner.top() + 31.0),
+            Align2::LEFT_CENTER,
+            crate::pages::elide(ui.painter(), &hw_rec.reason, &text::SMALL.font(), (width - 28.0).max(80.0)),
+            text::SMALL.font(),
+            p.ink_2,
+        );
+    }
+    ui.add_space(8.0);
+    let models = SttModelId::ALL;
+    let heights = vec![64.0; models.len()];
+    let mut start_dl: Option<SttModelId> = None;
+    let mut remove_id: Option<SttModelId> = None;
+
+    rows_card(ui, p, &heights, |ui, i, r| {
+        let model = models[i];
+        let is_recommended = model == hw_rec.model;
+        let installed = stt_models::is_installed(&data_dir, model);
+        let selected = settings.stt_model == model;
+        let downloading_this = stt.is_downloading(model);
+        let queued_this = stt.is_queued(model);
+        let right = r.right() - 16.0;
+        let cy = r.center().y;
+
+        let title = if is_recommended {
+            format!("{} — {} · Recommended", model.tier_label(), model.short_label())
+        } else {
+            format!("{} — {}", model.tier_label(), model.short_label())
+        };
+        row_label(ui, p, r, &title, Some(model.description()));
+
+        if downloading_this {
+            if let Some(dl) = &stt.download {
+                progress_bar(ui, p, right, cy, 180.0, dl.fraction().unwrap_or(0.35), &dl.summary());
+            }
+        } else if installed {
+            let (rm_r, rm_resp) = Button::new(Kind::Plain, "Remove").small().show_right(
+                ui,
+                p,
+                right,
+                cy,
+                ui.scope_id().with(("stt-remove", i)),
+            );
+            if rm_resp.clicked() {
+                remove_id = Some(model);
+            }
+            let x = rm_r.left() - 10.0;
+            if selected {
+                let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Active");
+                widgets::badge(ui.painter(), p, x - w, cy, widgets::BadgeKind::Success, "Active");
+            } else {
+                let (_, use_resp) = Button::new(Kind::Secondary, "Use").small().show_right(
+                    ui,
+                    p,
+                    x,
+                    cy,
+                    ui.scope_id().with(("stt-use", i)),
+                );
+                if use_resp.clicked() {
+                    settings.stt_model = model;
+                }
+            }
+        } else if queued_this {
+            let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Accent, "Queued…");
+            widgets::badge(ui.painter(), p, right - w, cy, widgets::BadgeKind::Accent, "Queued…");
+        } else {
+            let dl_label = if stt.has_pending_downloads() {
+                format!("Queue (~{} MB)", model.approx_size_mb())
+            } else {
+                format!("Download (~{} MB)", model.approx_size_mb())
+            };
+            let kind = if is_recommended { Kind::Primary } else { Kind::Secondary };
+            let (_, dl_resp) = Button::new(kind, &dl_label)
+                .small()
+                .show_right(ui, p, right, cy, ui.scope_id().with(("stt-dl", i)));
+            if dl_resp.clicked() {
+                settings.stt_model = model;
+                start_dl = Some(model);
+            }
+        }
+    });
+
+    if let Some(m) = start_dl {
+        let wake_ctx = ctx.clone();
+        stt.start_download(data_dir.clone(), m, move || wake_ctx.request_repaint());
+    }
+    if let Some(m) = remove_id {
+        if stt.is_active() {
+            stt.stop();
+        }
+        let _ = stt_models::remove_model(&data_dir, m);
+        stt.last_download_notice = Some(format!("Removed {} from local cache.", m.label()));
+    }
+
+    ui.add_space(16.0);
+    group_title(ui, p, "Semantic Paraphrase Engine (Offline ONNX)");
+    let mut install_semantic = false;
+    let mut remove_semantic = false;
+    rows_card(ui, p, &[64.0], |ui, _, r| {
+        let right = r.right() - 16.0;
+        let cy = r.center().y;
+        row_label(
+            ui,
+            p,
+            r,
+            "all-MiniLM-L6-v2 (INT8)",
+            Some("~23 MB · Matches paraphrased verses with zero exact keywords, 100% offline"),
+        );
+        match &stt.semantic.status {
+            crate::semantic::SemanticStatus::Downloading { stage, fraction } => {
+                progress_bar(ui, p, right, cy, 190.0, *fraction, stage);
+            }
+            crate::semantic::SemanticStatus::Indexing { done, total } => {
+                let frac = *done as f32 / (*total).max(1) as f32;
+                let lbl = format!("Indexing verses {done} / {total} ({:.0}%)", frac.clamp(0.0, 1.0) * 100.0);
+                progress_bar(ui, p, right, cy, 190.0, frac, &lbl);
+            }
+            crate::semantic::SemanticStatus::Loading => {
+                let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Accent, "Loading…");
+                widgets::badge(ui.painter(), p, right - w, cy, widgets::BadgeKind::Accent, "Loading…");
+            }
+            crate::semantic::SemanticStatus::Ready { verse_count } => {
+                let (rm_r, rm_resp) = Button::new(Kind::Plain, "Remove").small().show_right(
+                    ui,
+                    p,
+                    right,
+                    cy,
+                    ui.scope_id().with("sem-remove"),
+                );
+                if rm_resp.clicked() {
+                    remove_semantic = true;
+                }
+                let badge_txt = format!("Ready · {verse_count} verses");
+                let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, &badge_txt);
+                widgets::badge(ui.painter(), p, rm_r.left() - 10.0 - w, cy, widgets::BadgeKind::Success, &badge_txt);
+            }
+            crate::semantic::SemanticStatus::NotInstalled | crate::semantic::SemanticStatus::Error(_) => {
+                if crate::semantic::is_model_installed(&data_dir) && crate::semantic::is_index_ready(&data_dir) {
+                    let (rm_r, rm_resp) = Button::new(Kind::Plain, "Remove").small().show_right(
+                        ui,
+                        p,
+                        right,
+                        cy,
+                        ui.scope_id().with("sem-remove-cached"),
+                    );
+                    if rm_resp.clicked() {
+                        remove_semantic = true;
+                    }
+                    let w = widgets::badge_width(ui.painter(), widgets::BadgeKind::Success, "Installed");
+                    widgets::badge(ui.painter(), p, rm_r.left() - 10.0 - w, cy, widgets::BadgeKind::Success, "Installed");
+                } else {
+                    let (_, dl_resp) = Button::new(
+                        Kind::Secondary,
+                        &format!("Download (~{} MB)", crate::semantic::SEMANTIC_MODEL_SIZE_MB),
+                    )
+                    .small()
+                    .show_right(ui, p, right, cy, ui.scope_id().with("sem-install"));
+                    if dl_resp.clicked() {
+                        install_semantic = true;
+                    }
+                }
+            }
+        }
+    });
+    if install_semantic {
+        let wake_ctx = ctx.clone();
+        stt.semantic.start_install(data_dir.clone(), move || wake_ctx.request_repaint());
+    }
+    if remove_semantic {
+        stt.semantic.remove(&data_dir);
+    }
+
+    ui.add_space(8.0);
+    let note = stt.last_download_notice.as_deref().unwrap_or(
+        "Audio is transcribed 100% locally on your CPU using ONNX models (never uploaded to the cloud).",
+    );
+    let (nr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    ui.painter().text(pos2(nr.left() + 8.0, nr.center().y), Align2::LEFT_CENTER, note, text::SMALL.font(), p.ink_3);
 }
 
 /// The four theme cards: Light, Sepia, Dark, Match System (`ds-14` theme picker).
@@ -2033,7 +2433,7 @@ fn about(ui: &mut Ui, p: &Palette) {
     centred(
         r.top() + 100.0,
         40.0,
-        "Bible",
+        crate::platform::APP_NAME,
         FontId::new(32.0, theme::family(theme::SERIF_DISPLAY)),
         p.ink,
         -0.015,
@@ -2173,7 +2573,6 @@ pub fn quick_text_settings(ui: &mut Ui, settings: &mut Settings, actions: &mut V
 enum Trailing<'a> {
     Button(Kind, &'a str),
     Badge(&'a str),
-    None,
 }
 
 impl Trailing<'_> {
@@ -2190,7 +2589,6 @@ impl Trailing<'_> {
                 let w = widgets::badge_width(ui.painter(), kind, label);
                 (widgets::badge(ui.painter(), p, right - w, cy, kind, label).left(), false)
             }
-            Trailing::None => (right + 10.0, false),
         }
     }
 }

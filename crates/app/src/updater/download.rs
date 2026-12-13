@@ -128,9 +128,9 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    const EXE: &str = "bible-rs-0.3.0-windows-x64-setup.exe";
-    const EXE_URL: &str = "https://github.com/michaelshimeles/bible/releases/download/v0.3.0/bible-rs-0.3.0-windows-x64-setup.exe";
-    const SUMS_URL: &str = "https://github.com/michaelshimeles/bible/releases/download/v0.3.0/bible-rs-0.3.0-windows-x64-SHA256SUMS.txt";
+    const EXE: &str = "hephzibah-bible-0.3.0-windows-x64-setup.exe";
+    const EXE_URL: &str = "https://github.com/itsmraxel/bible/releases/download/v0.3.0/hephzibah-bible-0.3.0-windows-x64-setup.exe";
+    const SUMS_URL: &str = "https://github.com/itsmraxel/bible/releases/download/v0.3.0/hephzibah-bible-0.3.0-windows-x64-SHA256SUMS.txt";
 
     /// Answers from memory, `chunk` bytes per read, and can break the connection after `fail_at`
     /// bytes of a body.
@@ -252,7 +252,7 @@ mod tests {
     }
 
     fn sums(h: [u8; 32]) -> Vec<u8> {
-        format!("{}  bible-rs-0.3.0-universal.dmg\n{}  {EXE}\n", hex([1; 32]), hex(h)).into_bytes()
+        format!("{}  hephzibah-bible-0.3.0-universal.dmg\n{}  {EXE}\n", hex([1; 32]), hex(h)).into_bytes()
     }
 
     /// A fresh, empty folder for one test.

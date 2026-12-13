@@ -4,9 +4,9 @@
 use std::fmt;
 
 /// Every file of a release is downloaded from here: `<DOWNLOADS>/<tag>/<file name>`.
-pub const DOWNLOADS: &str = "https://github.com/michaelshimeles/bible/releases/download";
+pub const DOWNLOADS: &str = "https://github.com/itsmraxel/bible/releases/download";
 /// The latest published release (drafts and pre-releases never are).
-pub const LATEST: &str = "https://api.github.com/repos/michaelshimeles/bible/releases/latest";
+pub const LATEST: &str = "https://api.github.com/repos/itsmraxel/bible/releases/latest";
 
 /// Larger than any installer or checksum list should be; a bigger one isn't downloaded.
 const MAX_INSTALLER: u64 = 512 * 1024 * 1024;
@@ -139,10 +139,10 @@ pub fn pick(release: &Release, current: &str) -> Result<Option<Update>, Error> {
     let ours = |a: &Asset, max: u64| {
         a.browser_download_url == format!("{DOWNLOADS}/{tag}/{}", a.name) && (1..=max).contains(&a.size)
     };
-    let Some(installer) = find(format!("bible-rs-{v}-windows-x64-setup.exe")) else {
+    let Some(installer) = find(format!("hephzibah-bible-{v}-windows-x64-setup.exe")) else {
         return Err(Error::NoInstaller(v));
     };
-    let sums = find(format!("bible-rs-{v}-windows-x64-SHA256SUMS.txt"));
+    let sums = find(format!("hephzibah-bible-{v}-windows-x64-SHA256SUMS.txt"));
     if !ours(installer, MAX_INSTALLER) || sums.is_some_and(|s| !ours(s, MAX_SUMS)) {
         return Err(Error::Unexpected(v));
     }
@@ -223,27 +223,27 @@ mod tests {
         let r = release(
             "v0.3.0",
             vec![
-                asset("v0.3.0", "bible-rs-0.3.0-universal.dmg", true),
-                asset("v0.3.0", "bible-rs-0.3.0-windows-x64-setup.exe", true),
-                asset("v0.3.0", "bible-rs-0.3.0-windows-x64-SHA256SUMS.txt", true),
+                asset("v0.3.0", "hephzibah-bible-0.3.0-universal.dmg", true),
+                asset("v0.3.0", "hephzibah-bible-0.3.0-windows-x64-setup.exe", true),
+                asset("v0.3.0", "hephzibah-bible-0.3.0-windows-x64-SHA256SUMS.txt", true),
             ],
         );
         assert_eq!(
             pick(&r, "0.2.0"),
             Ok(Some(Update {
                 version: "0.3.0".into(),
-                installer: "bible-rs-0.3.0-windows-x64-setup.exe".into(),
-                url: format!("{DOWNLOADS}/v0.3.0/bible-rs-0.3.0-windows-x64-setup.exe"),
+                installer: "hephzibah-bible-0.3.0-windows-x64-setup.exe".into(),
+                url: format!("{DOWNLOADS}/v0.3.0/hephzibah-bible-0.3.0-windows-x64-setup.exe"),
                 size: 9_000_000,
                 sha256: Some(hash()),
-                sums_url: Some(format!("{DOWNLOADS}/v0.3.0/bible-rs-0.3.0-windows-x64-SHA256SUMS.txt")),
+                sums_url: Some(format!("{DOWNLOADS}/v0.3.0/hephzibah-bible-0.3.0-windows-x64-SHA256SUMS.txt")),
             }))
         );
     }
 
     #[test]
     fn the_same_or_an_older_release_is_no_update() {
-        let r = release("v0.3.0", vec![asset("v0.3.0", "bible-rs-0.3.0-windows-x64-setup.exe", true)]);
+        let r = release("v0.3.0", vec![asset("v0.3.0", "hephzibah-bible-0.3.0-windows-x64-setup.exe", true)]);
         assert_eq!(pick(&r, "0.3.0"), Ok(None));
         assert_eq!(pick(&r, "0.4.1"), Ok(None));
         assert_eq!(pick(&release("latest", vec![]), "0.2.0"), Ok(None));
@@ -251,20 +251,20 @@ mod tests {
 
     #[test]
     fn a_release_without_a_windows_installer_is_never_offered_as_a_web_page() {
-        let mac_only = release("v0.3.0", vec![asset("v0.3.0", "bible-rs-0.3.0-universal.dmg", true)]);
+        let mac_only = release("v0.3.0", vec![asset("v0.3.0", "hephzibah-bible-0.3.0-universal.dmg", true)]);
         assert_eq!(pick(&mac_only, "0.2.0"), Err(Error::NoInstaller("0.3.0".into())));
         // Another version's installer doesn't count.
-        let stale = release("v0.3.0", vec![asset("v0.3.0", "bible-rs-0.2.9-windows-x64-setup.exe", true)]);
+        let stale = release("v0.3.0", vec![asset("v0.3.0", "hephzibah-bible-0.2.9-windows-x64-setup.exe", true)]);
         assert_eq!(pick(&stale, "0.2.0"), Err(Error::NoInstaller("0.3.0".into())));
     }
 
     #[test]
     fn an_installer_from_anywhere_else_is_refused() {
-        let name = "bible-rs-0.3.0-windows-x64-setup.exe";
+        let name = "hephzibah-bible-0.3.0-windows-x64-setup.exe";
         for url in [
-            format!("http://github.com/michaelshimeles/bible/releases/download/v0.3.0/{name}"),
+            format!("http://github.com/itsmraxel/bible/releases/download/v0.3.0/{name}"),
             format!("https://github.com/someone-else/bible-rs/releases/download/v0.3.0/{name}"),
-            format!("https://example.com/michaelshimeles/bible-rs/releases/download/v0.3.0/{name}"),
+            format!("https://example.com/itsmraxel/bible/releases/download/v0.3.0/{name}"),
             format!("{DOWNLOADS}/v0.2.0/{name}"),
             format!("{DOWNLOADS}/v0.3.0/other.exe"),
         ] {
@@ -284,15 +284,15 @@ mod tests {
         // A tag that would make an odd file name.
         let odd = release(
             "v0.3.0-a/b",
-            vec![asset("v0.3.0-a/b", "bible-rs-0.3.0-a/b-windows-x64-setup.exe", true)],
+            vec![asset("v0.3.0-a/b", "hephzibah-bible-0.3.0-a/b-windows-x64-setup.exe", true)],
         );
         assert!(matches!(pick(&odd, "0.2.0"), Err(Error::Unexpected(_))));
     }
 
     #[test]
     fn an_installer_needs_a_checksum_from_github_or_the_release() {
-        let exe = "bible-rs-0.3.0-windows-x64-setup.exe";
-        let sums = "bible-rs-0.3.0-windows-x64-SHA256SUMS.txt";
+        let exe = "hephzibah-bible-0.3.0-windows-x64-setup.exe";
+        let sums = "hephzibah-bible-0.3.0-windows-x64-SHA256SUMS.txt";
         let none = release("v0.3.0", vec![asset("v0.3.0", exe, false)]);
         assert_eq!(pick(&none, "0.2.0"), Err(Error::NoChecksum("0.3.0".into())));
         // GitHub's digest alone, or the checksum list alone, will do.

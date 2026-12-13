@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Hardened-runtime entitlements for Bible. It needs none:
+  Hardened-runtime entitlements for Bible:
   - API keys live in the login Keychain through the legacy SecKeychain API (keyring's
     "keychain" store). That needs no keychain-access-groups entitlement and no provisioning
     profile. Each item's access list names the app's designated requirement (bundle ID and
@@ -10,8 +10,13 @@
   - The app is not sandboxed, so network access and files the user picks need no entitlement.
   - The one framework it loads at run time, Sparkle, is re-signed with the app's team, so
     library validation stays on.
+  - `com.apple.security.device.audio-input`: required for local on-device Speech-to-Text
+    verse detection and live auto-advance in Presentation Mode (`crates/app/src/stt/`).
   Add an entitlement only with a note saying which feature needs it.
 -->
 <plist version="1.0">
-<dict/>
+<dict>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
 </plist>

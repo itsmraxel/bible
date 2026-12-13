@@ -1,8 +1,8 @@
 //! Public-domain translations compiled into the binary (see `LICENSES/` for provenance).
 //!
 //! Only the compressed `.bbl` bytes are embedded; a translation is decoded the first time it is
-//! used (≈10 ms), so startup only pays for the one being read. Without the `bundled` feature (the
-//! web build, which fetches the same files) only the facts about them are here.
+//! used (≈10 ms), so startup only pays for the one being read. Without the `bundled` feature,
+//! only the metadata facts about them are exposed.
 
 #[cfg(feature = "bundled")]
 use anyhow::Result;

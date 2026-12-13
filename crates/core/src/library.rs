@@ -16,10 +16,25 @@ use anyhow::{Context, Result, bail};
 
 use crate::books::ChapterIdx;
 use crate::format;
-use crate::import::Imported;
 use crate::model::{Origin, Translation, TranslationMeta};
 use crate::online::{self, ChapterState, DiskCache, OnlineConfig, OnlineTranslation, ProviderKind};
 use crate::secrets::SecretStore;
+
+/// Turns a display abbreviation or title into a URL/file-safe lowercase slug.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
 
 pub enum EntryKind {
     Bundled(&'static [u8]),
@@ -103,8 +118,7 @@ pub struct Library {
     keys: Arc<KeyCache>,
     cache: Option<Arc<DiskCache>>,
     notify: Notify,
-    device_id: String,
-    pub api_bible_base: String,
+    pub youversion_base: String,
 }
 
 impl Library {
@@ -116,8 +130,7 @@ impl Library {
             keys: Arc::new(KeyCache::default()),
             cache: None,
             notify,
-            device_id: String::new(),
-            api_bible_base: online::apibible::DEFAULT_BASE.into(),
+            youversion_base: online::youversion::DEFAULT_BASE.into(),
         };
         #[cfg(feature = "bundled")]
         for (_, bytes) in crate::bundled::BUNDLED {
@@ -129,7 +142,7 @@ impl Library {
                 }));
             }
         }
-        if let Ok(dir) = std::fs::read_dir(crate::import::imports_dir(data_dir)) {
+        if let Ok(dir) = std::fs::read_dir(data_dir.join("translations")) {
             let mut paths: Vec<PathBuf> = dir
                 .flatten()
                 .map(|e| e.path())
@@ -228,30 +241,6 @@ impl Library {
         }
     }
 
-    /// Saves an imported translation into the data directory and registers it.
-    pub fn install(&mut self, imported: Imported) -> Result<String> {
-        let mut t = imported.translation;
-        let base = if t.meta.id.is_empty() { "imported".to_string() } else { t.meta.id.clone() };
-        let mut id = base.clone();
-        let mut n = 2;
-        while self.contains(&id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
-        t.meta.id = id.clone();
-        let dir = crate::import::imports_dir(&self.data_dir);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{id}.bbl"));
-        let tmp = path.with_extension("bbl.tmp");
-        std::fs::write(&tmp, format::encode(&t, 9)?)?;
-        std::fs::rename(&tmp, &path)?;
-        let meta = t.meta.clone();
-        let entry = Entry { meta, kind: EntryKind::Imported(path), local: OnceLock::new() };
-        let _ = entry.local.set(Ok(Arc::new(t)));
-        self.entries.push(Arc::new(entry));
-        Ok(id)
-    }
-
     /// Removes an imported or online translation (bundled ones cannot be removed).
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let Some(pos) = self.entries.iter().position(|e| e.meta.id == id) else {
@@ -280,10 +269,9 @@ impl Library {
     }
 
     pub fn online_configs(&self) -> Vec<OnlineConfig> {
-        std::fs::read(self.online_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Ok(bytes) = std::fs::read(self.online_path()) else { return Vec::new() };
+        let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else { return Vec::new() };
+        items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
     }
 
     fn save_online_configs(&self, cfgs: &[OnlineConfig]) -> Result<()> {
@@ -319,29 +307,10 @@ impl Library {
 
     fn attach_online(&mut self, cfg: OnlineConfig) {
         self.ensure_cache();
-        if self.device_id.is_empty() {
-            let p = self.data_dir.join("device-id");
-            self.device_id = std::fs::read_to_string(&p)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.len() >= 16)
-                .unwrap_or_else(|| {
-                    let id = online::random_id();
-                    let _ = std::fs::create_dir_all(&self.data_dir);
-                    let _ = std::fs::write(&p, &id);
-                    id
-                });
-        }
         let source: Arc<dyn online::Source> = match &cfg.provider {
-            ProviderKind::Esv => Arc::new(online::esv::Esv::default()),
-            ProviderKind::ApiBible { bible_id } => Arc::new(online::apibible::ApiBible::with_base(
-                &self.api_bible_base,
-                online::apibible::FUMS_BASE,
-                bible_id,
-                &self.device_id,
-            )),
-            ProviderKind::Nlt => Arc::new(online::nlt::Nlt::new(Some(self.data_dir.join("nlt-requests")))),
-            ProviderKind::Net => Arc::new(online::net::Net::default()),
+            ProviderKind::YouVersion { bible_id } => {
+                Arc::new(online::youversion::YouVersion::with_base(&self.youversion_base, *bible_id))
+            }
         };
         let name = cfg.provider.secret_name();
         let keys = self.keys.clone();
@@ -377,11 +346,25 @@ impl Library {
         map.entry(name).or_insert_with(|| self.secrets.get(name)).clone()
     }
 
-    /// Stores (or with an empty value, removes) an API key in the keychain.
+    /// Reports whether an API key is a user override, a build-time bundled default, disabled, or missing.
+    pub fn api_key_source(&self, name: &'static str) -> crate::secrets::ApiKeySource {
+        self.secrets.source(name)
+    }
+
+    /// Stores a custom API key (or with an empty value, removes/disables even a build-time bundled key).
     pub fn set_api_key(&self, name: &'static str, value: &str) -> Result<()> {
         self.secrets.put(name, value)?;
         let v = value.trim();
         self.keys.values.lock().unwrap().insert(name, (!v.is_empty()).then(|| v.to_string()));
+        (self.notify)();
+        Ok(())
+    }
+
+    /// Removes any user override or disabled marker so the build-time bundled key (if any) applies again.
+    pub fn restore_builtin_api_key(&self, name: &'static str) -> Result<()> {
+        self.secrets.restore_builtin(name)?;
+        let effective = self.secrets.get(name);
+        self.keys.values.lock().unwrap().insert(name, effective);
         (self.notify)();
         Ok(())
     }
@@ -408,13 +391,10 @@ fn read_meta_file(p: &Path) -> Option<TranslationMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::books::{BookId, VerseRef};
-    use crate::import::{Format, Imported};
-    use crate::model::TranslationBuilder;
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "bible-rs-lib-{}-{:?}",
+            "hephzibah-lib-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -422,63 +402,29 @@ mod tests {
         d
     }
 
-    fn imported(abbrev: &str) -> Imported {
-        let meta = TranslationMeta {
-            id: abbrev.to_lowercase(),
-            abbrev: abbrev.into(),
-            name: format!("{abbrev} test"),
-            origin: Origin::Imported { format: "USFM".into(), file_name: "x".into() },
-            ..Default::default()
-        };
-        let mut b = TranslationBuilder::new(meta);
-        b.begin_book(BookId(42));
-        b.begin_chapter(3);
-        b.begin_verse(16, 16);
-        b.text("Imported text.");
-        Imported { translation: b.finish(), format: Format::Usfm, warnings: vec![], skipped_books: vec![] }
-    }
-
     #[test]
-    fn bundled_imported_and_removal() {
+    fn bundled_present_and_online_config_persists_without_keys() {
         let dir = tmp();
         let mut lib = Library::open(&dir, Arc::new(|| {}));
         assert!(lib.contains("kjv") && lib.contains("web") && lib.contains("bsb"));
         assert!(lib.remove("kjv").is_err());
-        let id = lib.install(imported("KJV")).unwrap();
-        assert_eq!(id, "kjv-2", "ids never collide with bundled translations");
-        let jn3 = ChapterIdx::new(BookId(42), 3).unwrap();
-        assert!(matches!(lib.chapter(&id, jn3), Chapter::Ready(_)));
-        assert!(matches!(lib.chapter(&id, ChapterIdx(0)), Chapter::Missing));
-        // Reopening finds the import on disk.
-        let lib2 = Library::open(&dir, Arc::new(|| {}));
-        let t = lib2.load(&id).unwrap();
-        assert_eq!(t.find(VerseRef::new(BookId(42), 3, 16)).unwrap().text, "Imported text.");
-        assert!(matches!(t.meta.origin, Origin::Imported { .. }));
-        lib.remove(&id).unwrap();
-        assert!(!Library::open(&dir, Arc::new(|| {})).contains(&id));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn online_config_persists_without_keys() {
-        let dir = tmp();
-        let mut lib = Library::open(&dir, Arc::new(|| {}));
         let cfg = OnlineConfig {
-            id: "esv".into(),
-            abbrev: "ESV".into(),
-            name: "English Standard Version".into(),
-            provider: ProviderKind::Esv,
-            copyright: online::esv::COPYRIGHT.into(),
+            id: "yv-niv".into(),
+            abbrev: "NIV".into(),
+            name: "New International Version".into(),
+            provider: ProviderKind::YouVersion { bible_id: 111 },
+            copyright: "NIV Notice".into(),
         };
         lib.add_online(cfg.clone()).unwrap();
         assert!(lib.add_online(cfg).is_err());
         let c = ChapterIdx(0);
-        assert!(matches!(lib.chapter("esv", c), Chapter::NoKey));
+        assert!(matches!(lib.chapter("yv-niv", c), Chapter::NoKey));
         let saved = std::fs::read_to_string(dir.join("online.json")).unwrap();
-        assert!(saved.contains("\"esv\"") && !saved.to_lowercase().contains("key\":"));
+        assert!(saved.contains("\"yv-niv\"") && !saved.to_lowercase().contains("key\":"));
         let lib2 = Library::open(&dir, Arc::new(|| {}));
-        assert!(lib2.get("esv").unwrap().online().is_some());
-        lib.remove("esv").unwrap();
+        assert!(lib2.get("yv-niv").unwrap().online().is_some());
+        lib.remove("yv-niv").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

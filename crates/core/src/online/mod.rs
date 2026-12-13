@@ -1,25 +1,9 @@
-//! Optional online translations fetched from publishers' own APIs.
+//! Online translations fetched on demand from YouVersion Platform (1,200+ languages).
 //!
-//! Licensed translations (ESV, NLT, NASB, LSB, …) are never bundled. Instead chapters are fetched
-//! on demand by a background worker from an API the publisher provides, shown with the
-//! publisher's attribution, and cached locally only as far as each API's terms allow:
-//!
-//! * **ESV API** (user's free key): at most 500 verses stored and never more than half of any
-//!   book; at most 60 requests a minute (we space requests ≥ 1 s apart).
-//! * **NLT API** (no key needed; an optional free key raises the limits): at most 500 verses
-//!   stored and never a complete book; 50 verses a request and 500 requests a day without a key,
-//!   500 and 5,000 with one; requests ≥ 1 s apart.
-//! * **NET Bible API** (bible.org, no key): the NET's terms set no storage limit; requests ≥ 1 s
-//!   apart.
-//! * **API.Bible** (user's key): fewer than 500 consecutive verses cached, refreshed within 14
-//!   days, and every displayed chapter reported through FUMS (Fair Use Management System).
-//!
-//! The memory cache obeys the same verse limits as the disk cache.
+//! Chapters are fetched on demand by a background worker, shown with the publisher's attribution,
+//! and cached locally within the provider's terms.
 
-pub mod apibible;
-pub mod esv;
-pub mod net;
-pub mod nlt;
+pub mod youversion;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -27,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -48,49 +32,24 @@ pub struct OnlineConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderKind {
-    Esv,
-    ApiBible { bible_id: String },
-    Nlt,
-    Net,
+    YouVersion { bible_id: u32 },
 }
 
 impl ProviderKind {
     pub fn secret_name(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "esv-api-key",
-            ProviderKind::ApiBible { .. } => "api-bible-key",
-            ProviderKind::Nlt => "nlt-api-key",
-            ProviderKind::Net => "net-api-key",
-        }
+        "youversion-api-key"
     }
 
-    /// The server chapters come from, as shown to the reader.
     pub fn host(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "api.esv.org",
-            ProviderKind::ApiBible { .. } => "api.scripture.api.bible",
-            ProviderKind::Nlt => "api.nlt.to",
-            ProviderKind::Net => "labs.bible.org",
-        }
+        "api.youversion.com"
     }
 
     pub fn label(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "ESV API (Crossway)",
-            ProviderKind::ApiBible { .. } => "API.Bible",
-            ProviderKind::Nlt => "NLT API (Tyndale)",
-            ProviderKind::Net => "NET Bible API (bible.org)",
-        }
+        "YouVersion Platform"
     }
 
-    /// The site the attribution under the text links to, as each provider's terms ask.
     pub fn website(&self) -> &'static str {
-        match self {
-            ProviderKind::Esv => "https://www.esv.org",
-            ProviderKind::ApiBible { .. } => "https://api.bible",
-            ProviderKind::Nlt => "https://www.newlivingtranslation.com",
-            ProviderKind::Net => "http://netbible.org",
-        }
+        youversion::WEBSITE
     }
 }
 
@@ -191,17 +150,9 @@ impl OnlineTranslation {
             copyright: config.copyright.clone(),
             source: config.provider.label().into(),
             origin: Origin::Online {
-                provider: match &config.provider {
-                    ProviderKind::Esv => "esv".into(),
-                    ProviderKind::ApiBible { .. } => "api.bible".into(),
-                    ProviderKind::Nlt => "nlt".into(),
-                    ProviderKind::Net => "net".into(),
-                },
+                provider: "youversion".into(),
                 remote_id: match &config.provider {
-                    ProviderKind::Esv => "ESV".into(),
-                    ProviderKind::ApiBible { bible_id } => bible_id.clone(),
-                    ProviderKind::Nlt => "NLT".into(),
-                    ProviderKind::Net => "NET".into(),
+                    ProviderKind::YouVersion { bible_id } => bible_id.to_string(),
                 },
             },
             books: Vec::new(),
@@ -219,6 +170,7 @@ impl OnlineTranslation {
         let (tx, rx) = channel();
         let worker = Worker {
             id: config.id.clone(),
+            meta: meta.clone(),
             source: source.clone(),
             shared: shared.clone(),
             cache,
@@ -238,16 +190,9 @@ impl OnlineTranslation {
         s.copyright.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| self.config.copyright.clone())
     }
 
-    /// The attribution shown under each chapter: the copyright notice, and for API.Bible the
-    /// citation its free plan asks for.
+    /// The attribution shown under each chapter.
     pub fn notice(&self) -> String {
-        let copyright = self.copyright();
-        match self.config.provider {
-            ProviderKind::ApiBible { .. } => {
-                format!("{copyright} Provided by API.Bible (api.bible).").trim().to_string()
-            }
-            _ => copyright,
-        }
+        self.copyright()
     }
 
     pub fn has_key(&self) -> bool {
@@ -319,6 +264,7 @@ pub fn is_offline(message: &str) -> bool {
 
 struct Worker {
     id: String,
+    meta: TranslationMeta,
     source: Arc<dyn Source>,
     shared: Arc<Mutex<Shared>>,
     cache: Option<Arc<DiskCache>>,
@@ -327,13 +273,45 @@ struct Worker {
 }
 
 impl Worker {
+    /// Stamps the online translation's authoritative identity/attribution metadata onto a fetched or
+    /// cached chapter while preserving per-chapter structural flags (`red_letters`, `paragraphs`,
+    /// `headings`, `books`).
+    fn apply_meta(&self, chapter: &mut Translation, copyright: Option<&str>) {
+        chapter.meta.id = self.meta.id.clone();
+        chapter.meta.abbrev = self.meta.abbrev.clone();
+        chapter.meta.name = self.meta.name.clone();
+        if chapter.meta.language.is_empty() {
+            chapter.meta.language = self.meta.language.clone();
+        }
+        chapter.meta.license = self.meta.license.clone();
+        chapter.meta.source = self.meta.source.clone();
+        chapter.meta.origin = self.meta.origin.clone();
+        if let Some(cr) = copyright.filter(|c| !c.is_empty()) {
+            chapter.meta.copyright = cr.to_string();
+        } else if chapter.meta.copyright.is_empty() {
+            chapter.meta.copyright = self.meta.copyright.clone();
+        }
+    }
+
     fn run(self, rx: Receiver<ChapterIdx>) {
         let policy = self.source.policy();
         let mut last: Option<Instant> = None;
         while let Ok(c) = rx.recv() {
             // Disk cache first (no request needed).
-            if let Some(hit) = self.cache.as_ref().and_then(|d| d.get(&self.id, c, policy).ok().flatten()) {
-                self.store(c, Arc::new(hit.0), hit.1, policy);
+            if let Some((mut chapter, fums)) =
+                self.cache.as_ref().and_then(|d| d.get(&self.id, c, policy).ok().flatten())
+            {
+                // Restore only a provider notice already stored on the cached chapter before
+                // `apply_meta` fills in the configured fallback, so a legacy chapter with no
+                // stored copyright cannot pin the fallback ahead of a later provider notice.
+                if !chapter.meta.copyright.is_empty() {
+                    let mut s = self.shared.lock().unwrap();
+                    if s.copyright.as_deref().is_none_or(str::is_empty) {
+                        s.copyright = Some(chapter.meta.copyright.clone());
+                    }
+                }
+                self.apply_meta(&mut chapter, None);
+                self.store(c, Arc::new(chapter), fums, policy);
                 continue;
             }
             if let Some(t) = last {
@@ -347,7 +325,8 @@ impl Worker {
                 continue;
             }
             match self.source.fetch(key.as_deref().unwrap_or(""), c) {
-                Ok(f) => {
+                Ok(mut f) => {
+                    self.apply_meta(&mut f.chapter, f.copyright.as_deref());
                     if let Some(cache) = &self.cache {
                         let _ = cache.put(&self.id, c, &f.chapter, f.fums_token.as_deref(), policy);
                     }
@@ -597,23 +576,6 @@ fn read_count(p: &Path) -> Option<(i64, u32)> {
     Some((day.parse().ok()?, n.parse().ok()?))
 }
 
-/// Reads a response body as text, turning HTTP errors into readable messages.
-pub(crate) fn read_body(
-    resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    what: &str,
-) -> Result<String> {
-    let mut resp = resp.with_context(|| format!("{what}: network error"))?;
-    let status = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().unwrap_or_default();
-    match status {
-        200..=299 => Ok(body),
-        401 | 403 => anyhow::bail!("{what}: the API key was rejected (HTTP {status})"),
-        404 => anyhow::bail!("{what}: not found (HTTP 404)"),
-        429 => anyhow::bail!("{what}: rate limit reached; try again later (HTTP 429)"),
-        _ => anyhow::bail!("{what}: HTTP {status}: {}", body.chars().take(200).collect::<String>()),
-    }
-}
-
 /// Random anonymous identifier (FUMS device/session ids).
 pub fn random_id() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -759,5 +721,147 @@ pub(crate) mod tests {
     fn random_ids_differ() {
         assert_ne!(random_id(), random_id());
         assert_eq!(random_id().len(), 32);
+    }
+
+    #[test]
+    fn online_worker_stamps_meta_on_fresh_fetches_and_legacy_disk_cache() {
+        use crate::model::Style;
+
+        struct StubSource {
+            policy: CachePolicy,
+            red_letters: bool,
+        }
+        impl Source for StubSource {
+            fn policy(&self) -> CachePolicy {
+                self.policy
+            }
+            fn needs_key(&self) -> bool {
+                false
+            }
+            fn fetch(&self, _key: &str, c: ChapterIdx) -> Result<FetchedChapter> {
+                let mut b = TranslationBuilder::new(TranslationMeta::default());
+                b.begin_book(c.book());
+                b.begin_chapter(c.chapter() as u32);
+                b.begin_verse(1, 1);
+                if self.red_letters {
+                    b.push_style(Style::WordsOfJesus);
+                    b.text("Spoken words");
+                    b.pop_style(Style::WordsOfJesus);
+                } else {
+                    b.text("Plain verse");
+                }
+                Ok(FetchedChapter {
+                    chapter: b.finish(),
+                    copyright: Some("Provider Notice".into()),
+                    fums_token: None,
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bible-rs-online-meta-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(DiskCache::open(&dir.join("cache.sqlite")).unwrap());
+        let pol = policy(500, BookShare::Any);
+        let mat1 = ChapterIdx::new(BookId(39), 1).unwrap();
+        let mat2 = ChapterIdx::new(BookId(39), 2).unwrap();
+
+        // Simulate a legacy cache entry stored before metadata stamping (empty abbrev/name, with red letters).
+        let mut legacy_builder = TranslationBuilder::new(TranslationMeta::default());
+        legacy_builder.begin_book(mat2.book());
+        legacy_builder.begin_chapter(mat2.chapter() as u32);
+        legacy_builder.begin_verse(1, 1);
+        legacy_builder.push_style(Style::WordsOfJesus);
+        legacy_builder.text("Legacy cached red-letter text");
+        legacy_builder.pop_style(Style::WordsOfJesus);
+        let legacy = legacy_builder.finish();
+        assert!(legacy.meta.abbrev.is_empty());
+        assert!(legacy.meta.red_letters);
+        cache.put("nlt", mat2, &legacy, None, pol).unwrap();
+
+        let (tx, rx) = channel();
+        let notify: NotifyFn = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let cfg = OnlineConfig {
+            id: "nlt".into(),
+            abbrev: "NLT".into(),
+            name: "New Living Translation".into(),
+            provider: ProviderKind::YouVersion { bible_id: 116 },
+            copyright: "Default NLT Notice".into(),
+        };
+        let ot = OnlineTranslation::new(
+            cfg,
+            Arc::new(StubSource { policy: pol, red_letters: true }),
+            Some(cache),
+            Arc::new(|| None),
+            notify,
+        );
+
+        let wait = |ch: ChapterIdx| -> Arc<Translation> {
+            for _ in 0..50 {
+                if let ChapterState::Ready(t) = ot.chapter(ch) {
+                    return t;
+                }
+                let _ = rx.recv_timeout(Duration::from_millis(100));
+            }
+            panic!("timed out waiting for chapter {ch:?}");
+        };
+
+        // 1. Fresh fetch receives full identity + provider copyright while keeping red_letters.
+        let fetched = wait(mat1);
+        assert_eq!(fetched.meta.id, "nlt");
+        assert_eq!(fetched.meta.abbrev, "NLT");
+        assert_eq!(fetched.meta.name, "New Living Translation");
+        assert_eq!(fetched.meta.copyright, "Provider Notice");
+        assert!(fetched.meta.red_letters);
+
+        // 2. Pre-existing disk cache hit with empty abbrev is hydrated on load without wiping cache.
+        let cached = wait(mat2);
+        assert_eq!(cached.meta.id, "nlt");
+        assert_eq!(cached.meta.abbrev, "NLT");
+        assert_eq!(cached.meta.name, "New Living Translation");
+        assert_eq!(cached.meta.copyright, "Default NLT Notice");
+        assert!(cached.meta.red_letters);
+
+        // 3. On a fresh session, loading the legacy chapter (no stored copyright) FIRST must NOT
+        //    pin the configured fallback into `Shared.copyright` ahead of a cached chapter with
+        //    the provider's notice.
+        let (tx2, rx2) = channel();
+        let notify2: NotifyFn = Arc::new(move || {
+            let _ = tx2.send(());
+        });
+        let cache2 = Arc::new(DiskCache::open(&dir.join("cache.sqlite")).unwrap());
+        let ot2 = OnlineTranslation::new(
+            OnlineConfig {
+                id: "nlt".into(),
+                abbrev: "NLT".into(),
+                name: "New Living Translation".into(),
+                provider: ProviderKind::YouVersion { bible_id: 116 },
+                copyright: "Default NLT Notice".into(),
+            },
+            Arc::new(StubSource { policy: pol, red_letters: true }),
+            Some(cache2),
+            Arc::new(|| None),
+            notify2,
+        );
+        let wait2 = |ch: ChapterIdx| -> Arc<Translation> {
+            for _ in 0..50 {
+                if let ChapterState::Ready(t) = ot2.chapter(ch) {
+                    return t;
+                }
+                let _ = rx2.recv_timeout(Duration::from_millis(100));
+            }
+            panic!("timed out waiting for chapter {ch:?}");
+        };
+        let _legacy_again = wait2(mat2);
+        assert_eq!(ot2.copyright(), "Default NLT Notice");
+        let _provider_cached = wait2(mat1);
+        assert_eq!(ot2.copyright(), "Provider Notice");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

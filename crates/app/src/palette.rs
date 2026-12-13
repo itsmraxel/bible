@@ -74,6 +74,8 @@ impl Item {
 
 fn command_list(settings: &Settings) -> Vec<(&'static str, IconFn, Vec<&'static str>, Action)> {
     vec![
+        ("Presentation mode", icons::expand, vec!["F5"], Action::TogglePresenter),
+        ("Projector window (dual screen)", icons::external, vec![], Action::ToggleProjectorWindow),
         ("Toggle parallel translations", icons::columns, vec!["⇧", "⌘", "P"], Action::ToggleParallel),
         ("Theme: Light", sun_icon, vec![], Action::SetTheme(Theme::Light)),
         ("Theme: Sepia", sun_icon, vec![], Action::SetTheme(Theme::Sepia)),
@@ -99,13 +101,13 @@ fn command_list(settings: &Settings) -> Vec<(&'static str, IconFn, Vec<&'static 
         ("Toggle sidebar", icons::sidebar, vec!["⌘", "B"], Action::ToggleSidebar),
         ("Export notes as Markdown…", icons::note, vec!["⌘", "E"], Action::Export(ExportKind::Markdown)),
         ("Export notes as JSON…", icons::note, vec!["⇧", "⌘", "E"], Action::Export(ExportKind::Json)),
-        ("Import a translation…", icons::book, vec!["⌘", "I"], Action::ImportTranslation),
         (
             "Manage translations & API keys",
             icons::book,
             vec![],
             Action::OpenSettings(SettingsTab::Translations),
         ),
+        ("Download speech models…", icons::download, vec![], Action::OpenSettings(SettingsTab::Reading)),
         ("Settings", icons::sidebar, vec!["⌘", ","], Action::OpenSettings(SettingsTab::Reading)),
         ("Keyboard shortcuts", icons::list, vec!["⌘", "/"], Action::ShowShortcuts),
     ]
