@@ -80,13 +80,7 @@ pub fn encode(t: &Translation, level: i32) -> Result<Vec<u8>> {
     }
     body.extend(spans.iter().map(|s| s.style as u8));
 
-    #[cfg(not(target_arch = "wasm32"))]
     let compressed = zstd::bulk::compress(&body, level).context("zstd compression")?;
-    #[cfg(target_arch = "wasm32")]
-    let compressed = {
-        let _ = level;
-        ruzstd::encoding::compress_to_vec(&body[..], ruzstd::encoding::CompressionLevel::Fastest)
-    };
     let meta = serde_json::to_vec(&t.meta)?;
     let mut out = Vec::with_capacity(compressed.len() + meta.len() + 16);
     out.extend_from_slice(MAGIC);
@@ -211,13 +205,7 @@ pub fn decode(bytes: &[u8]) -> Result<Translation> {
 
 fn decompress(data: &[u8], len: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
-    #[cfg(not(target_arch = "wasm32"))]
     zstd::stream::read::Decoder::with_buffer(data)?.take(len as u64 + 1).read_to_end(&mut out)?;
-    #[cfg(target_arch = "wasm32")]
-    ruzstd::decoding::StreamingDecoder::new(data)
-        .map_err(|e| anyhow::anyhow!("zstd: {e}"))?
-        .take(len as u64 + 1)
-        .read_to_end(&mut out)?;
     ensure!(out.len() == len, "decompressed size mismatch");
     Ok(out)
 }

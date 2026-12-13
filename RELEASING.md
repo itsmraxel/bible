@@ -1,14 +1,11 @@
 # Releasing Bible for macOS
 
-The iPhone and iPad app goes through the App Store instead; see
-[apps/ios/APP_STORE.md](apps/ios/APP_STORE.md).
-
 `scripts/release-macos.sh` builds everything on a Mac in one command. It writes to `dist/`:
 
 | File | What it is |
 |---|---|
 | `bible-rs-<version>-universal.dmg` | Disk image: the app, an Applications link and the install background |
-| `bible-rs-universal.dmg` | The same disk image under the name the website links to |
+| `bible-rs-universal.dmg` | The same disk image under a stable filename for latest-release links |
 | `bible-rs-<version>-universal.zip` | The app alone; installed copies update from it |
 | `bible-rs-<version>-SHA256SUMS.txt` | SHA-256 of the three files above |
 | `appcast.xml` | The update feed: this version, its zip and the zip's signature, signed itself |
@@ -100,12 +97,12 @@ Cargo package, the command-line binary and the release file names keep the name 
    The app installs only an installer whose SHA-256 matches GitHub's digest for the file and this
    checksum list (WINDOWS.md, "Updates").
 
-The website's download buttons, the one on `simplymybible.com/download` among them, link to
+The stable latest-release link points to
 `https://github.com/michaelshimeles/bible/releases/latest/download/bible-rs-universal.dmg`, and
 installed copies read
 `https://github.com/michaelshimeles/bible/releases/latest/download/appcast.xml`. GitHub serves
 both from the newest published release, so every release must include `bible-rs-universal.dmg`
-and `appcast.xml`. Publishing a release switches the site and every installed copy to it at once;
+and `appcast.xml`. Publishing a release switches every installed copy to it at once;
 a draft or a pre-release reaches neither. The feed's enclosure points at
 `releases/download/v<version>/…`, so the tag must be `v<version>`.
 

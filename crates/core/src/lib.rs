@@ -3,7 +3,6 @@
 
 pub mod books;
 pub mod bundled;
-pub mod content;
 pub mod copy;
 pub mod format;
 pub mod highlight;

@@ -11,8 +11,7 @@ default = ["bundled", "native", "tls"]
 # Embed the public-domain translations from data/translations into the binary.
 bundled = []
 # Files, SQLite and the network: the translation library, online translations, secrets and the
-# study store's SQLite file. The web build leaves it out and keeps the model, `.bbl` files, chapter
-# layout, search, references and the study store in memory.
+# study store's SQLite file.
 native = ["dep:rusqlite", "dep:ureq"]
 tls = ["native", "ureq/rustls"]
 

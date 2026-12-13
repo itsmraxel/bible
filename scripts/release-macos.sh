@@ -3,7 +3,7 @@
 #
 #   Bible.app                           universal (arm64 + x86_64), Developer ID signed, stapled
 #   bible-rs-<version>-universal.dmg    drag-to-Applications disk image, signed, stapled
-#   bible-rs-universal.dmg              the same DMG under the name the website links to
+#   bible-rs-universal.dmg              the same DMG under a stable filename for latest-release links
 #   bible-rs-<version>-universal.zip    the app alone, for direct downloads and Sparkle updates
 #   bible-rs-<version>-SHA256SUMS.txt   checksums of the DMGs and the zip
 #   appcast.xml                         the update feed installed copies check, signed
