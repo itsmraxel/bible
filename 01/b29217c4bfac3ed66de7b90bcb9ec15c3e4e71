@@ -1,0 +1,24 @@
+crates/app/src/gpui_ui/mod.rs
+  h_f2e9db15305491 8,15
+crates/app/src/gpui_ui/overlays.rs
+  h_f2e9db15305491 1-1228
+crates/app/src/gpui_ui/palette.rs
+  h_f2e9db15305491 35-36,129,139-140
+crates/app/src/gpui_ui/popovers.rs
+  h_f2e9db15305491 51,406-415
+crates/app/src/gpui_ui/settings.rs
+  h_f2e9db15305491 1-1800
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 26-30,45,118-123,154,187,210-215,261,266-268,515,620,623-628,733-735,1053,1808-1822,1839-2561,2849-2871,2890,2921-2934,2951,2954-2966,2976,3004-3005,3025,3157-3198,3219-3220,3931-4097
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "01b29217c4bfac3ed66de7b90bcb9ec15c3e4e71",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
