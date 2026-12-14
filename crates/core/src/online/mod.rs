@@ -112,9 +112,13 @@ pub enum ChapterState {
 type KeyFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 type NotifyFn = Arc<dyn Fn() + Send + Sync>;
 
+// A chapter can be requested again while a previous fetch is still returning.
+type Request = (ChapterIdx, u64);
+
 struct Shared {
+    generation: u64,
     mem: VecDeque<(ChapterIdx, Arc<Translation>, Option<String>)>,
-    inflight: HashSet<ChapterIdx>,
+    inflight: HashSet<Request>,
     failed: HashMap<ChapterIdx, (String, Instant)>,
     reported: HashSet<ChapterIdx>,
     copyright: Option<String>,
@@ -126,7 +130,7 @@ pub struct OnlineTranslation {
     source: Arc<dyn Source>,
     shared: Arc<Mutex<Shared>>,
     key: KeyFn,
-    queue: Sender<ChapterIdx>,
+    queue: Sender<Request>,
 }
 
 impl OnlineTranslation {
@@ -162,6 +166,7 @@ impl OnlineTranslation {
         };
         let shared = Arc::new(Mutex::new(Shared {
             mem: VecDeque::new(),
+            generation: 0,
             inflight: HashSet::new(),
             failed: HashMap::new(),
             reported: HashSet::new(),
@@ -208,6 +213,7 @@ impl OnlineTranslation {
     pub(crate) fn release_chapters(&self) {
         let mut s = self.shared.lock().unwrap();
         s.mem.clear();
+        s.generation = s.generation.wrapping_add(1);
         s.inflight.clear();
     }
 
@@ -228,8 +234,9 @@ impl OnlineTranslation {
         if self.source.needs_key() && !self.has_key() {
             return ChapterState::NoKey;
         }
-        if s.inflight.insert(c) {
-            let _ = self.queue.send(c);
+        let request = (c, s.generation);
+        if s.inflight.insert(request) {
+            let _ = self.queue.send(request);
         }
         ChapterState::Pending
     }
@@ -299,11 +306,11 @@ impl Worker {
         }
     }
 
-    fn run(self, rx: Receiver<ChapterIdx>) {
+    fn run(self, rx: Receiver<Request>) {
         let policy = self.source.policy();
         let mut last: Option<Instant> = None;
-        while let Ok(c) = rx.recv() {
-            if !self.shared.lock().unwrap().inflight.contains(&c) {
+        while let Ok(request @ (c, _)) = rx.recv() {
+            if !self.shared.lock().unwrap().inflight.contains(&request) {
                 continue;
             }
             // Disk cache first (no request needed).
@@ -315,52 +322,66 @@ impl Worker {
                 // stored copyright cannot pin the fallback ahead of a later provider notice.
                 if !chapter.meta.copyright.is_empty() {
                     let mut s = self.shared.lock().unwrap();
+                    if !s.inflight.contains(&request) {
+                        continue;
+                    }
                     if s.copyright.as_deref().is_none_or(str::is_empty) {
                         s.copyright = Some(chapter.meta.copyright.clone());
                     }
                 }
                 self.apply_meta(&mut chapter, None);
-                self.store(c, Arc::new(chapter), fums, policy);
+                self.store(request, Arc::new(chapter), fums, policy);
                 continue;
             }
             if let Some(t) = last {
                 let wait = policy.min_request_interval.saturating_sub(t.elapsed());
                 std::thread::sleep(wait);
             }
+            if !self.shared.lock().unwrap().inflight.contains(&request) {
+                continue;
+            }
             last = Some(Instant::now());
             let key = (self.key)().filter(|k| !k.is_empty());
             if key.is_none() && self.source.needs_key() {
-                self.shared.lock().unwrap().inflight.remove(&c);
+                self.shared.lock().unwrap().inflight.remove(&request);
                 continue;
             }
             match self.source.fetch(key.as_deref().unwrap_or(""), c) {
                 Ok(mut f) => {
+                    {
+                        let mut s = self.shared.lock().unwrap();
+                        if !s.inflight.contains(&request) {
+                            continue;
+                        }
+                        if let Some(cr) = &f.copyright {
+                            s.copyright = Some(cr.clone());
+                        }
+                    }
                     self.apply_meta(&mut f.chapter, f.copyright.as_deref());
                     if let Some(cache) = &self.cache {
                         let _ = cache.put(&self.id, c, &f.chapter, f.fums_token.as_deref(), policy);
                     }
-                    if let Some(cr) = &f.copyright {
-                        self.shared.lock().unwrap().copyright = Some(cr.clone());
-                    }
-                    self.store(c, Arc::new(f.chapter), f.fums_token, policy);
+                    self.store(request, Arc::new(f.chapter), f.fums_token, policy);
                 }
                 Err(e) => {
                     let mut s = self.shared.lock().unwrap();
-                    if !s.inflight.remove(&c) {
+                    if !s.inflight.remove(&request) {
                         continue;
                     }
                     s.failed.insert(c, (format!("{e:#}"), Instant::now()));
+                    drop(s);
+                    (self.notify)();
                 }
             }
-            (self.notify)();
         }
     }
 
-    fn store(&self, c: ChapterIdx, t: Arc<Translation>, fums: Option<String>, policy: CachePolicy) {
+    fn store(&self, request: Request, t: Arc<Translation>, fums: Option<String>, policy: CachePolicy) {
         let mut s = self.shared.lock().unwrap();
-        if !s.inflight.remove(&c) {
+        if !s.inflight.remove(&request) {
             return;
         }
+        let c = request.0;
         s.failed.remove(&c);
         s.mem.retain(|(ch, _, _)| *ch != c);
         s.mem.push_back((c, t, fums));
@@ -734,6 +755,57 @@ pub(crate) mod tests {
     fn random_ids_differ() {
         assert_ne!(random_id(), random_id());
         assert_eq!(random_id().len(), 32);
+    }
+
+    #[test]
+    fn returning_to_a_chapter_ignores_the_previous_fetch() {
+        struct Delayed {
+            started: Sender<()>,
+            replies: Mutex<Receiver<u8>>,
+        }
+        impl Source for Delayed {
+            fn policy(&self) -> CachePolicy {
+                policy(499, BookShare::Any)
+            }
+            fn needs_key(&self) -> bool {
+                false
+            }
+            fn fetch(&self, _: &str, c: ChapterIdx) -> Result<FetchedChapter> {
+                self.started.send(())?;
+                let n = self.replies.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+                Ok(FetchedChapter { chapter: chapter_with(c, n), copyright: None, fums_token: None })
+            }
+        }
+        let (started, requests) = channel();
+        let (reply, replies) = channel();
+        let (notify, ready) = channel();
+        let online = OnlineTranslation::new(
+            OnlineConfig {
+                id: "test".into(),
+                abbrev: "T".into(),
+                name: "Test".into(),
+                provider: ProviderKind::YouVersion { bible_id: 1 },
+                copyright: String::new(),
+            },
+            Arc::new(Delayed { started, replies: Mutex::new(replies) }),
+            None,
+            Arc::new(|| None),
+            Arc::new(move || {
+                let _ = notify.send(());
+            }),
+        );
+        let c = ChapterIdx(0);
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(online.chapter(c), ChapterState::Pending));
+        requests.recv_timeout(timeout).unwrap();
+        online.release_chapters();
+        assert!(matches!(online.chapter(c), ChapterState::Pending));
+        reply.send(1).unwrap();
+        requests.recv_timeout(timeout).unwrap();
+        assert!(matches!(online.chapter(c), ChapterState::Pending));
+        reply.send(2).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        assert!(matches!(online.chapter(c), ChapterState::Ready(t) if t.verse_count() == 2));
     }
 
     #[test]
