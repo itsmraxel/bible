@@ -1,0 +1,24 @@
+crates/app/Cargo.toml
+  h_f2e9db15305491 18-21
+crates/app/src/bin/hephzibah-gpui.rs
+  h_f2e9db15305491 1-7
+crates/app/src/gpui_ui/actions.rs
+  h_f2e9db15305491 1-154
+crates/app/src/gpui_ui/mod.rs
+  h_f2e9db15305491 7,9
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 1-992
+crates/app/src/gpui_ui/text_input.rs
+  h_f2e9db15305491 729
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5cda09dbb481ff60ee058e92a04e1558f128a7eb",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
