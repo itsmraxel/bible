@@ -9,11 +9,12 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use bible_core::books::{BookId, CHAPTER_COUNT, ChapterIdx};
-use bible_core::library::{Chapter, Library};
-use bible_core::study::StudyStore;
+use bible_core::library::Library;
+use bible_core::study::{HighlightColor, StudyStore};
 use gpui::{
-    App, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, Platform,
-    Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+    AnyElement, App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    IntoElement, Platform, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    point, prelude::*, px, size,
 };
 
 use crate::app::{History, Init, Settings};
@@ -22,7 +23,10 @@ use crate::reader::layout::Mode;
 use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
-use super::primitives::{Badge, Button, ButtonKind, ButtonSize, Capsule, Divider, FadeMask};
+use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
+use super::reader::format_popover::{FormatChange, apply_format_change, render_text_format_popover};
+use super::reader::scrollbar::BibleScrollbarState;
+use super::reader::{ReaderActions, ReaderState};
 use super::text_input::{self, TextInput, TextInputEvent};
 use super::theme::{self, Palette, radius, space, text, titlebar};
 
@@ -90,6 +94,11 @@ pub struct BibleAppShell {
     active_verse: u8,
     active_page: Page,
     sidebar_open: bool,
+    format_popover_open: bool,
+    reader: ReaderState,
+    scrollbar: BibleScrollbarState,
+    reading_tracker: crate::reading::Tracker,
+    started_at: Instant,
     search_input: Entity<TextInput>,
     online_gen: Arc<AtomicU64>,
     status_message: Option<String>,
@@ -113,12 +122,23 @@ impl BibleAppShell {
             active_verse: 1,
             active_page: Page::Reader,
             sidebar_open: false,
+            format_popover_open: false,
+            reader: ReaderState::new(),
+            scrollbar: BibleScrollbarState::new(),
+            reading_tracker: crate::reading::Tracker::default(),
+            started_at: Instant::now(),
             search_input,
             online_gen,
             status_message: None,
             init_elapsed_ms: None,
             _subscriptions: vec![sub],
         };
+        let shell_weak = cx.entity().downgrade();
+        shell.reader.list_state.set_scroll_handler(move |_ev, _window, cx| {
+            let _ = shell_weak.update(cx, |this, cx| {
+                this.sync_scroll_position(cx);
+            });
+        });
         if let Some(init) = init {
             shell.apply_init(init, cx);
         }
@@ -139,10 +159,62 @@ impl BibleAppShell {
             library: init.library,
             settings: init.settings,
         });
+        self.sync_reader();
         self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.drain_deep_links(cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn active_columns(&self) -> Vec<String> {
+        let Some(b) = &self.backend else {
+            return vec![bible_core::bundled::DEFAULT_ID.into()];
+        };
+        let mut cols = vec![b.settings.translation.clone()];
+        if b.settings.parallel_on {
+            for id in &b.settings.parallel {
+                if !cols.contains(id) && b.library.contains(id) {
+                    cols.push(id.clone());
+                }
+            }
+        }
+        cols
+    }
+
+    fn sync_reader(&mut self) {
+        let cols = self.active_columns();
+        let online_gen = self.online_gen.load(Ordering::Relaxed);
+        let anchor_ch = self.active_chapter;
+        let anchor_v = self.active_verse;
+        if let Some(b) = &self.backend {
+            self.reader.sync(&b.library, &cols, &b.settings.typo, online_gen, anchor_ch, anchor_v);
+        }
+    }
+
+    fn sync_scroll_position(&mut self, cx: &mut Context<Self>) {
+        let now_secs = self.started_at.elapsed().as_secs_f64();
+        let mut changed = false;
+        if let Some(b) = &mut self.backend
+            && let Some((ch, v)) = self.reader.visible_anchor(&b.library)
+        {
+            if ch != self.active_chapter || v != self.active_verse {
+                self.active_chapter = ch;
+                self.active_verse = v;
+                changed = true;
+            }
+            self.reading_tracker.tick(
+                now_secs,
+                true,
+                ch,
+                v,
+                &b.settings.translation,
+                &b.library,
+                &mut b.study,
+            );
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     fn settings(&self) -> Option<&Settings> {
@@ -214,6 +286,9 @@ impl BibleAppShell {
         self.active_chapter = clamped;
         self.active_verse = verse;
         self.active_page = Page::Reader;
+        if let Some(b) = &self.backend {
+            self.reader.jump_to(&b.library, clamped, verse, false);
+        }
         self.save_settings();
         self.sync_menus(cx);
         cx.notify();
@@ -241,6 +316,7 @@ impl BibleAppShell {
         match event {
             WakeEvent::OnlineUpdated => {
                 self.online_gen.fetch_add(1, Ordering::Relaxed);
+                self.sync_reader();
                 cx.notify();
             }
             WakeEvent::DeepLink => {
@@ -323,6 +399,7 @@ impl BibleAppShell {
             b.settings.parallel_on = !b.settings.parallel_on;
             b.settings.save(&mut b.study);
         }
+        self.sync_reader();
         self.sync_menus(cx);
         cx.notify();
     }
@@ -335,6 +412,7 @@ impl BibleAppShell {
             };
             b.settings.save(&mut b.study);
         }
+        self.sync_reader();
         self.sync_menus(cx);
         cx.notify();
     }
@@ -429,23 +507,198 @@ impl BibleAppShell {
         format!("{} {}", self.active_chapter.book().info().name, self.active_chapter.chapter())
     }
 
-    /// Loads a lightweight preview of the current chapter for the M1 shell (replaced by the
-    /// full 1,189-chapter virtualized `ListState` reader in M2).
-    fn preview_verses(&self) -> Vec<(u8, String)> {
-        let Some(b) = &self.backend else {
-            return Vec::new();
+    fn apply_highlight(&mut self, color: Option<HighlightColor>, cx: &mut Context<Self>) {
+        let cols = self.active_columns();
+        let changed = if let Some(b) = &mut self.backend {
+            self.reader.apply_highlight(color, &mut b.study, &b.library, &cols)
+        } else {
+            false
         };
-        let chapter = b.library.chapter(&b.settings.translation, self.active_chapter);
-        match chapter {
-            Chapter::Ready(translation) => {
-                let mut out = Vec::new();
-                for v in translation.verses_in(self.active_chapter).take(12) {
-                    out.push((v.number, v.text.to_string()));
-                }
-                out
-            }
-            _ => Vec::new(),
+        if changed {
+            cx.notify();
         }
+    }
+
+    fn on_toggle_bookmark(&mut self, _: &actions::ToggleBookmark, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend
+            && let Some(added) = self.reader.toggle_bookmark(&mut b.study)
+        {
+            self.status_message = Some(if added { "Bookmarked verse".into() } else { "Removed bookmark".into() });
+            cx.notify();
+        }
+    }
+
+    fn on_clear_selection(&mut self, _: &actions::ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.format_popover_open {
+            self.format_popover_open = false;
+            cx.notify();
+            return;
+        }
+        if !self.reader.selection.is_empty() {
+            self.reader.clear_selection();
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_text_format(&mut self, _: &actions::ToggleTextFormat, _w: &mut Window, cx: &mut Context<Self>) {
+        self.format_popover_open = !self.format_popover_open;
+        cx.notify();
+    }
+
+    pub fn apply_format_change(&mut self, change: FormatChange, cx: &mut Context<Self>) {
+        if matches!(change, FormatChange::Close) {
+            self.format_popover_open = false;
+            cx.notify();
+            return;
+        }
+        let mut new_theme = None;
+        if let Some(b) = &mut self.backend {
+            apply_format_change(&mut b.settings.theme, &mut b.settings.typo, &change);
+            if matches!(change, FormatChange::SetTheme(_)) {
+                b.settings.theme_system = false;
+                new_theme = Some(b.settings.theme);
+            }
+            b.settings.save(&mut b.study);
+        }
+        if let Some(t) = new_theme {
+            self.search_input.update(cx, |input, cx| input.set_theme(t, cx));
+        }
+        self.sync_reader();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn on_scroll_down(&mut self, _: &actions::ScrollDown, _w: &mut Window, cx: &mut Context<Self>) {
+        self.reader.scroll_by(72.0);
+        self.sync_scroll_position(cx);
+    }
+
+    fn on_scroll_up(&mut self, _: &actions::ScrollUp, _w: &mut Window, cx: &mut Context<Self>) {
+        self.reader.scroll_by(-72.0);
+        self.sync_scroll_position(cx);
+    }
+
+    fn on_page_down(&mut self, _: &actions::PageDown, _w: &mut Window, cx: &mut Context<Self>) {
+        let page = self.reader.viewport_height() * 0.85;
+        self.reader.scroll_by(page);
+        self.sync_scroll_position(cx);
+    }
+
+    fn on_page_up(&mut self, _: &actions::PageUp, _w: &mut Window, cx: &mut Context<Self>) {
+        let page = self.reader.viewport_height() * 0.85;
+        self.reader.scroll_by(-page);
+        self.sync_scroll_position(cx);
+    }
+
+    fn on_copy_selected(&mut self, with_ref: bool, cx: &mut Context<Self>) {
+        let cols = self.active_columns();
+        let text = self
+            .backend
+            .as_ref()
+            .and_then(|b| self.reader.selected_copy_text(&b.library, &cols, with_ref));
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_message = Some(if with_ref { "Copied passage".into() } else { "Copied text".into() });
+            cx.notify();
+        }
+    }
+
+    pub fn remove_parallel_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.parallel.retain(|p| p != id);
+            if b.settings.parallel.is_empty() {
+                b.settings.parallel_on = false;
+            }
+            b.settings.save(&mut b.study);
+        }
+        self.sync_reader();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    pub fn add_next_parallel_column(&mut self, cx: &mut Context<Self>) {
+        let current = self.active_columns();
+        if let Some(b) = &mut self.backend {
+            let next = b
+                .library
+                .entries()
+                .iter()
+                .find(|e| e.is_local() && !current.contains(&e.meta.id))
+                .map(|e| e.meta.id.clone());
+            if let Some(id) = next {
+                b.settings.parallel.push(id);
+                b.settings.parallel_on = true;
+                b.settings.save(&mut b.study);
+            }
+        }
+        self.sync_reader();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn reader_actions(&self, cx: &mut Context<Self>) -> ReaderActions {
+        let weak_down = cx.entity().downgrade();
+        let weak_drag = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+        let weak_rm = cx.entity().downgrade();
+        let weak_add = cx.entity().downgrade();
+        ReaderActions {
+            on_pointer_down: std::rc::Rc::new(move |vref, ch_off, col, shift, pos, cx| {
+                let _ = weak_down.update(cx, |this, cx| {
+                    this.reader.begin_pointer_selection(vref, ch_off, col, shift, pos);
+                    cx.notify();
+                });
+            }),
+            on_pointer_drag: std::rc::Rc::new(move |vref, ch_off, col, pos, cx| {
+                let _ = weak_drag.update(cx, |this, cx| {
+                    let cols = this.active_columns();
+                    if let Some(b) = &this.backend {
+                        this.reader.update_pointer_drag(vref, ch_off, col, pos, &b.library, &cols);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_pointer_up: std::rc::Rc::new(move |cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.reader.finish_pointer_selection();
+                    cx.notify();
+                });
+            }),
+            on_remove_parallel: std::rc::Rc::new(move |id, cx| {
+                let _ = weak_rm.update(cx, |this, cx| {
+                    this.remove_parallel_column(&id, cx);
+                });
+            }),
+            on_add_parallel: std::rc::Rc::new(move |cx| {
+                let _ = weak_add.update(cx, |this, cx| {
+                    this.add_next_parallel_column(cx);
+                });
+            }),
+        }
+    }
+
+    fn render_reader_block(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let is_dark = self.theme().is_dark();
+        let actions = self.reader_actions(cx);
+        let Some(b) = &self.backend else {
+            return div().into_any_element();
+        };
+        self.reader.render_item(
+            ix,
+            &b.library,
+            &b.study,
+            &b.settings.typo,
+            p,
+            is_dark,
+            b.settings.flash_jumps,
+            Some(&actions),
+        )
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -581,6 +834,20 @@ impl BibleAppShell {
                             .child(self.search_input.clone()),
                     )
                     .child(
+                        Button::new("tb-format", "Aa", theme)
+                            .palette(p, is_dark)
+                            .kind(ButtonKind::Secondary)
+                            .selected(self.format_popover_open)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_toggle_text_format(&actions::ToggleTextFormat, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
                         Button::new("tb-theme", theme.label(), theme)
                             .palette(p, is_dark)
                             .kind(ButtonKind::Secondary)
@@ -596,13 +863,8 @@ impl BibleAppShell {
             )
     }
 
-    fn render_content(&self) -> impl IntoElement {
+    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let font_size = self.settings().map_or(theme::reading::SIZE_DEFAULT, |s| s.typo.size);
-        let line_height = font_size * self.settings().map_or(theme::reading::LINE_HEIGHT_RATIO, |s| s.typo.line_height);
-        let verses = self.preview_verses();
-        let chapter_title = self.active_chapter_label();
-        let trans_abbrev = self.active_translation_abbrev();
 
         div()
             .relative()
@@ -650,80 +912,41 @@ impl BibleAppShell {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(theme::reading::MEASURE + space::S8 * 2.0))
-                            .px(px(space::S8))
-                            .py(px(space::S8))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S4))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .font_family(theme::READING_FONT)
-                                            .text_size(px(text::HEADING.size))
-                                            .line_height(px(text::HEADING.line_height))
-                                            .text_color(p.ink)
-                                            .child(chapter_title),
-                                    )
-                                    .child(Badge::accent(trans_abbrev, p)),
-                            )
-                            .when_some(self.status_message.as_ref(), |this, msg| {
-                                this.child(
-                                    div()
-                                        .px(px(space::S3))
-                                        .py(px(space::S2))
-                                        .rounded(px(radius::SM))
-                                        .bg(p.accent_soft)
-                                        .text_color(p.accent)
-                                        .font_family(theme::UI_FONT)
-                                        .text_size(px(text::SMALL.size))
-                                        .child(msg.clone()),
-                                )
-                            })
-                            .children(verses.into_iter().map(|(num, body)| {
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(space::S2))
-                                    .child(
-                                        div()
-                                            .w(px(28.0))
-                                            .flex_shrink_0()
-                                            .text_right()
-                                            .font_family(theme::UI_FONT)
-                                            .text_size(px(theme::verse_number::SIZE))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.verse)
-                                            .pt(px(4.0))
-                                            .child(num.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family(theme::READING_FONT)
-                                            .text_size(px(font_size))
-                                            .line_height(px(line_height))
-                                            .text_color(p.ink)
-                                            .child(body),
-                                    )
-                            })),
-                    )
-                    // GPU-native top and bottom linear-gradient fade masks.
-                    .child(FadeMask::top(p.paper, 24.0))
-                    .child(FadeMask::bottom(p.paper, 40.0)),
+                    .child(self.reader.render_viewport(p, Self::render_reader_block, cx))
+                    .when_some(self.backend.as_ref(), |this, b| {
+                        let entity_scrub = cx.entity().clone();
+                        let entity_hover = cx.entity().clone();
+                        let intra = self.reader.intra_chapter_fraction(self.active_chapter);
+                        this.child(self.scrollbar.render(
+                            self.active_chapter,
+                            intra,
+                            &b.settings.translation,
+                            &b.library,
+                            p,
+                            move |ch, cx| {
+                                entity_scrub.update(cx, |shell, cx| {
+                                    shell.jump_to(ch, 1, false, cx);
+                                });
+                            },
+                            move |hover_frac, dragging, cx| {
+                                entity_hover.update(cx, |shell, cx| {
+                                    shell.scrollbar.hover_frac = hover_frac;
+                                    shell.scrollbar.dragging = dragging;
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    })
+                    .when(self.format_popover_open, |this| {
+                        let entity = cx.entity().clone();
+                        let typo = self.settings().map(|s| s.typo.clone()).unwrap_or_default();
+                        let theme = self.theme();
+                        this.child(render_text_format_popover(theme, &typo, p, move |change, cx| {
+                            entity.update(cx, |shell, cx| shell.apply_format_change(change, cx));
+                        }))
+                    }),
             )
     }
 }
@@ -752,12 +975,42 @@ impl Render for BibleAppShell {
             .on_action(cx.listener(Self::on_font_increase))
             .on_action(cx.listener(Self::on_font_decrease))
             .on_action(cx.listener(Self::on_font_reset))
+            .on_action(cx.listener(Self::on_toggle_text_format))
+            .on_action(cx.listener(Self::on_scroll_down))
+            .on_action(cx.listener(Self::on_scroll_up))
+            .on_action(cx.listener(Self::on_page_down))
+            .on_action(cx.listener(Self::on_page_up))
             .on_action(cx.listener(Self::on_prev_chapter))
             .on_action(cx.listener(Self::on_next_chapter))
             .on_action(cx.listener(Self::on_nav_back))
             .on_action(cx.listener(Self::on_nav_forward))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_check_updates))
+            .on_action(cx.listener(|this, _: &actions::HighlightYellow, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Yellow), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightGreen, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Green), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightBlue, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Blue), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightPink, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Pink), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightPurple, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Purple), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightOrange, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Orange), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ClearHighlight, _, cx| {
+                this.apply_highlight(None, cx)
+            }))
+            .on_action(cx.listener(Self::on_toggle_bookmark))
+            .on_action(cx.listener(Self::on_clear_selection))
+            .on_action(cx.listener(|this, _: &actions::CopySelected, _, cx| this.on_copy_selected(true, cx)))
+            .on_action(cx.listener(|this, _: &actions::CopySelectedText, _, cx| this.on_copy_selected(false, cx)))
             .on_action(cx.listener(|this, _: &actions::OpenReader, _, cx| this.on_open_page(Page::Reader, cx)))
             .on_action(cx.listener(|this, _: &actions::OpenTranslations, _, cx| {
                 this.on_open_page(Page::Translations, cx)
@@ -777,7 +1030,7 @@ impl Render for BibleAppShell {
             .bg(p.paper)
             .text_color(p.ink)
             .child(self.render_titlebar(cx))
-            .child(self.render_content())
+            .child(self.render_content(cx))
     }
 }
 
@@ -979,6 +1232,23 @@ mod tests {
         });
         assert_eq!(book_name, "Psalms");
         assert_eq!(ch, 23);
+
+        // Removing the last parallel column exits parallel mode cleanly.
+        shell.update(&mut vcx, |this, cx| {
+            this.remove_parallel_column("web", cx);
+        });
+        assert!(!shell.read_with(&vcx, |s, _| s.parallel_on()));
+
+        // Text Format popover updates typography live and persists to Settings.
+        shell.update_in(&mut vcx, |this, window, cx| {
+            this.on_toggle_text_format(&actions::ToggleTextFormat, window, cx);
+            this.apply_format_change(FormatChange::FontSize(24.0), cx);
+            this.apply_format_change(FormatChange::SetTheme(Theme::Dark), cx);
+        });
+        vcx.run_until_parked();
+        assert!(shell.read_with(&vcx, |s, _| s.format_popover_open));
+        assert_eq!(shell.read_with(&vcx, |s, _| s.theme()), Theme::Dark);
+        assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().typo.size), 24.0);
     }
 
     #[test]
