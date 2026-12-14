@@ -726,7 +726,7 @@ impl Element for TextCanvas {
                 }
                 ranges
             } else {
-                vec![0..content.len()]
+                std::iter::once(0..content.len()).collect()
             };
 
             for byte_range in raw_lines {

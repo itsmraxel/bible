@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "hephzibah-bible"
 path = "src/main.rs"
 
+[[bin]]
+name = "hephzibah-gpui"
+path = "src/bin/hephzibah-gpui.rs"
+
 [dependencies]
 bible-core = { workspace = true, default-features = true }
 anyhow.workspace = true

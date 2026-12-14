@@ -1,0 +1,992 @@
+//! GPUI root application shell, unified transparent titlebar, responsive Flexbox toolbar,
+//! and background-thread startup initialization.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use bible_core::books::{BookId, CHAPTER_COUNT, ChapterIdx};
+use bible_core::library::{Chapter, Library};
+use bible_core::study::StudyStore;
+use gpui::{
+    App, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, Platform,
+    Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+};
+
+use crate::app::{History, Init, Settings};
+use crate::pages::Page;
+use crate::reader::layout::Mode;
+use crate::theme::Theme;
+
+use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
+use super::primitives::{Badge, Button, ButtonKind, ButtonSize, Capsule, Divider, FadeMask};
+use super::text_input::{self, TextInput, TextInputEvent};
+use super::theme::{self, Palette, radius, space, text, titlebar};
+
+/// Events forwarded from non-UI threads (online library updates, deep links, updater) into GPUI.
+#[derive(Debug, Clone, Copy)]
+enum WakeEvent {
+    OnlineUpdated,
+    DeepLink,
+    Updater,
+}
+
+/// Creates a GPUI [`Application`] wired to the current desktop OS backend.
+///
+/// Uses the official desktop platform crates directly during M1–M5 while `eframe 0.37` coexists,
+/// and collapses into `gpui_platform::application()` in M6 (`RUC-267`).
+pub fn application() -> Application {
+    let platform: Rc<dyn Platform> = current_desktop_platform(false);
+    Application::with_platform(platform)
+}
+
+fn current_desktop_platform(headless: bool) -> Rc<dyn Platform> {
+    #[cfg(target_os = "macos")]
+    {
+        Rc::new(gpui_platform_macos::MacPlatform::new(headless))
+    }
+    #[cfg(windows)]
+    {
+        Rc::new(
+            gpui_platform_windows::WindowsPlatform::new(headless)
+                .expect("failed to initialize Windows GPUI platform"),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        gpui_platform_linux::current_platform(headless)
+    }
+}
+
+/// Returns GPUI [`TitlebarOptions`] matching `design-tokens.json` titlebar geometry:
+/// transparent unified titlebar (`height = 52`) with macOS traffic lights centered on `y = 26`.
+pub fn titlebar_options() -> TitlebarOptions {
+    let tl_x = titlebar::TRAFFIC_LIGHT_FIRST_CENTER_X - titlebar::TRAFFIC_LIGHT_DIAMETER / 2.0;
+    let tl_y = titlebar::TRAFFIC_LIGHT_CENTER_Y - titlebar::TRAFFIC_LIGHT_DIAMETER / 2.0;
+    TitlebarOptions {
+        title: Some(crate::platform::APP_NAME.into()),
+        appears_transparent: true,
+        traffic_light_position: Some(point(px(tl_x), px(tl_y))),
+    }
+}
+
+/// Initialized non-UI backend state handed off from the background startup thread.
+struct Backend {
+    study: StudyStore,
+    library: Library,
+    settings: Settings,
+}
+
+/// Root GPUI view for Hephzibah Bible: unified titlebar, responsive Flexbox toolbar, and content
+/// area backed by `bible-core` (`StudyStore` + `Library`) loaded on a background thread.
+pub struct BibleAppShell {
+    focus_handle: FocusHandle,
+    backend: Option<Backend>,
+    history: History,
+    active_chapter: ChapterIdx,
+    active_verse: u8,
+    active_page: Page,
+    sidebar_open: bool,
+    search_input: Entity<TextInput>,
+    online_gen: Arc<AtomicU64>,
+    status_message: Option<String>,
+    init_elapsed_ms: Option<f64>,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl BibleAppShell {
+    /// Creates the shell immediately (while background startup may still be running) or with
+    /// pre-initialized backend state (for `TestAppContext` tests).
+    pub fn new(init: Option<Init>, online_gen: Arc<AtomicU64>, cx: &mut Context<Self>) -> Self {
+        let initial_theme = init.as_ref().map_or(Theme::Light, |i| i.settings.theme);
+        let search_input = cx.new(|cx| TextInput::new("Search or jump…", initial_theme, cx));
+        let sub = cx.subscribe(&search_input, Self::on_search_event);
+
+        let mut shell = Self {
+            focus_handle: cx.focus_handle(),
+            backend: None,
+            history: History::default(),
+            active_chapter: ChapterIdx::new(BookId(42), 1).unwrap_or(ChapterIdx(0)),
+            active_verse: 1,
+            active_page: Page::Reader,
+            sidebar_open: false,
+            search_input,
+            online_gen,
+            status_message: None,
+            init_elapsed_ms: None,
+            _subscriptions: vec![sub],
+        };
+        if let Some(init) = init {
+            shell.apply_init(init, cx);
+        }
+        shell
+    }
+
+    /// Applies completed background initialization to the live shell and drains queued deep links.
+    pub fn apply_init(&mut self, init: Init, cx: &mut Context<Self>) {
+        crate::theme::set_accent(init.settings.accent);
+        let chapter_idx = ChapterIdx(init.settings.chapter.min(ChapterIdx::LAST.0));
+        self.active_chapter = chapter_idx;
+        self.active_verse = init.settings.verse.max(1);
+        self.sidebar_open = init.settings.sidebar_open;
+        self.init_elapsed_ms = Some(init.elapsed.as_secs_f64() * 1000.0);
+        let theme = init.settings.theme;
+        self.backend = Some(Backend {
+            study: init.study,
+            library: init.library,
+            settings: init.settings,
+        });
+        self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.drain_deep_links(cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn settings(&self) -> Option<&Settings> {
+        self.backend.as_ref().map(|b| &b.settings)
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.settings().map_or(Theme::Light, |s| s.theme)
+    }
+
+    pub fn active_chapter(&self) -> ChapterIdx {
+        self.active_chapter
+    }
+
+    pub fn active_verse(&self) -> u8 {
+        self.active_verse
+    }
+
+    pub fn active_page(&self) -> Page {
+        self.active_page
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub fn parallel_on(&self) -> bool {
+        self.settings().is_some_and(|s| s.parallel_on)
+    }
+
+    fn palette(&self) -> &'static Palette {
+        let accent = self.settings().map_or(crate::theme::Accent::Ink, |s| s.accent);
+        theme::palette(self.theme(), accent)
+    }
+
+    fn menu_state(&self) -> MenuState {
+        match self.settings() {
+            Some(s) => MenuState {
+                theme: s.theme,
+                mode: s.typo.mode,
+                sidebar_open: self.sidebar_open,
+                parallel_on: s.parallel_on,
+                red_letters: s.typo.red_letters,
+                page: self.active_page,
+            },
+            None => MenuState::default(),
+        }
+    }
+
+    fn sync_menus(&self, cx: &mut Context<Self>) {
+        actions::set_app_menus(cx, self.menu_state());
+    }
+
+    fn save_settings(&mut self) {
+        if let Some(b) = &mut self.backend {
+            b.settings.chapter = self.active_chapter.0;
+            b.settings.verse = self.active_verse;
+            b.settings.sidebar_open = self.sidebar_open;
+            b.settings.save(&mut b.study);
+        }
+    }
+
+    fn jump_to(&mut self, chapter: ChapterIdx, verse: u8, record_history: bool, cx: &mut Context<Self>) {
+        let clamped = ChapterIdx(chapter.0.min(ChapterIdx::LAST.0));
+        let verse = verse.max(1);
+        if record_history && (clamped != self.active_chapter || verse != self.active_verse) {
+            self.history.push((self.active_chapter, self.active_verse));
+        }
+        self.active_chapter = clamped;
+        self.active_verse = verse;
+        self.active_page = Page::Reader;
+        self.save_settings();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    /// Consumes any queued `bible://` links from CLI arguments or macOS Apple Events.
+    pub fn drain_deep_links(&mut self, cx: &mut Context<Self>) {
+        let links = crate::deep_link::take();
+        for link in links {
+            if let Some(trans_id) = link.translation.as_deref()
+                && let Some(b) = &mut self.backend
+                && b.library.contains(trans_id)
+            {
+                b.settings.translation = trans_id.to_string();
+            }
+            if let Some(ch) = ChapterIdx::new(link.reference.book, link.reference.chapter) {
+                let v = link.reference.verse.unwrap_or(1);
+                self.jump_to(ch, v, true, cx);
+                self.status_message = Some(format!("Opened {}", link.reference.display()));
+            }
+        }
+    }
+
+    fn handle_wake(&mut self, event: WakeEvent, cx: &mut Context<Self>) {
+        match event {
+            WakeEvent::OnlineUpdated => {
+                self.online_gen.fetch_add(1, Ordering::Relaxed);
+                cx.notify();
+            }
+            WakeEvent::DeepLink => {
+                self.drain_deep_links(cx);
+                cx.notify();
+            }
+            WakeEvent::Updater => {
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_search_event(
+        &mut self,
+        _input: Entity<TextInput>,
+        event: &TextInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TextInputEvent::Submit(query) => {
+                let trimmed = query.trim();
+                if let Some(r) = bible_core::reference::parse(trimmed)
+                    && let Some(ch) = ChapterIdx::new(r.book, r.chapter)
+                {
+                    let verse = r.verse.unwrap_or(1);
+                    self.jump_to(ch, verse, true, cx);
+                    self.status_message = Some(format!("Jumped to {}", r.display()));
+                } else if !trimmed.is_empty() {
+                    self.status_message = Some(format!("Search \"{trimmed}\" (Sidebar Search lands in M3)"));
+                    cx.notify();
+                }
+            }
+            TextInputEvent::Escape => {
+                self.status_message = None;
+                cx.notify();
+            }
+            TextInputEvent::Changed(_) => {}
+        }
+    }
+
+    fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.theme = theme;
+            b.settings.theme_system = false;
+            b.settings.save(&mut b.study);
+        }
+        self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    // --- Action handlers ---
+
+    fn on_toggle_sidebar(&mut self, _: &actions::ToggleSidebar, _w: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.save_settings();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn on_cycle_theme(&mut self, _: &actions::CycleTheme, _w: &mut Window, cx: &mut Context<Self>) {
+        let next = self.theme().next();
+        self.set_theme(next, cx);
+    }
+
+    fn on_set_theme_light(&mut self, _: &actions::SetThemeLight, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(Theme::Light, cx);
+    }
+
+    fn on_set_theme_sepia(&mut self, _: &actions::SetThemeSepia, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(Theme::Sepia, cx);
+    }
+
+    fn on_set_theme_dark(&mut self, _: &actions::SetThemeDark, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(Theme::Dark, cx);
+    }
+
+    fn on_toggle_parallel(&mut self, _: &actions::ToggleParallel, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.parallel_on = !b.settings.parallel_on;
+            b.settings.save(&mut b.study);
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn on_toggle_mode(&mut self, _: &actions::ToggleMode, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.typo.mode = match b.settings.typo.mode {
+                Mode::Paragraph => Mode::VersePerLine,
+                Mode::VersePerLine => Mode::Paragraph,
+            };
+            b.settings.save(&mut b.study);
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn on_toggle_red_letters(&mut self, _: &actions::ToggleRedLetters, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.typo.red_letters = !b.settings.typo.red_letters;
+            b.settings.save(&mut b.study);
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn on_font_increase(&mut self, _: &actions::FontIncrease, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.typo.size = (b.settings.typo.size + 1.0).min(32.0);
+            b.settings.save(&mut b.study);
+        }
+        cx.notify();
+    }
+
+    fn on_font_decrease(&mut self, _: &actions::FontDecrease, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.typo.size = (b.settings.typo.size - 1.0).max(14.0);
+            b.settings.save(&mut b.study);
+        }
+        cx.notify();
+    }
+
+    fn on_font_reset(&mut self, _: &actions::FontReset, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.typo.size = theme::reading::SIZE_DEFAULT;
+            b.settings.save(&mut b.study);
+        }
+        cx.notify();
+    }
+
+    fn on_prev_chapter(&mut self, _: &actions::PrevChapter, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_chapter.0 > 0 {
+            self.jump_to(ChapterIdx(self.active_chapter.0 - 1), 1, true, cx);
+        }
+    }
+
+    fn on_next_chapter(&mut self, _: &actions::NextChapter, _w: &mut Window, cx: &mut Context<Self>) {
+        if usize::from(self.active_chapter.0 + 1) < CHAPTER_COUNT {
+            self.jump_to(ChapterIdx(self.active_chapter.0 + 1), 1, true, cx);
+        }
+    }
+
+    fn on_nav_back(&mut self, _: &actions::NavBack, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((ch, v)) = self.history.back((self.active_chapter, self.active_verse)) {
+            self.jump_to(ch, v, false, cx);
+        }
+    }
+
+    fn on_nav_forward(&mut self, _: &actions::NavForward, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((ch, v)) = self.history.forward((self.active_chapter, self.active_verse)) {
+            self.jump_to(ch, v, false, cx);
+        }
+    }
+
+    fn on_focus_search(&mut self, _: &actions::FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.search_input.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    }
+
+    fn on_open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.active_page = page;
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn on_check_updates(&mut self, _: &actions::CheckForUpdates, _w: &mut Window, cx: &mut Context<Self>) {
+        crate::updater::check_for_updates(true);
+        self.status_message = Some("Checking for updates…".into());
+        cx.notify();
+    }
+
+    fn active_translation_abbrev(&self) -> String {
+        let Some(b) = &self.backend else {
+            return "KJV".into();
+        };
+        b.library
+            .entries()
+            .iter()
+            .find(|e| e.meta.id == b.settings.translation)
+            .map(|e| e.meta.abbrev.clone())
+            .unwrap_or_else(|| b.settings.translation.to_uppercase())
+    }
+
+    fn active_chapter_label(&self) -> String {
+        format!("{} {}", self.active_chapter.book().info().name, self.active_chapter.chapter())
+    }
+
+    /// Loads a lightweight preview of the current chapter for the M1 shell (replaced by the
+    /// full 1,189-chapter virtualized `ListState` reader in M2).
+    fn preview_verses(&self) -> Vec<(u8, String)> {
+        let Some(b) = &self.backend else {
+            return Vec::new();
+        };
+        let chapter = b.library.chapter(&b.settings.translation, self.active_chapter);
+        match chapter {
+            Chapter::Ready(translation) => {
+                let mut out = Vec::new();
+                for v in translation.verses_in(self.active_chapter).take(12) {
+                    out.push((v.number, v.text.to_string()));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let theme = self.theme();
+        let is_dark = theme.is_dark();
+        let can_back = self.history.can_back();
+        let can_forward = self.history.can_forward();
+        let entity = cx.entity().clone();
+
+        // Reserve space on the left for macOS traffic lights (`first_center_x = 27`, 3 lights).
+        let left_inset = if cfg!(target_os = "macos") { 80.0 } else { space::S3 };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(titlebar::HEIGHT))
+            .pl(px(left_inset))
+            .pr(px(titlebar::TRAILING_INSET))
+            .gap(px(titlebar::GROUP_GAP))
+            .bg(p.toolbar)
+            .border_b_1()
+            .border_color(p.separator)
+            .flex_shrink_0()
+            // Leading cluster: Sidebar toggle, Back/Forward, Book & Chapter pill.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(titlebar::GROUP_GAP))
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("tb-sidebar", "Sidebar", theme)
+                            .palette(p, is_dark)
+                            .kind(ButtonKind::Ghost)
+                            .size(ButtonSize::Regular)
+                            .selected(self.sidebar_open)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_toggle_sidebar(&actions::ToggleSidebar, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                Button::new("tb-back", "‹", theme)
+                                    .palette(p, is_dark)
+                                    .kind(ButtonKind::Ghost)
+                                    .disabled(!can_back)
+                                    .on_click({
+                                        let entity = entity.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.on_nav_back(&actions::NavBack, window, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("tb-forward", "›", theme)
+                                    .palette(p, is_dark)
+                                    .kind(ButtonKind::Ghost)
+                                    .disabled(!can_forward)
+                                    .on_click({
+                                        let entity = entity.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.on_nav_forward(&actions::NavForward, window, cx);
+                                            });
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Capsule::new("tb-chapter", p, is_dark)
+                            .child(self.active_chapter_label())
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_next_chapter(&actions::NextChapter, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+            // Flexible drag/spacer middle.
+            .child(div().flex_1().min_w(px(space::S2)))
+            // Trailing cluster: Translation pill, Parallel toggle, Search field, Theme cycle, Present.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(titlebar::GROUP_GAP))
+                    .min_w_0()
+                    .child(
+                        Capsule::new("tb-translation", p, is_dark)
+                            .child(self.active_translation_abbrev()),
+                    )
+                    .child(
+                        Button::new("tb-parallel", "Parallel", theme)
+                            .palette(p, is_dark)
+                            .kind(ButtonKind::Ghost)
+                            .selected(self.parallel_on())
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_toggle_parallel(&actions::ToggleParallel, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(Divider::vertical(p, titlebar::DIVIDER_HEIGHT))
+                    .child(
+                        div()
+                            .w(px(titlebar::SEARCH_FIELD_WIDTH))
+                            .min_w(px(titlebar::SEARCH_FIELD_WIDTH_COMPACT))
+                            .flex_shrink(1.0)
+                            .child(self.search_input.clone()),
+                    )
+                    .child(
+                        Button::new("tb-theme", theme.label(), theme)
+                            .palette(p, is_dark)
+                            .kind(ButtonKind::Secondary)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_cycle_theme(&actions::CycleTheme, window, cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+    }
+
+    fn render_content(&self) -> impl IntoElement {
+        let p = self.palette();
+        let font_size = self.settings().map_or(theme::reading::SIZE_DEFAULT, |s| s.typo.size);
+        let line_height = font_size * self.settings().map_or(theme::reading::LINE_HEIGHT_RATIO, |s| s.typo.line_height);
+        let verses = self.preview_verses();
+        let chapter_title = self.active_chapter_label();
+        let trans_abbrev = self.active_translation_abbrev();
+
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .w_full()
+            .min_h_0()
+            .bg(p.paper)
+            .when(self.sidebar_open, |this| {
+                this.child(
+                    div()
+                        .w(px(theme::size::SIDEBAR))
+                        .flex_shrink_0()
+                        .m(px(titlebar::SIDEBAR_INSET))
+                        .p(px(space::S4))
+                        .rounded(px(radius::MD))
+                        .bg(p.sidebar)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow(p.shadows.panel.to_vec())
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2))
+                        .child(
+                            div()
+                                .font_family(theme::UI_FONT)
+                                .text_size(px(text::UI_STRONG.size))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child("Navigation"),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::UI_FONT)
+                                .text_size(px(text::SMALL.size))
+                                .text_color(p.ink_2)
+                                .child("Books, Search, and Study sidebar lands in M3."),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(theme::reading::MEASURE + space::S8 * 2.0))
+                            .px(px(space::S8))
+                            .py(px(space::S8))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S4))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(theme::READING_FONT)
+                                            .text_size(px(text::HEADING.size))
+                                            .line_height(px(text::HEADING.line_height))
+                                            .text_color(p.ink)
+                                            .child(chapter_title),
+                                    )
+                                    .child(Badge::accent(trans_abbrev, p)),
+                            )
+                            .when_some(self.status_message.as_ref(), |this, msg| {
+                                this.child(
+                                    div()
+                                        .px(px(space::S3))
+                                        .py(px(space::S2))
+                                        .rounded(px(radius::SM))
+                                        .bg(p.accent_soft)
+                                        .text_color(p.accent)
+                                        .font_family(theme::UI_FONT)
+                                        .text_size(px(text::SMALL.size))
+                                        .child(msg.clone()),
+                                )
+                            })
+                            .children(verses.into_iter().map(|(num, body)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(space::S2))
+                                    .child(
+                                        div()
+                                            .w(px(28.0))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .font_family(theme::UI_FONT)
+                                            .text_size(px(theme::verse_number::SIZE))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.verse)
+                                            .pt(px(4.0))
+                                            .child(num.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(theme::READING_FONT)
+                                            .text_size(px(font_size))
+                                            .line_height(px(line_height))
+                                            .text_color(p.ink)
+                                            .child(body),
+                                    )
+                            })),
+                    )
+                    // GPU-native top and bottom linear-gradient fade masks.
+                    .child(FadeMask::top(p.paper, 24.0))
+                    .child(FadeMask::bottom(p.paper, 40.0)),
+            )
+    }
+}
+
+impl Focusable for BibleAppShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for BibleAppShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .id("bible-app-shell")
+            .key_context(SHELL_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_cycle_theme))
+            .on_action(cx.listener(Self::on_set_theme_light))
+            .on_action(cx.listener(Self::on_set_theme_sepia))
+            .on_action(cx.listener(Self::on_set_theme_dark))
+            .on_action(cx.listener(Self::on_toggle_parallel))
+            .on_action(cx.listener(Self::on_toggle_mode))
+            .on_action(cx.listener(Self::on_toggle_red_letters))
+            .on_action(cx.listener(Self::on_font_increase))
+            .on_action(cx.listener(Self::on_font_decrease))
+            .on_action(cx.listener(Self::on_font_reset))
+            .on_action(cx.listener(Self::on_prev_chapter))
+            .on_action(cx.listener(Self::on_next_chapter))
+            .on_action(cx.listener(Self::on_nav_back))
+            .on_action(cx.listener(Self::on_nav_forward))
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_check_updates))
+            .on_action(cx.listener(|this, _: &actions::OpenReader, _, cx| this.on_open_page(Page::Reader, cx)))
+            .on_action(cx.listener(|this, _: &actions::OpenTranslations, _, cx| {
+                this.on_open_page(Page::Translations, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenBookmarks, _, cx| {
+                this.on_open_page(Page::Bookmarks, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenHighlights, _, cx| {
+                this.on_open_page(Page::Highlights, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenNotes, _, cx| this.on_open_page(Page::Notes, cx)))
+            .on_action(cx.listener(|this, _: &actions::OpenHistory, _, cx| this.on_open_page(Page::History, cx)))
+            .on_action(cx.listener(|this, _: &actions::OpenSermons, _, cx| this.on_open_page(Page::Sermons, cx)))
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(p.paper)
+            .text_color(p.ink)
+            .child(self.render_titlebar(cx))
+            .child(self.render_content())
+    }
+}
+
+/// Launches the Hephzibah Bible GPUI desktop application (CLI passthrough + background startup
+/// init + unified transparent titlebar + native menus + deep-link and updater wakeups).
+pub fn run_gpui() -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir: PathBuf = crate::data_dir();
+
+    if let Some(link) = crate::cli::link_argument(&args) {
+        if !crate::deep_link::open(&link) {
+            anyhow::bail!("not a passage: {link:?}");
+        }
+    } else if let Some(result) = crate::cli::run(&args, &dir) {
+        return result;
+    }
+
+    let online_gen = crate::app::online_counter();
+    let (wake_tx, wake_rx) = mpsc::channel::<WakeEvent>();
+
+    let online_notify = {
+        let tx = wake_tx.clone();
+        let online_gen = online_gen.clone();
+        Arc::new(move || {
+            crate::app::bump(&online_gen);
+            let _ = tx.send(WakeEvent::OnlineUpdated);
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+
+    // Start SQLite study store + initial translation decode immediately on a background thread
+    // while GPUI brings up the window and Metal/GPU context.
+    let init_handle = std::thread::Builder::new()
+        .name("gpui-init".into())
+        .spawn(move || crate::app::initialize(dir, online_notify))
+        .expect("spawn gpui-init thread");
+
+    crate::deep_link::install();
+    {
+        let tx = wake_tx.clone();
+        crate::deep_link::set_wakeup(Arc::new(move || {
+            let _ = tx.send(WakeEvent::DeepLink);
+        }));
+    }
+
+    application().run(move |cx: &mut App| {
+        if let Err(e) = theme::register_fonts(cx) {
+            eprintln!("warning: failed to register bundled fonts: {e:#}");
+        }
+        text_input::register_keybindings(cx);
+        actions::register_keybindings(cx);
+        cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        actions::set_app_menus(cx, MenuState::default());
+
+        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(titlebar_options()),
+            focus: true,
+            show: true,
+            app_id: Some("hephzibah-bible".into()),
+            window_min_size: Some(size(px(620.0), px(420.0))),
+            ..Default::default()
+        };
+
+        let online_gen = online_gen.clone();
+        let wake_tx_updater = wake_tx.clone();
+        let mut init_handle = Some(init_handle);
+        let mut wake_rx = Some(wake_rx);
+
+        cx.open_window(options, move |window, cx| {
+            crate::trace(t0, "GPUI window ready");
+            let shell = cx.new(|cx| BibleAppShell::new(None, online_gen.clone(), cx));
+            let focus = shell.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+
+            // Await background startup init off the UI thread and hand it off to `BibleAppShell`.
+            if let Some(handle) = init_handle.take() {
+                let shell_weak = shell.downgrade();
+                cx.spawn(async move |cx| {
+                    let init_res = cx
+                        .background_spawn(async move {
+                            handle.join().map_err(|_| anyhow::anyhow!("init thread panicked"))?
+                        })
+                        .await;
+                    if let Ok(init) = init_res {
+                        crate::trace(t0, "GPUI background init applied");
+                        let _ = shell_weak.update(cx, |shell, cx| shell.apply_init(init, cx));
+                    }
+                    if !crate::offscreen() && !crate::probing() {
+                        crate::updater::start(Arc::new(move || {
+                            let _ = wake_tx_updater.send(WakeEvent::Updater);
+                        }));
+                    }
+                })
+                .detach();
+            }
+
+            // Event-driven wakeup bridge for deep links, online chapter loads, and updater updates.
+            if let Some(mut rx) = wake_rx.take() {
+                let shell_weak = shell.downgrade();
+                cx.spawn(async move |cx| {
+                    loop {
+                        let (ev, next_rx) = cx.background_spawn(async move { (rx.recv().ok(), rx) }).await;
+                        rx = next_rx;
+                        let Some(ev) = ev else { break };
+                        if shell_weak.update(cx, |shell, cx| shell.handle_wake(ev, cx)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+
+            shell
+        })
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{EntityInputHandler, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    fn test_init() -> Init {
+        let dir = std::env::temp_dir().join(format!(
+            "hephzibah-gpui-shell-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        crate::app::initialize(dir, Arc::new(|| {})).expect("initialize test study db & library")
+    }
+
+    #[gpui::test]
+    async fn shell_actions_navigation_and_reference_jump(cx: &mut TestAppContext) {
+        let init = test_init();
+        let online_gen = crate::app::online_counter();
+
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(Default::default(), |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+        let start_ch = shell.read_with(&vcx, |s, _| s.active_chapter());
+
+        // Theme cycle & sidebar toggle via action handlers.
+        shell.update_in(&mut vcx, |this, window, cx| {
+            this.on_cycle_theme(&actions::CycleTheme, window, cx);
+            this.on_toggle_sidebar(&actions::ToggleSidebar, window, cx);
+            this.on_toggle_parallel(&actions::ToggleParallel, window, cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, _| s.theme()), Theme::Sepia);
+        assert!(shell.read_with(&vcx, |s, _| s.sidebar_open()));
+        assert!(shell.read_with(&vcx, |s, _| s.parallel_on()));
+
+        // Next chapter + back/forward history.
+        shell.update_in(&mut vcx, |this, window, cx| {
+            this.on_next_chapter(&actions::NextChapter, window, cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter().0), start_ch.0 + 1);
+
+        shell.update_in(&mut vcx, |this, window, cx| {
+            this.on_nav_back(&actions::NavBack, window, cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter()), start_ch);
+
+        // Toolbar reference jump via TextInput Submit event.
+        let search = shell.read_with(&vcx, |s, _| s.search_input.clone());
+        search.update_in(&mut vcx, |input, window, cx| {
+            input.replace_text_in_range(None, "Psalm 23:1", window, cx);
+            cx.emit(TextInputEvent::Submit("Psalm 23:1".into()));
+        });
+        let (book_name, ch) = shell.read_with(&vcx, |s, _| {
+            let idx = s.active_chapter();
+            (idx.book().info().name, idx.chapter())
+        });
+        assert_eq!(book_name, "Psalms");
+        assert_eq!(ch, 23);
+    }
+
+    #[test]
+    fn titlebar_options_match_design_tokens() {
+        let opts = titlebar_options();
+        assert!(opts.appears_transparent);
+        let pos = opts.traffic_light_position.expect("traffic light position");
+        assert_eq!(pos.x, px(20.0));
+        assert_eq!(pos.y, px(19.0));
+    }
+}
