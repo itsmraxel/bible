@@ -40,6 +40,9 @@ impl HardwareProfile {
 
     /// Short human-readable summary of this computer (e.g. `"Apple Silicon Mac · 16 GB RAM · CoreML"`).
     pub fn summary(&self) -> String {
+        if self.total_ram_gb == 0 {
+            return format!("{} · RAM unknown", self.os);
+        }
         let accel = self.accelerator_label();
         if self.is_apple_silicon {
             format!("Apple Silicon Mac · {} GB RAM · {accel}", self.total_ram_gb)
@@ -119,89 +122,62 @@ fn detect_hardware() -> HardwareProfile {
         "aarch64" => "ARM64",
         other => other,
     };
-    let logical_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let total_ram_gb = detect_total_ram_gb().unwrap_or(8);
+    let logical_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let total_ram_gb = ((memory().total_memory() + (1 << 29)) >> 30) as u32;
 
     HardwareProfile { os, arch, is_apple_silicon, total_ram_gb, logical_cores }
 }
 
-#[cfg(target_os = "macos")]
-fn detect_total_ram_gb() -> Option<u32> {
-    let mut mem_bytes: u64 = 0;
-    let mut size = std::mem::size_of::<u64>();
-    let name = b"hw.memsize\0";
-    // SAFETY: `sysctlbyname` writes a single `u64` into `mem_bytes` when given its exact byte size.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr().cast::<libc::c_char>(),
-            (&mut mem_bytes as *mut u64).cast::<libc::c_void>(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 && mem_bytes > 0 {
-        Some(((mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u32).max(1))
-    } else {
-        None
+fn memory() -> sysinfo::System {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::new().with_ram());
+    system
+}
+
+// Conservative launch budgets including headroom for the reader, not measured model sizes.
+pub fn budget_mib(model: SttModelId) -> u64 {
+    match model {
+        SttModelId::MoonshineTiny => 512,
+        SttModelId::MoonshineMedium => 1536,
+        SttModelId::ParakeetV3Int8 => 2560,
     }
 }
 
-#[cfg(target_os = "linux")]
-fn detect_total_ram_gb() -> Option<u32> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(((kb as f64 / (1024.0 * 1024.0)).round() as u32).max(1));
+pub fn available_mib() -> Option<u64> {
+    let system = memory();
+    // sysinfo 0.31 on macOS subtracts compressed pages from free + inactive,
+    // even though those pages are already outside both pools.
+    let available = if cfg!(target_os = "macos") {
+        system.total_memory().saturating_sub(system.used_memory())
+    } else {
+        system.available_memory()
+    };
+    (system.total_memory() > 0).then_some(available >> 20)
+}
+
+// Presentation and Settings can redraw at display frequency. Only launch checks need fresh data.
+pub fn recent_available_mib() -> Option<u64> {
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SAMPLE: std::cell::Cell<Option<(Instant, Option<u64>)>> = const { std::cell::Cell::new(None) };
+    }
+    SAMPLE.with(|sample| {
+        if let Some((time, value)) = sample.get()
+            && time.elapsed() < Duration::from_secs(3)
+        {
+            return value;
         }
-    }
-    None
+        let value = available_mib();
+        sample.set(Some((Instant::now(), value)));
+        value
+    })
 }
 
-#[cfg(windows)]
-fn detect_total_ram_gb() -> Option<u32> {
-    // Query physical RAM via `GlobalMemoryStatusEx` using a tiny local FFI declaration so we
-    // don't need extra `windows-sys` features.
-    #[repr(C)]
-    struct MemoryStatusEx {
-        dw_length: u32,
-        dw_memory_load: u32,
-        ull_total_phys: u64,
-        ull_avail_phys: u64,
-        ull_total_page_file: u64,
-        ull_avail_page_file: u64,
-        ull_total_virtual: u64,
-        ull_avail_virtual: u64,
-        ull_avail_extended_virtual: u64,
-    }
-    unsafe extern "system" {
-        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-    }
-    let mut st = MemoryStatusEx {
-        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-        dw_memory_load: 0,
-        ull_total_phys: 0,
-        ull_avail_phys: 0,
-        ull_total_page_file: 0,
-        ull_avail_page_file: 0,
-        ull_total_virtual: 0,
-        ull_avail_virtual: 0,
-        ull_avail_extended_virtual: 0,
-    };
-    // SAFETY: `st.dw_length` is initialized to the exact struct size as required by Win32.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
-    if ok != 0 && st.ull_total_phys > 0 {
-        Some(((st.ull_total_phys as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u32).max(1))
-    } else {
-        None
-    }
+pub fn fits(model: SttModelId, available: Option<u64>) -> bool {
+    available.is_none_or(|mib| mib >= budget_mib(model))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn detect_total_ram_gb() -> Option<u32> {
-    None
-}
+pub const LOW_MEMORY: &str = "Offline transcription unavailable due to low memory. Close other apps or download Moonshine Tiny in Settings › Present. Reading and recording can continue.";
 
 #[cfg(test)]
 mod tests {

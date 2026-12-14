@@ -298,22 +298,53 @@ pub struct BibleIndex {
     max_cached: usize,
 }
 
+fn chapter_limit(columns: usize, ram_gb: u32) -> usize {
+    let budget = if ram_gb <= 4 {
+        12
+    } else if ram_gb < 8 {
+        24
+    } else {
+        48
+    };
+    (budget / columns.max(1)).max(6)
+}
+
+#[test]
+fn chapter_cache_scales_with_ram_and_columns() {
+    assert_eq!(chapter_limit(1, 0), 12);
+    assert_eq!(chapter_limit(3, 4), 6);
+    assert_eq!(chapter_limit(2, 16), 24);
+    assert_eq!(chapter_limit(1, 8), 48);
+}
+
 impl BibleIndex {
     pub fn empty(config: BlockConfig) -> Self {
         let mut chapter_start = Vec::with_capacity(CHAPTER_COUNT + 1);
         for i in 0..=CHAPTER_COUNT {
             chapter_start.push(i * 2);
         }
-        Self { config, chapter_start, cache: HashMap::new(), lru: VecDeque::new(), max_cached: 48 }
+        Self {
+            max_cached: chapter_limit(
+                config.columns.len(),
+                crate::stt::hardware::current_profile().total_ram_gb,
+            ),
+            config,
+            chapter_start,
+            cache: HashMap::new(),
+            lru: VecDeque::new(),
+        }
     }
 
     pub fn build(library: &Library, config: BlockConfig) -> Self {
         let mut index = Self {
+            max_cached: chapter_limit(
+                config.columns.len(),
+                crate::stt::hardware::current_profile().total_ram_gb,
+            ),
             config,
             chapter_start: vec![0; CHAPTER_COUNT + 1],
             cache: HashMap::new(),
             lru: VecDeque::new(),
-            max_cached: 48,
         };
         index.recompute_counts(library);
         index

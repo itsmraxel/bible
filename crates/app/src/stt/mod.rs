@@ -257,13 +257,7 @@ impl SttController {
                 self.capture = None;
                 self.capture_owner = CaptureOwner::Idle;
             }
-            let hw = hardware::recommendation();
-            self.status = SttStatus::Error(format!(
-                "No speech model installed yet — download {} (~{} MB, recommended for your {}) to start listening.",
-                hw.model.tier_label(),
-                hw.model.approx_size_mb(),
-                hw.computer_summary
-            ));
+            self.status = SttStatus::Error(models::unavailable_reason(data_dir));
             return;
         };
 
@@ -357,6 +351,8 @@ impl SttController {
                     let _ = self.stop_recording();
                 }
             } else {
+                self.session_recorder.last_notice =
+                    Some(format!("Recording audio only. {}", models::unavailable_reason(data_dir)));
                 match AudioCapture::start(
                     source_mode,
                     preferred_device,
@@ -379,13 +375,13 @@ impl SttController {
     }
 
     pub fn stop_recording(&mut self) -> Option<SermonSummary> {
-        let summary = self.session_recorder.stop_session()?;
+        let summary = self.session_recorder.stop_session();
         if self.capture_owner == CaptureOwner::RecordingOnly {
             self.capture = None;
             self.capture_owner = CaptureOwner::Idle;
             self.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         }
-        Some(summary)
+        summary
     }
 
     pub fn stop_recording_with_handoff(

@@ -72,15 +72,32 @@ impl BibleAppShell {
     }
 
     pub(super) fn schedule_position_save(&mut self, cx: &mut Context<Self>) {
-        self.position_save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(500)).await;
-            let _ = this.update(cx, |s, cx| {
-                s.save_settings();
-                if s.backend.as_ref().is_some_and(|b| b.save_error.is_some()) {
-                    cx.notify();
-                }
-            });
-        }));
+        const DELAY: Duration = Duration::from_millis(500);
+        if self.position_save.replace(Instant::now() + DELAY).is_some() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut wait = DELAY;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let Ok(Some(remaining)) = this.update(cx, |s, cx| {
+                    let deadline = s.position_save?;
+                    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                        return Some(remaining);
+                    }
+                    s.position_save = None;
+                    s.save_settings();
+                    if s.backend.as_ref().is_some_and(|b| b.save_error.is_some()) {
+                        cx.notify();
+                    }
+                    None
+                }) else {
+                    break;
+                };
+                wait = remaining;
+            }
+        })
+        .detach();
     }
 
     pub(super) fn retry_init(&mut self, cx: &mut Context<Self>) {

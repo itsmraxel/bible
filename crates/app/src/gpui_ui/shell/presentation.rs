@@ -334,12 +334,14 @@ impl BibleAppShell {
         let is_listening = self.stt.is_active();
         let wake = self.stt_wake_callback();
 
-        // Lazily warm local ONNX semantic index when installed and presenter is active.
+        // Give speech priority over the optional semantic index.
         if self.is_presenter_active(cx)
             && let Some(b) = &self.backend
+            && matches!(self.stt.status, crate::stt::engine::SttStatus::Listening { .. })
             && !self.stt.semantic.is_ready()
             && !self.stt.semantic.is_busy()
             && !matches!(self.stt.semantic.status, crate::semantic::SemanticStatus::Error(_))
+            && crate::stt::hardware::recent_available_mib().is_none_or(|mib| mib >= 1024)
             && crate::semantic::is_model_installed(b.library.data_dir())
         {
             let wake_sem = wake.clone();

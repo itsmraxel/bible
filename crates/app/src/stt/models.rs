@@ -191,12 +191,43 @@ fn is_installed_with_ttl(data_dir: &Path, model: SttModelId, ttl: Duration) -> b
     is_installed_uncached(data_dir, model)
 }
 
-/// Returns the first installed model if any, preferring `preferred`.
+/// Keep the user's choice when possible. Under pressure try the smallest installed model first.
 pub fn first_installed(data_dir: &Path, preferred: SttModelId) -> Option<SttModelId> {
-    if is_installed(data_dir, preferred) {
-        return Some(preferred);
+    choose_model(preferred, super::hardware::available_mib(), |m| is_installed(data_dir, m))
+}
+
+fn choose_model(
+    preferred: SttModelId,
+    available: Option<u64>,
+    installed: impl Fn(SttModelId) -> bool,
+) -> Option<SttModelId> {
+    std::iter::once(preferred)
+        .chain(SttModelId::ALL.into_iter().rev())
+        .find(|&m| super::hardware::fits(m, available) && installed(m))
+}
+
+#[test]
+fn model_selection_under_pressure() {
+    use SttModelId::*;
+    assert_eq!(choose_model(ParakeetV3Int8, Some(511), |_| true), None);
+    assert_eq!(choose_model(ParakeetV3Int8, Some(512), |_| true), Some(MoonshineTiny));
+    assert_eq!(choose_model(MoonshineMedium, Some(1536), |_| true), Some(MoonshineMedium));
+    assert_eq!(choose_model(MoonshineTiny, Some(900), |m| m != MoonshineTiny), None);
+    assert_eq!(choose_model(MoonshineMedium, None, |_| true), Some(MoonshineMedium));
+}
+
+pub fn unavailable_reason(data_dir: &Path) -> String {
+    let hw = super::hardware::recommendation();
+    if SttModelId::ALL.into_iter().any(|m| is_installed(data_dir, m))
+        || !super::hardware::fits(SttModelId::MoonshineTiny, super::hardware::available_mib())
+    {
+        return super::hardware::LOW_MEMORY.into();
     }
-    SttModelId::ALL.into_iter().find(|&m| m != preferred && is_installed(data_dir, m))
+    format!(
+        "Download {} (~{} MB) in Settings › Present to transcribe offline.",
+        hw.model.tier_label(),
+        hw.model.approx_size_mb()
+    )
 }
 
 /// Removes an installed model directory from disk.
@@ -392,7 +423,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
 
         assert!(!is_installed(&tmp, SttModelId::ParakeetV3Int8));
-        assert!(first_installed(&tmp, SttModelId::ParakeetV3Int8).is_none());
+        assert!(choose_model(SttModelId::ParakeetV3Int8, Some(4096), |m| is_installed(&tmp, m)).is_none());
 
         let pdir = model_dir(&tmp, SttModelId::ParakeetV3Int8);
         fs::create_dir_all(&pdir).unwrap();
@@ -404,7 +435,10 @@ mod tests {
         assert!(!is_installed(&tmp, SttModelId::ParakeetV3Int8));
         invalidate_install_cache(&tmp, Some(SttModelId::ParakeetV3Int8));
         assert!(is_installed(&tmp, SttModelId::ParakeetV3Int8));
-        assert_eq!(first_installed(&tmp, SttModelId::MoonshineTiny), Some(SttModelId::ParakeetV3Int8));
+        assert_eq!(
+            choose_model(SttModelId::MoonshineTiny, Some(4096), |m| is_installed(&tmp, m)),
+            Some(SttModelId::ParakeetV3Int8)
+        );
 
         // `remove_model` invalidates the cache immediately.
         remove_model(&tmp, SttModelId::ParakeetV3Int8).unwrap();

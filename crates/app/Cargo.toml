@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-channel = "2"
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 bible-core = { workspace = true, default-features = true }
 anyhow.workspace = true
 serde.workspace = true

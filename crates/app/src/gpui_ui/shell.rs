@@ -103,7 +103,7 @@ pub struct BibleAppShell {
     focused: bool,
     startup_error: Option<String>,
     session_timer: Option<gpui::Task<()>>,
-    position_save: Option<gpui::Task<()>>,
+    position_save: Option<Instant>,
     backup_busy: bool,
     backend: Option<Backend>,
     history: History,
@@ -1964,7 +1964,7 @@ impl Render for BibleAppShell {
                     self.sync_scroll_position(cx);
                 }
             } else if let Some(probe) = &mut self.sidebar_probe {
-                let (toggle, delay) = probe.begin(frame_start);
+                let (toggle, delay) = probe.begin(frame_start, self.block_renders);
                 if toggle {
                     self.sidebar_open = !self.sidebar_open;
                 }
@@ -2152,7 +2152,7 @@ impl Render for BibleAppShell {
                 window.request_animation_frame();
             }
         } else if self.sidebar_probe.is_some() && self.backend.is_some() {
-            let report = self.sidebar_probe.as_mut().unwrap().end(frame_start, self.block_renders);
+            let report = self.sidebar_probe.as_mut().unwrap().end(frame_start);
             if let Some(json) = report {
                 println!("{json}");
                 cx.quit();

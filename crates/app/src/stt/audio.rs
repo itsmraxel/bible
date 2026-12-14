@@ -36,7 +36,7 @@ pub type RecorderSink = Arc<Mutex<Option<SyncSender<Vec<f32>>>>>;
 
 // The desktop process owns one capture controller. Producers never wait on a full queue.
 static RECORDING_LOSS: AtomicU64 = AtomicU64::new(0);
-static SPEECH_LOSS: AtomicU64 = AtomicU64::new(0);
+pub(super) static SPEECH_LOSS: AtomicU64 = AtomicU64::new(0);
 
 fn offer(tx: &SyncSender<Vec<f32>>, samples: Vec<f32>, loss: &AtomicU64) {
     if let Err(std::sync::mpsc::TrySendError::Full(chunk)) = tx.try_send(samples) {

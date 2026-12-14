@@ -146,12 +146,17 @@ pub struct SidebarProbe {
     frames_per_toggle: Vec<u32>,
     renders_per_toggle: Vec<u64>,
     idle_frames: u32,
+    trace: bool,
 }
 
 impl SidebarProbe {
     pub fn from_env() -> Option<Self> {
         let toggles = std::env::var("BIBLE_RS_SIDEBAR_PROBE").ok()?.parse().unwrap_or(8);
-        Some(Self {
+        Some(Self::new(toggles))
+    }
+
+    fn new(toggles: u32) -> Self {
+        Self {
             toggles_left: toggles,
             next: Instant::now() + SETTLE,
             toggled: None,
@@ -162,11 +167,19 @@ impl SidebarProbe {
             frames_per_toggle: Vec::new(),
             renders_per_toggle: Vec::new(),
             idle_frames: 0,
-        })
+            trace: std::env::var("BIBLE_RS_SIDEBAR_PROBE_TRACE").is_ok_and(|v| v == "1"),
+        }
     }
 
     /// Returns `(should_toggle_now, delay_until_next_wake)`.
-    pub fn begin(&mut self, now: Instant) -> (bool, Duration) {
+    pub fn begin(&mut self, now: Instant, renders: u64) -> (bool, Duration) {
+        // Item layout follows Render::render. Charge it to the previous measured frame.
+        if self.last.is_some()
+            && let Some(total) = self.renders_per_toggle.last_mut()
+        {
+            *total += renders.saturating_sub(self.renders_seen);
+        }
+        self.renders_seen = renders;
         let toggle = self.toggles_left > 0 && now >= self.next;
         if toggle {
             self.toggles_left -= 1;
@@ -179,36 +192,42 @@ impl SidebarProbe {
         (toggle, self.next.saturating_duration_since(now))
     }
 
-    pub fn end(&mut self, start: Instant, renders: u64) -> Option<String> {
-        let new_renders = renders - self.renders_seen.min(renders);
-        self.renders_seen = renders;
+    pub fn end(&mut self, start: Instant) -> Option<String> {
         match self.toggled.filter(|t| start.duration_since(*t) < WINDOW) {
             Some(_) => {
                 let shell_build_ms = start.elapsed().as_secs_f64() * 1000.0;
                 self.shell_build_ms.push(shell_build_ms);
                 let interval = self.last.map(|last| start.duration_since(last).as_secs_f64() * 1000.0);
+                if self.trace {
+                    eprintln!(
+                        "toggle={} interval_ms={:.3} build_ms={shell_build_ms:.3}",
+                        self.frames_per_toggle.len(),
+                        interval.unwrap_or_default()
+                    );
+                }
                 self.intervals.extend(interval);
                 self.last = Some(start);
-                if let (Some(f), Some(l)) =
-                    (self.frames_per_toggle.last_mut(), self.renders_per_toggle.last_mut())
-                {
+                if let Some(f) = self.frames_per_toggle.last_mut() {
                     *f += 1;
-                    *l += new_renders;
                 }
             }
-            None if self.toggled.is_some() => self.idle_frames += 1,
+            None if self.toggled.is_some() => {
+                self.last = None;
+                self.idle_frames += 1;
+            }
             None => {}
         }
-        let done = self.toggles_left == 0 && self.toggled.is_none_or(|t| t.elapsed() >= WINDOW);
+        let done = self.toggles_left == 0 && self.toggled.is_none_or(|t| start.duration_since(t) >= WINDOW);
         done.then(|| self.report())
     }
 
     fn report(&mut self) -> String {
         let (mean, p50, p95, p99, max) = stats(&mut self.shell_build_ms);
         let (imean, ip50, ip95, _, imax) = stats(&mut self.intervals);
+        let samples = self.intervals.len();
         let long = self.intervals.iter().filter(|i| **i > ip50 * 1.5).count();
         format!(
-            "{{\"engine\":\"gpui\",\"toggles\":{},\"frames_per_toggle\":{:?},\"block_renders_per_toggle\":{:?},\"shell_build_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}},\"long_intervals\":{long},\"idle_frames\":{}}}",
+            "{{\"engine\":\"gpui\",\"toggles\":{},\"frames_per_toggle\":{:?},\"block_renders_per_toggle\":{:?},\"shell_build_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}},\"interval_samples\":{samples},\"long_intervals\":{long},\"idle_frames\":{}}}",
             self.frames_per_toggle.len(),
             self.frames_per_toggle,
             self.renders_per_toggle,
@@ -242,4 +261,21 @@ fn scroll_report_is_emitted_once() {
     let json = probe.record_frame(Instant::now(), 1).unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["frames"], 2);
     assert!(probe.record_frame(Instant::now(), 1).is_none());
+}
+
+#[test]
+fn sidebar_counts_layout_after_each_toggle() {
+    let mut probe = SidebarProbe::new(2);
+    let start = probe.next;
+    for (i, count) in [4756, 4766, 4787].into_iter().enumerate() {
+        let time = start + PERIOD * i as u32;
+        probe.begin(time, count);
+        if let Some(json) = probe.end(time) {
+            let report = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+            assert_eq!(report["block_renders_per_toggle"], serde_json::json!([10, 21]));
+            assert_eq!(report["interval_samples"], 0);
+            return;
+        }
+    }
+    panic!("missing report");
 }

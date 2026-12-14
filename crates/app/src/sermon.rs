@@ -147,6 +147,7 @@ pub struct StreamingWavWriter {
     since_header_flush: u64,
     total_samples: u64,
     file: Option<File>,
+    pcm_buf: Vec<u8>,
     part_paths: Vec<PathBuf>,
 }
 
@@ -165,6 +166,7 @@ impl StreamingWavWriter {
             since_header_flush: 0,
             total_samples: 0,
             file: None,
+            pcm_buf: Vec::with_capacity(8192),
             part_paths: Vec::new(),
         };
         writer.open_next_part()?;
@@ -216,7 +218,6 @@ impl StreamingWavWriter {
     /// the next numbered WAV part when `max_part_samples` is reached.
     pub fn write_f32(&mut self, samples: &[f32]) -> Result<()> {
         let mut offset = 0;
-        let mut pcm_buf = Vec::with_capacity(samples.len().min(4096) * 2);
 
         while offset < samples.len() {
             if self.part_samples >= self.max_part_samples {
@@ -224,14 +225,14 @@ impl StreamingWavWriter {
             }
             let room = (self.max_part_samples - self.part_samples) as usize;
             let take = (samples.len() - offset).min(room).min(4096);
-            pcm_buf.clear();
+            self.pcm_buf.clear();
             for &s in &samples[offset..offset + take] {
                 let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
                 let q = (clamped * 32767.0).round() as i16;
-                pcm_buf.extend_from_slice(&q.to_le_bytes());
+                self.pcm_buf.extend_from_slice(&q.to_le_bytes());
             }
             if let Some(file) = self.file.as_mut() {
-                file.write_all(&pcm_buf)?;
+                file.write_all(&self.pcm_buf)?;
             }
             offset += take;
             self.part_samples += take as u64;
@@ -419,7 +420,7 @@ pub struct SermonRecorder {
     session_dir: PathBuf,
     title: String,
     audio_tx: Option<SyncSender<Vec<f32>>>,
-    writer_thread: Option<JoinHandle<()>>,
+    writer_thread: Option<JoinHandle<Result<()>>>,
     samples_written: Arc<AtomicU64>,
     part_count: Arc<AtomicU32>,
     events: Vec<SermonEvent>,
@@ -455,22 +456,14 @@ impl SermonRecorder {
             .name("sermon-wav-writer".into())
             .spawn(move || {
                 let mut writer =
-                    match StreamingWavWriter::create(&dir_bg, RECORDING_SAMPLE_RATE, DEFAULT_MAX_PART_SECS) {
-                        Ok(w) => w,
-                        Err(e) => {
-                            eprintln!("bible-rs sermon recorder error: {e}");
-                            return;
-                        }
-                    };
+                    StreamingWavWriter::create(&dir_bg, RECORDING_SAMPLE_RATE, DEFAULT_MAX_PART_SECS)?;
                 while let Ok(chunk) = rx.recv() {
-                    if let Err(e) = writer.write_f32(&chunk) {
-                        eprintln!("bible-rs sermon WAV write error: {e}");
-                        break;
-                    }
+                    writer.write_f32(&chunk)?;
                     written_bg.store(writer.total_samples(), Ordering::Relaxed);
                     parts_bg.store(writer.part_count(), Ordering::Relaxed);
                 }
-                let _ = writer.finish();
+                writer.finish()?;
+                Ok(())
             })
             .context("spawn sermon-wav-writer thread")?;
 
@@ -557,7 +550,7 @@ impl SermonRecorder {
         }
         self.audio_tx.take();
         if let Some(h) = self.writer_thread.take() {
-            let _ = h.join();
+            h.join().map_err(|_| anyhow!("Recording writer stopped unexpectedly"))??;
         }
         if let Some(mut f) = self.events_file.take() {
             let _ = f.flush();
@@ -1031,11 +1024,7 @@ impl BatchTranscriber {
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let Some(model) = models::first_installed(&data_dir, preferred_model) else {
-            return Err(anyhow!(
-                "No local speech model installed yet — download {} (~{} MB) first.",
-                preferred_model.short_label(),
-                preferred_model.approx_size_mb()
-            ));
+            return Err(anyhow!(models::unavailable_reason(&data_dir)));
         };
         let parts = discover_wav_parts(&sermon_dir);
         if parts.is_empty() {
@@ -1134,18 +1123,25 @@ fn run_staged_transcription(
     let chunks_done = std::sync::atomic::AtomicUsize::new(0);
     let mut secs_processed = 0.0f64;
 
+    let failure = std::cell::Cell::new(None);
     let mut emit_chunk = |chunk: SpeechChunk| {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        if let Ok(text) = transcriber.transcribe_16k(&chunk.samples_16k) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                clean_events.push(SermonEvent::Transcript {
-                    start_secs: chunk.start_secs,
-                    end_secs: chunk.end_secs,
-                    text: trimmed.to_string(),
-                });
+        match transcriber.transcribe_16k(&chunk.samples_16k) {
+            Err(e) => {
+                failure.set(Some(e));
+                return;
+            }
+            Ok(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    clean_events.push(SermonEvent::Transcript {
+                        start_secs: chunk.start_secs,
+                        end_secs: chunk.end_secs,
+                        text: trimmed.to_string(),
+                    });
+                }
             }
         }
         let done = chunks_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1191,10 +1187,16 @@ fn run_staged_transcription(
             secs_processed += got as f64 / reader.sample_rate.max(1) as f64;
             let at16 = resampler.process(&mono_buf);
             splitter.push_16k(&at16, &mut emit_chunk);
+            if let Some(e) = failure.take() {
+                anyhow::bail!("Offline transcription failed: {e}");
+            }
         }
     }
 
     splitter.flush(&mut emit_chunk);
+    if let Some(e) = failure.take() {
+        anyhow::bail!("Offline transcription failed: {e}");
+    }
     let chunks_done = chunks_done.load(Ordering::Relaxed);
 
     if cancel.load(Ordering::Relaxed) {
@@ -1268,6 +1270,31 @@ mod tests {
         let p = std::env::temp_dir().join(format!("bible-rs-sermon-{tag}-{nanos}"));
         let _ = fs::create_dir_all(&p);
         p
+    }
+
+    #[test]
+    #[ignore = "writes 173 MB of synthetic audio"]
+    fn sustained_recording() {
+        let dir = temp_dir("sustained");
+        let sink: RecorderSink = Default::default();
+        let recorder = SermonRecorder::start(&dir, &sink).unwrap();
+        let tx = sink.lock().unwrap().clone().unwrap();
+        for _ in 0..180_000 {
+            tx.send(vec![0.25; 480]).unwrap();
+        }
+        drop(tx);
+        let summary = recorder.stop(&sink).unwrap();
+        let mut frames = 0;
+        let mut buf = Vec::new();
+        for path in discover_wav_parts(&summary.dir) {
+            let mut reader = WavSampleReader::open(&path).unwrap();
+            while reader.read_mono_f32(4096, &mut buf).unwrap() > 0 {
+                assert!(buf.iter().all(|v| (v - 0.25).abs() < 0.001));
+                frames += buf.len();
+            }
+        }
+        assert_eq!(frames, 86_400_000);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
