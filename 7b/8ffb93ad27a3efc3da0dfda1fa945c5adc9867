@@ -1,0 +1,18 @@
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 1746-1816
+crates/app/src/presenter/stage.rs
+  h_f2e9db15305491 671-679,691,693,709
+crates/core/src/online/mod.rs
+  h_f2e9db15305491 368-370,377,911-945
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7b8ffb93ad27a3efc3da0dfda1fa945c5adc9867",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
