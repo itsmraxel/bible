@@ -33,12 +33,22 @@ probe() {
 import json, os, resource, subprocess, sys
 binary, name, count = sys.argv[1:]
 env = dict(os.environ, **{f"BIBLE_RS_{name}_PROBE": count})
-out = subprocess.run([binary], env=env, stdout=subprocess.PIPE, text=True, check=True, timeout=90)
+# Long runs must start at Genesis to distinguish a complete traversal from a stalled list.
+if name == "SCROLL" and int(count) > 900:
+    import sqlite3
+    with sqlite3.connect(os.path.join(env["BIBLE_RS_HOME"], "study.sqlite")) as db:
+        row = db.execute("SELECT value FROM settings WHERE key='app'").fetchone()
+        settings = json.loads(row[0]) if row else {}
+        settings.update(chapter=0, verse=1)
+        db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('app', ?)", (json.dumps(settings),))
+    db.close()
+out = subprocess.run([binary], env=env, stdout=subprocess.PIPE, text=True, check=True, timeout=max(90, int(count) / 30) if name == "SCROLL" else 90)
 report = json.loads(out.stdout.strip().splitlines()[-1])
 rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 report["peak_rss_mib"] = round(rss / (1024**2 if sys.platform == "darwin" else 1024), 1)
 if name == "SCROLL":
-    assert report["frames"] == int(count) and report["frame_interval_ms"]["p95"] > 0, report
+    assert report["frames"] == int(count) or (report.get("reached_end") and report["chapters_crossed"] == 1189), report
+    assert report["frame_interval_ms"]["p95"] > 0, report
     if int(count) >= 900:
         assert report["chapters_crossed"] > 2, report
 print(json.dumps(report))

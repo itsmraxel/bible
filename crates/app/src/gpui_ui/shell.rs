@@ -255,6 +255,11 @@ impl BibleAppShell {
         shell.reader.list_state.set_scroll_handler(move |ev, _window, cx| {
             let top_item_ix = ev.visible_range.start;
             let _ = shell_weak.update(cx, |this, cx| {
+                // The probe uses scroll_to, which bypasses this pointer handler.
+                // Once a person takes over, never force the next position or publish a timing.
+                if this.scroll_probe.take().is_some() {
+                    eprintln!("Scroll benchmark interrupted by manual scrolling.");
+                }
                 this.sync_scroll_position_at(top_item_ix, cx);
             });
         });
@@ -1956,7 +1961,7 @@ impl Render for BibleAppShell {
                 let list = &self.reader.list_state;
                 if list.viewport_bounds().size.height > px(0.) {
                     let top = list.logical_scroll_top().item_ix;
-                    displayed_chapter = self.reader.index.locate(top).map(|(ch, _)| ch.0);
+                    displayed_chapter = self.reader.index.locate(top).map(|(ch, _)| (ch.0, top));
                     list.scroll_to(gpui::ListOffset {
                         item_ix: (top + 1).min(list.item_count().saturating_sub(1)),
                         offset_in_item: px(0.),
@@ -2143,7 +2148,7 @@ impl Render for BibleAppShell {
                 .scroll_probe
                 .as_mut()
                 .zip(displayed_chapter)
-                .and_then(|(probe, ch)| probe.record_frame(frame_start, ch));
+                .and_then(|(probe, (ch, top))| probe.record_frame(frame_start, ch, top));
             if let Some(json) = done {
                 println!("{json}");
                 self.scroll_probe = None;

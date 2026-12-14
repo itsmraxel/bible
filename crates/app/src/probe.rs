@@ -78,6 +78,7 @@ pub struct ScrollProbe {
     target_frames: u32,
     frames_done: u32,
     last_frame: Option<Instant>,
+    previous_top: Option<usize>,
     shell_build_ms: Vec<f64>,
     intervals_ms: Vec<f64>,
     chapters: HashSet<u16>,
@@ -92,6 +93,7 @@ impl ScrollProbe {
             target_frames,
             frames_done: 0,
             last_frame: None,
+            previous_top: None,
             shell_build_ms: Vec::with_capacity(target_frames as usize),
             intervals_ms: Vec::with_capacity(target_frames as usize),
             chapters: HashSet::new(),
@@ -107,11 +109,17 @@ impl ScrollProbe {
         stalled
     }
 
-    pub fn record_frame(&mut self, frame_start: Instant, chapter_idx: u16) -> Option<String> {
+    pub fn record_frame(&mut self, frame_start: Instant, chapter_idx: u16, top: usize) -> Option<String> {
         if self.frames_done >= self.target_frames {
             return None;
         }
         let shell_build_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        // GPUI clamps the top row before the final item to fill the viewport.
+        if self.previous_top.replace(top) == Some(top) && chapter_idx == bible_core::books::ChapterIdx::LAST.0
+        {
+            self.target_frames = self.frames_done;
+            return Some(self.report(true));
+        }
         self.shell_build_ms.push(shell_build_ms);
         if let Some(prev) = self.last_frame {
             self.intervals_ms.push(frame_start.duration_since(prev).as_secs_f64() * 1000.0);
@@ -119,14 +127,14 @@ impl ScrollProbe {
         self.last_frame = Some(frame_start);
         self.chapters.insert(chapter_idx);
         self.frames_done += 1;
-        (self.frames_done == self.target_frames).then(|| self.report())
+        (self.frames_done == self.target_frames).then(|| self.report(false))
     }
 
-    fn report(&mut self) -> String {
+    fn report(&mut self, reached_end: bool) -> String {
         let (mean, p50, p95, p99, max) = stats(&mut self.shell_build_ms);
         let (imean, ip50, ip95, _, imax) = stats(&mut self.intervals_ms);
         format!(
-            "{{\"engine\":\"gpui\",\"frames\":{},\"redraw_retries\":{},\"chapters_crossed\":{},\"shell_build_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}}}}",
+            "{{\"engine\":\"gpui\",\"frames\":{},\"reached_end\":{reached_end},\"redraw_retries\":{},\"chapters_crossed\":{},\"shell_build_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}}}}",
             self.frames_done,
             self.redraw_retries,
             self.chapters.len(),
@@ -253,14 +261,24 @@ fn scroll_report_is_emitted_once() {
         target_frames: 2,
         frames_done: 0,
         last_frame: None,
+        previous_top: None,
         shell_build_ms: vec![],
         intervals_ms: vec![],
         chapters: HashSet::new(),
     };
-    assert!(probe.record_frame(Instant::now(), 0).is_none());
-    let json = probe.record_frame(Instant::now(), 1).unwrap();
+    assert!(probe.record_frame(Instant::now(), 0, 0).is_none());
+    let json = probe.record_frame(Instant::now(), 1, 1).unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["frames"], 2);
-    assert!(probe.record_frame(Instant::now(), 1).is_none());
+    assert!(probe.record_frame(Instant::now(), 1, 1).is_none());
+
+    probe.target_frames = 4500;
+    let last = bible_core::books::ChapterIdx::LAST.0;
+    assert!(probe.record_frame(Instant::now(), last, 5000).is_none());
+    let end = probe.record_frame(Instant::now(), last, 5000).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&end).unwrap();
+    assert_eq!(report["reached_end"], true);
+    assert_eq!(report["frames"], 3);
+    assert!(probe.record_frame(Instant::now(), last, 5000).is_none());
 }
 
 #[test]

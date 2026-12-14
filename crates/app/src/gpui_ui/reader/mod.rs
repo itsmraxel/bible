@@ -1284,6 +1284,24 @@ mod tests {
         vcx.run_until_parked();
         let anchored_last = harness.update(&mut vcx, |h, _| h.reader.visible_anchor(&h.library));
         assert_eq!(anchored_last.map(|(c, _)| c), Some(ChapterIdx::LAST));
+
+        // A real pointer event must move the viewport back up from Revelation 22.
+        let list = harness.update(&mut vcx, |h, _| h.reader.list_state.clone());
+        let before = list.logical_scroll_top();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: list.viewport_bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(360.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        vcx.run_until_parked();
+        let after = list.logical_scroll_top();
+        assert!(
+            after.item_ix < before.item_ix
+                || (after.item_ix == before.item_ix && after.offset_in_item < before.offset_in_item),
+            "{before:?} -> {after:?}"
+        );
     }
 
     #[gpui::test]
