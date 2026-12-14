@@ -1,0 +1,22 @@
+.github/workflows/ci.yml
+  h_f2e9db15305491 25
+DECISIONS.md
+  h_f2e9db15305491 170-172
+crates/app/Cargo.toml
+  h_f2e9db15305491 41,48,53
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 16-17,256,261,2214-2244,2246-2247,2436-2438,2440-2470,2474-2478,2480,2482-2483,2486-2513,2515-2516,2536-2537,2556,2684-2698,2700-2702,3598-3604
+crates/app/src/stt/mod.rs
+  h_f2e9db15305491 630-632,643,647,652,657
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f871be6797666674fb0a9177357464bd1bcaa3f6",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
