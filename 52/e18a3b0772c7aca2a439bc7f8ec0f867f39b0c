@@ -1,0 +1,24 @@
+crates/app/src/app.rs
+  h_f2e9db15305491 2399-2400
+crates/app/src/deep_link.rs
+  h_f2e9db15305491 9,13-14,17,23-25,30-32,118-119,134-135,143-157
+crates/app/src/gpui_ui/mod.rs
+  h_f2e9db15305491 8
+crates/app/src/gpui_ui/text_input.rs
+  h_f2e9db15305491 1-1006
+crates/app/src/lib.rs
+  h_f2e9db15305491 262-263
+crates/app/src/updater/mod.rs
+  h_f2e9db15305491 18,99-100,112,115-117,128,195-196
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "52e18a3b0772c7aca2a439bc7f8ec0f867f39b0c",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
