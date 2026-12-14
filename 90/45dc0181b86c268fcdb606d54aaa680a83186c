@@ -1,0 +1,14 @@
+.cargo/config.toml
+  h_f2e9db15305491 1-2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9045dc0181b86c268fcdb606d54aaa680a83186c",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
