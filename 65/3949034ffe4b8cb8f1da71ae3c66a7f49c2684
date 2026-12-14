@@ -1,0 +1,16 @@
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 2371-2373,2376-2411
+crates/app/src/presenter/voice.rs
+  h_f2e9db15305491 1549-1563,1567-1570,1573-1574,1594-1595,1600-1605,1609-1610,1612-1619,1639,1642-1661
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "653949034ffe4b8cb8f1da71ae3c66a7f49c2684",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
