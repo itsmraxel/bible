@@ -52,6 +52,13 @@ fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp "$BIN" "$STAGE/hephzibah-bible.exe"
+# Bundle DirectML.dll alongside the executable when built with ort-sys prebuilts.
+for dml in "$(dirname "$BIN")/DirectML.dll" "$(dirname "$BIN")/build/DirectML.dll"; do
+  if [[ -f "$dml" ]]; then
+    cp "$dml" "$STAGE/DirectML.dll"
+    break
+  fi
+done
 cp LICENSE "$STAGE/LICENSE.txt"
 cp crates/app/assets/fonts/OFL-Inter.txt crates/app/assets/fonts/OFL-Literata.txt "$STAGE/"
 

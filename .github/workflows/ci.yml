@@ -50,6 +50,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Prepare ort-sys build directories (Cargo 1.95 build-dir layout)
+        run: |
+          mkdir -p target/debug/build/examples target/debug/build/deps target/release/build/examples target/release/build/deps
+          echo "$(cygpath -w "$(pwd)/target/debug/build")" >> "$GITHUB_PATH"
+          echo "$(cygpath -w "$(pwd)/target/release/build")" >> "$GITHUB_PATH"
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
