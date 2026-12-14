@@ -13,8 +13,8 @@ use bible_core::library::Library;
 use bible_core::study::{HighlightColor, StudyStore};
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    IntoElement, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px,
-    size,
+    IntoElement, PathPromptOptions, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point,
+    prelude::*, px, size,
 };
 
 use crate::app::{History, Init, Settings};
@@ -253,11 +253,12 @@ impl BibleAppShell {
         if let Some(probe) = &mut self.startup_probe {
             probe.mark_init_applied();
         }
+        let system_reduce_motion = cx.reduce_motion();
         self.presenter_model.update(cx, |m, _| {
             m.presenter = crate::presenter::Presenter::from_settings(&init.settings);
             m.app_theme = theme;
             m.red_letters = init.settings.typo.red_letters;
-            m.reduce_motion = init.settings.reduce_motion;
+            m.reduce_motion = init.settings.reduce_motion || system_reduce_motion;
         });
         self.backend = Some(Backend { study: init.study, library: init.library, settings: init.settings });
         self.sync_reader();
@@ -2210,27 +2211,40 @@ impl BibleAppShell {
                 return;
             }
             SettingsEvent::ImportTranslationFile => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import Bible Translation (.bbl, USFM, OSIS, Zefania, SWORD)")
-                    .add_filter("Bible files", &["bbl", "usfm", "sfm", "xml", "osis", "zip"])
-                    .pick_file()
-                    && let Some(b) = &self.backend
-                {
-                    let dst_dir = b.library.data_dir().join("translations");
-                    let _ = std::fs::create_dir_all(&dst_dir);
-                    if path.extension().is_some_and(|e| e == "bbl") {
-                        let name = path.file_name().unwrap_or_default();
-                        match std::fs::copy(&path, dst_dir.join(name)) {
-                            Ok(_) => self.push_toast("Imported .bbl file — restart to load", cx),
-                            Err(e) => self.push_toast(format!("Import failed: {e}"), cx),
-                        }
-                    } else {
-                        self.push_toast(
-                            format!("Selected {} — use CLI `import` to compile into .bbl", path.display()),
-                            cx,
-                        );
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import Bible Translation (.bbl, USFM, OSIS, Zefania, SWORD)".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(b) = &this.backend {
+                                let dst_dir = b.library.data_dir().join("translations");
+                                let _ = std::fs::create_dir_all(&dst_dir);
+                                if path.extension().is_some_and(|e| e == "bbl") {
+                                    let name = path.file_name().unwrap_or_default();
+                                    match std::fs::copy(&path, dst_dir.join(name)) {
+                                        Ok(_) => this.push_toast("Imported .bbl file — restart to load", cx),
+                                        Err(e) => this.push_toast(format!("Import failed: {e}"), cx),
+                                    }
+                                } else {
+                                    this.push_toast(
+                                        format!(
+                                            "Selected {} — use CLI `import` to compile into .bbl",
+                                            path.display()
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
                     }
-                }
+                })
+                .detach();
             }
             SettingsEvent::AddNetBible => {
                 let msg = if let Some(b) = &mut self.backend {
@@ -2419,66 +2433,87 @@ impl BibleAppShell {
                 }
             }
             SettingsEvent::ExportStudy(kind) => {
-                let (ext, label) = match kind {
-                    crate::actions::ExportKind::Json => ("json", "JSON"),
-                    crate::actions::ExportKind::Markdown => ("md", "Markdown"),
+                let ext = match kind {
+                    crate::actions::ExportKind::Json => "json",
+                    crate::actions::ExportKind::Markdown => "md",
                 };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title(format!("Export study data as {label}"))
-                    .set_file_name(format!("hephzibah-study.{ext}"))
-                    .save_file()
-                {
-                    let msg = if let Some(b) = &self.backend {
-                        let [highlights, notes, bookmarks, history] = b.settings.export_include;
-                        let include = bible_core::study::Include { highlights, notes, bookmarks, history };
-                        let trans = b
-                            .library
-                            .load(&b.settings.translation)
-                            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
-                        match trans {
-                            Ok(t) => {
-                                let text = |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
-                                let abbrev = t.meta.abbrev.clone();
-                                let res = match kind {
-                                    crate::actions::ExportKind::Json => {
-                                        b.study.export_json_with(&abbrev, text, include)
+                let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+                let suggested = format!("hephzibah-study.{ext}");
+                let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            let msg = if let Some(b) = &this.backend {
+                                let [highlights, notes, bookmarks, history] = b.settings.export_include;
+                                let include =
+                                    bible_core::study::Include { highlights, notes, bookmarks, history };
+                                let trans = b
+                                    .library
+                                    .load(&b.settings.translation)
+                                    .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
+                                match trans {
+                                    Ok(t) => {
+                                        let text =
+                                            |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
+                                        let abbrev = t.meta.abbrev.clone();
+                                        let res = match kind {
+                                            crate::actions::ExportKind::Json => {
+                                                b.study.export_json_with(&abbrev, text, include)
+                                            }
+                                            crate::actions::ExportKind::Markdown => {
+                                                Ok(b.study.export_markdown_with(&abbrev, text, include))
+                                            }
+                                        };
+                                        match res.and_then(|body| Ok(std::fs::write(&path, body)?)) {
+                                            Ok(()) => format!("Exported to {}", path.display()),
+                                            Err(e) => format!("Export failed: {e}"),
+                                        }
                                     }
-                                    crate::actions::ExportKind::Markdown => {
-                                        Ok(b.study.export_markdown_with(&abbrev, text, include))
-                                    }
-                                };
-                                match res.and_then(|body| Ok(std::fs::write(&path, body)?)) {
-                                    Ok(()) => format!("Exported to {}", path.display()),
                                     Err(e) => format!("Export failed: {e}"),
                                 }
+                            } else {
+                                String::new()
+                            };
+                            if !msg.is_empty() {
+                                this.push_toast(msg, cx);
                             }
-                            Err(e) => format!("Export failed: {e}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    if !msg.is_empty() {
-                        self.push_toast(msg, cx);
+                        });
                     }
-                }
+                })
+                .detach();
             }
             SettingsEvent::ImportStudy => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Study Backup", &["json"]).pick_file() {
-                    let msg = if let Some(b) = &mut self.backend {
-                        match std::fs::read_to_string(&path)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|s| b.study.import_json(&s))
-                        {
-                            Ok((h, n, bm)) => format!("Imported {h} highlights, {n} notes, {bm} bookmarks"),
-                            Err(e) => format!("Import failed: {e}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    if !msg.is_empty() {
-                        self.push_toast(msg, cx);
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import Study Backup (.json)".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            let msg = if let Some(b) = &mut this.backend {
+                                match std::fs::read_to_string(&path)
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|s| b.study.import_json(&s))
+                                {
+                                    Ok((h, n, bm)) => {
+                                        format!("Imported {h} highlights, {n} notes, {bm} bookmarks")
+                                    }
+                                    Err(e) => format!("Import failed: {e}"),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if !msg.is_empty() {
+                                this.push_toast(msg, cx);
+                            }
+                        });
                     }
-                }
+                })
+                .detach();
             }
             SettingsEvent::ToggleBackupAuto => {
                 if let Some(b) = &mut self.backend {
@@ -2498,7 +2533,8 @@ impl BibleAppShell {
             }
             SettingsEvent::RevealDataDir => {
                 if let Some(b) = &self.backend {
-                    crate::app::reveal(b.library.data_dir());
+                    let dir = b.library.data_dir().to_path_buf();
+                    cx.reveal_path(&dir);
                 }
             }
             SettingsEvent::RequestEraseStudy => {
@@ -2517,7 +2553,7 @@ impl BibleAppShell {
                 self.push_toast("Erased study data (backup saved first)", cx);
             }
             SettingsEvent::OpenReleaseNotes => {
-                crate::app::open_url(crate::updater::RELEASES);
+                cx.open_url(crate::updater::RELEASES);
             }
             SettingsEvent::CheckForUpdates => {
                 crate::updater::check_for_updates(true);
@@ -2645,19 +2681,25 @@ impl BibleAppShell {
             }
             OverlayEvent::ShareSavePng => {
                 let opts = self.settings().map(|s| s.share.clone()).unwrap_or_default();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Save Verse Card Image")
-                    .set_file_name("verse-card.png")
-                    .save_file()
-                {
-                    match render_verse_card_png(&self.share_sheet, &opts)
-                        .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
-                    {
-                        Ok(()) => self.push_toast(format!("Saved PNG to {}", path.display()), cx),
-                        Err(e) => self.push_toast(format!("PNG export failed: {e}"), cx),
+                let dir = dirs::picture_dir()
+                    .or_else(dirs::document_dir)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(std::env::temp_dir);
+                let rx = cx.prompt_for_new_path(&dir, Some("verse-card.png"));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            match render_verse_card_png(&this.share_sheet, &opts)
+                                .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
+                            {
+                                Ok(()) => this.push_toast(format!("Saved PNG to {}", path.display()), cx),
+                                Err(e) => this.push_toast(format!("PNG export failed: {e}"), cx),
+                            }
+                        });
                     }
-                    return;
-                }
+                })
+                .detach();
+                return;
             }
             OverlayEvent::ShortcutsClose => {
                 self.shortcuts_open = false;
@@ -3546,7 +3588,6 @@ pub fn run_gpui() -> anyhow::Result<()> {
         .spawn(move || crate::app::initialize(dir, online_notify))
         .expect("spawn gpui-init thread");
 
-    crate::deep_link::install();
     {
         let tx = wake_tx.clone();
         crate::deep_link::set_wakeup(Arc::new(move || {
@@ -3554,7 +3595,13 @@ pub fn run_gpui() -> anyhow::Result<()> {
         }));
     }
 
-    application().run(move |cx: &mut App| {
+    let app = application();
+    app.on_open_urls(|urls| {
+        for url in urls {
+            crate::deep_link::open(&url);
+        }
+    });
+    app.run(move |cx: &mut App| {
         if let Err(e) = theme::register_fonts(cx) {
             eprintln!("warning: failed to register bundled fonts: {e:#}");
         }

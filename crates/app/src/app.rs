@@ -259,58 +259,6 @@ pub fn last_backup(data_dir: &Path) -> Option<(i64, u64)> {
         .max_by_key(|(at, _)| *at)
 }
 
-/// Opens a folder in the system's file browser.
-pub fn reveal(path: &Path) {
-    #[cfg(windows)]
-    shell_open(path.as_os_str());
-    #[cfg(not(windows))]
-    {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        let _ = std::process::Command::new(opener).arg(path).spawn();
-    }
-}
-
-/// Opens a web page in the browser.
-pub fn open_url(url: &str) {
-    #[cfg(windows)]
-    shell_open(std::ffi::OsStr::new(url));
-    #[cfg(not(windows))]
-    {
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        let _ = std::process::Command::new(opener).arg(url).spawn();
-    }
-}
-
-/// Windows: opens a folder in File Explorer or a link in the default browser.
-#[cfg(windows)]
-pub fn shell_open(target: &std::ffi::OsStr) {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
-    };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let wide: Vec<u16> = target.encode_wide().chain([0]).collect();
-    let open: Vec<u16> = "open".encode_utf16().chain([0]).collect();
-    // SAFETY: both strings are NUL-terminated and outlive the call.
-    unsafe {
-        let com =
-            CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            open.as_ptr(),
-            wide.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
-        if com >= 0 {
-            CoUninitialize();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

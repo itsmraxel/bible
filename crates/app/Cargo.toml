@@ -23,7 +23,6 @@ serde_json.workspace = true
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["runtime_shaders", "wayland", "x11"] }
 unicode-segmentation = "1"
-rfd = "0.17"
 dirs = "6"
 
 # PNG encoding for shared verse images.
@@ -39,34 +38,25 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# macOS: CoreML STT acceleration, Apple Events deep links, Sparkle updates, and Reduce Motion check.
+# macOS: CoreML STT acceleration and Sparkle / legacy bundle retirement.
 [target.'cfg(target_os = "macos")'.dependencies]
 transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-coreml"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std",
-    "NSAccessibility",
-    "NSWorkspace",
-] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
-    "NSAppleEventDescriptor",
-    "NSAppleEventManager",
     "NSBundle",
+    "NSFileManager",
     "NSString",
     "NSURL",
 ] }
 
-# Windows: DirectML STT acceleration, local time, console attachment, ShellExecute, and updates.
+# Windows: DirectML STT acceleration, local time, console attachment, and updates.
 [target.'cfg(windows)'.dependencies]
 transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-directml"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Time",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 sha2 = "0.10"
 

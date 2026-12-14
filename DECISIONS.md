@@ -167,8 +167,9 @@ migrated file still reads its highlights but can't save new ones.
 - **Unified transparent titlebar via GPUI `TitlebarOptions`.** `TitlebarOptions { appears_transparent: true, traffic_light_position }` positions macOS traffic lights directly on the 52 pt titlebar centerline (`y = 26`, derived from `design-tokens.json`) without custom `NSToolbar` or `NoDragView` AppKit shims.
 - **Dual-screen Presenter via `cx.open_window`.** Opening the Projector Window spawns a native
   chromeless GPUI window observing the same `Entity<PresenterModel>` as the Operator Desk.
-- **Native deep links (`NSAppleEventManager`).** An Apple Event handler for Internet `GURL` events
-  queues `bible://` links and wakes the GPUI shell via an event-driven channel (no polling).
+- **Native deep links (`Application::on_open_urls`).** GPUI's built-in URL handler receives
+  platform `bible://` deep links, queues them, and wakes the GPUI shell via an event-driven channel
+  (no custom Objective-C `NSAppleEventManager` shims or polling).
 - **Packaging & updates.** `scripts/bundle-macos.sh` builds `Hephzibah Bible.app` (icon,
   `Info.plist`, optional Sparkle, ad-hoc or Developer ID signature), `scripts/package-macos-unsigned.sh`
   produces a shareable unsigned zip with a 1-click installer, and `scripts/release-macos.sh` builds
