@@ -1,0 +1,14 @@
+crates/app/build.rs
+  h_f2e9db15305491 72-74,79-80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5375170981bfd93627098cb64915cfe3e50c1186",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
