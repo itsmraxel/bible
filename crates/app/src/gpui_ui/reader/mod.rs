@@ -130,6 +130,7 @@ pub struct ReaderState {
     drag: Option<DragState>,
     online_gen_seen: u64,
     initialized: bool,
+    pending_splices: Vec<(std::ops::Range<usize>, usize)>,
 }
 
 impl ReaderState {
@@ -153,6 +154,7 @@ impl ReaderState {
             drag: None,
             online_gen_seen: 0,
             initialized: false,
+            pending_splices: Vec::new(),
         }
     }
 
@@ -203,19 +205,43 @@ impl ReaderState {
 
     /// Scrolls the reader vertically by `delta_px` (positive = scroll down, negative = scroll up).
     pub fn scroll_by(&self, delta_px: f32) {
-        self.list_state.scroll_by(px(-delta_px));
+        self.list_state.scroll_by(px(delta_px));
+    }
+
+    /// Applies any chapter-materialization splices queued while `ListState` was borrowed by
+    /// `gpui::list` layout/prepaint or `scroll_handler`.
+    pub fn flush_pending_splices(&mut self) -> bool {
+        if self.pending_splices.is_empty() {
+            return false;
+        }
+        for (old_range, new_count) in self.pending_splices.drain(..) {
+            self.list_state.splice(old_range, new_count);
+        }
+        true
+    }
+
+    pub fn has_pending_splices(&self) -> bool {
+        !self.pending_splices.is_empty()
+    }
+
+    /// Returns the `(ChapterIdx, verse)` at `top_item_ix` without borrowing `ListState`
+    /// (safe inside `ListState::set_scroll_handler`).
+    pub fn visible_anchor_at(&mut self, library: &Library, top_item_ix: usize) -> Option<(ChapterIdx, u8)> {
+        let (ch, local_ix) = self.index.locate(top_item_ix)?;
+        let (cb, splice) = self.index.chapter_blocks(library, ch);
+        if let Some(s) = splice {
+            self.pending_splices.push(s);
+        }
+        let verse = cb.blocks.get(local_ix).and_then(|b| b.first_verse()).map(|v| v.verse).unwrap_or(1);
+        Some((ch, verse))
     }
 
     /// Returns the `(ChapterIdx, verse)` currently anchored at the top of the viewport.
     pub fn visible_anchor(&mut self, library: &Library) -> Option<(ChapterIdx, u8)> {
         let top = self.list_state.logical_scroll_top();
-        let (ch, local_ix) = self.index.locate(top.item_ix)?;
-        let (cb, splice) = self.index.chapter_blocks(library, ch);
-        if let Some((old_range, new_count)) = splice {
-            self.list_state.splice(old_range, new_count);
-        }
-        let verse = cb.blocks.get(local_ix).and_then(|b| b.first_verse()).map(|v| v.verse).unwrap_or(1);
-        Some((ch, verse))
+        let anchor = self.visible_anchor_at(library, top.item_ix);
+        self.flush_pending_splices();
+        anchor
     }
 
     /// Computes the intra-chapter scroll fraction `[0.0, 1.0]` for the overlay scrollbar thumb.
@@ -491,8 +517,8 @@ impl ReaderState {
             return div().into_any_element();
         };
         let (chapter_blocks, splice) = self.index.chapter_blocks(library, ch);
-        if let Some((old_range, new_count)) = splice {
-            self.list_state.splice(old_range, new_count);
+        if let Some(s) = splice {
+            self.pending_splices.push(s);
         }
         let Some(block) = chapter_blocks.blocks.get(local_ix) else {
             return div().into_any_element();

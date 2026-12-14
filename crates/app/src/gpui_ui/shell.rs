@@ -219,9 +219,10 @@ impl BibleAppShell {
             _subscriptions: subscriptions,
         };
         let shell_weak = cx.entity().downgrade();
-        shell.reader.list_state.set_scroll_handler(move |_ev, _window, cx| {
+        shell.reader.list_state.set_scroll_handler(move |ev, _window, cx| {
+            let top_item_ix = ev.visible_range.start;
             let _ = shell_weak.update(cx, |this, cx| {
-                this.sync_scroll_position(cx);
+                this.sync_scroll_position_at(top_item_ix, cx);
             });
         });
         if let Some(init) = init {
@@ -295,11 +296,24 @@ impl BibleAppShell {
         }
     }
 
-    fn sync_scroll_position(&mut self, cx: &mut Context<Self>) {
+    fn schedule_reader_splice_flush(&self, cx: &mut Context<Self>) {
+        if self.reader.has_pending_splices() {
+            let weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.reader.flush_pending_splices() {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    }
+
+    fn sync_scroll_position_at(&mut self, top_item_ix: usize, cx: &mut Context<Self>) {
         let now_secs = self.started_at.elapsed().as_secs_f64();
         let mut changed = false;
         if let Some(b) = &mut self.backend
-            && let Some((ch, v)) = self.reader.visible_anchor(&b.library)
+            && let Some((ch, v)) = self.reader.visible_anchor_at(&b.library, top_item_ix)
         {
             if ch != self.active_chapter || v != self.active_verse {
                 self.active_chapter = ch;
@@ -316,9 +330,15 @@ impl BibleAppShell {
                 &mut b.study,
             );
         }
+        self.schedule_reader_splice_flush(cx);
         if changed {
             cx.notify();
         }
+    }
+
+    fn sync_scroll_position(&mut self, cx: &mut Context<Self>) {
+        let top_item_ix = self.reader.list_state.logical_scroll_top().item_ix;
+        self.sync_scroll_position_at(top_item_ix, cx);
     }
 
     pub fn settings(&self) -> Option<&Settings> {
@@ -2910,7 +2930,7 @@ impl BibleAppShell {
         let Some(b) = &self.backend else {
             return div().into_any_element();
         };
-        self.reader.render_item(
+        let el = self.reader.render_item(
             ix,
             &b.library,
             &b.study,
@@ -2919,7 +2939,9 @@ impl BibleAppShell {
             is_dark,
             b.settings.flash_jumps,
             Some(&actions),
-        )
+        );
+        self.schedule_reader_splice_flush(cx);
+        el
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
