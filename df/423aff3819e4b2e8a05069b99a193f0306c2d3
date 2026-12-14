@@ -1,0 +1,19 @@
+scripts/bench-startup.sh
+  s_b68b49b2222f75::t_278384c8400f90 36-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "df423aff3819e4b2e8a05069b99a193f0306c2d3",
+  "prompts": {},
+  "sessions": {
+    "s_b68b49b2222f75": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27566-0485-7f50-929f-ad3de77fa16e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
