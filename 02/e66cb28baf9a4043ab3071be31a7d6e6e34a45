@@ -1,0 +1,26 @@
+crates/app/src/gpui_ui/reader/mod.rs
+  s_5621b1eda14199::t_1dfee276a61aa5 172-174
+crates/core/src/library.rs
+  s_5621b1eda14199::t_1dfee276a61aa5 9,13,48,63,65-66,87,142,160,195-208,339,355,420-439
+  s_5621b1eda14199::t_a1d26e1ba616ed 440
+crates/core/tests/online_http.rs
+  s_5621b1eda14199::t_1dfee276a61aa5 162-171
+crates/core/src/online/mod.rs
+  s_5621b1eda14199::t_1dfee276a61aa5 208-213,306-308,349-351,361-363
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "02e66cb28baf9a4043ab3071be31a7d6e6e34a45",
+  "prompts": {},
+  "sessions": {
+    "s_5621b1eda14199": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2758b-bba8-7d21-892c-ff0c37769ecd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
