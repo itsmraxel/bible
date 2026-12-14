@@ -7,6 +7,8 @@
 //! highlights, search-match highlights, and bookmark/note margin indicators.
 
 pub mod blocks;
+pub mod format_popover;
+pub mod scrollbar;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -104,14 +106,20 @@ struct DragState {
     moved: bool,
 }
 
+type PointerDownCb = Rc<dyn Fn(VerseRef, usize, usize, bool, Point<Pixels>, &mut App)>;
+type PointerDragCb = Rc<dyn Fn(VerseRef, usize, usize, Point<Pixels>, &mut App)>;
+type PointerUpCb = Rc<dyn Fn(&mut App)>;
+type RemoveParallelCb = Rc<dyn Fn(String, &mut App)>;
+type AddParallelCb = Rc<dyn Fn(&mut App)>;
+
 /// Callbacks emitted by interactive elements inside a virtualized reader block.
 #[derive(Clone)]
 pub struct ReaderActions {
-    pub on_pointer_down: Rc<dyn Fn(VerseRef, usize, usize, bool, Point<Pixels>, &mut App)>,
-    pub on_pointer_drag: Rc<dyn Fn(VerseRef, usize, usize, Point<Pixels>, &mut App)>,
-    pub on_pointer_up: Rc<dyn Fn(&mut App)>,
-    pub on_remove_parallel: Rc<dyn Fn(String, &mut App)>,
-    pub on_add_parallel: Rc<dyn Fn(&mut App)>,
+    pub on_pointer_down: PointerDownCb,
+    pub on_pointer_drag: PointerDragCb,
+    pub on_pointer_up: PointerUpCb,
+    pub on_remove_parallel: RemoveParallelCb,
+    pub on_add_parallel: AddParallelCb,
 }
 
 /// State owned by the root shell to drive the virtualized GPUI Reader.
@@ -216,6 +224,21 @@ impl ReaderState {
             .map(|v| v.verse)
             .unwrap_or(1);
         Some((ch, verse))
+    }
+
+    /// Computes the intra-chapter scroll fraction `[0.0, 1.0]` for the overlay scrollbar thumb.
+    pub fn intra_chapter_fraction(&self, ch: ChapterIdx) -> f32 {
+        let range = self.index.chapter_range(ch);
+        let count = range.len().max(1);
+        let top = self.list_state.logical_scroll_top().item_ix;
+        let local = top.saturating_sub(range.start).min(count);
+        (local as f32 / count as f32).clamp(0.0, 1.0)
+    }
+
+    /// Approximate viewport height in pixels (for PageUp / PageDown keyboard scrolling).
+    pub fn viewport_height(&self) -> f32 {
+        let h = self.list_state.viewport_bounds().size.height.as_f32();
+        if h > 100.0 { h } else { 640.0 }
     }
 
     /// Triggers a short jump highlight flash on `vref`.
