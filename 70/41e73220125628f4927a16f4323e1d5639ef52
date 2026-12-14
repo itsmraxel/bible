@@ -1,0 +1,30 @@
+crates/app/src/gpui_ui/mod.rs
+  h_f2e9db15305491 11
+crates/app/src/gpui_ui/pages.rs
+  h_f2e9db15305491 77-85,89-99,114-115,122-123,135-136,142-149,196,217-219,1370,1374,1377,1383-1395,1400-1447,1449,1453-1459,1550-1555,1557-1561,1563-1567,1582,1587-1591,1593-1609,1616-1621,1623-1624,1626-1721,1768,1770-1793,1795-1811,1916-1925
+crates/app/src/gpui_ui/presenter/desk.rs
+  h_f2e9db15305491 1-821
+crates/app/src/gpui_ui/presenter/mod.rs
+  h_f2e9db15305491 1-266
+crates/app/src/gpui_ui/presenter/projector.rs
+  h_f2e9db15305491 1-127
+crates/app/src/gpui_ui/presenter/stage.rs
+  h_f2e9db15305491 1-778
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 26,32-35,50,112-117,142-146,166-172,196-201,241-242,245-250,420,430-432,491-492,495,587-592,702,1077-1143,1148,1152,1158-1729,1959,2117-2129,2203,2212,2371,2432-2434,2440-2477,2544,2551-2555,2874-3081
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 1385-1512
+crates/app/src/presenter/voice.rs
+  h_f2e9db15305491 422,428-447,807,815,819,824-825
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7041e73220125628f4927a16f4323e1d5639ef52",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
