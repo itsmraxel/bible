@@ -1382,6 +1382,134 @@ impl Presenter {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // UI-agnostic Presenter hooks (used by GPUI Presentation Stage & Operator Desk)
+    // -------------------------------------------------------------------------
+
+    /// Enters presentation mode without touching egui viewports.
+    pub fn enter_gpui(&mut self, verse: VerseRef, projector_window: bool, now: f64) {
+        self.active = true;
+        self.projector_window = projector_window;
+        self.blackout = false;
+        self.confirm_exit_open = false;
+        self.main_text = Some(verse);
+        self.set_verse(verse, now);
+        if !projector_window {
+            self.single_screen_entered_at = now;
+        }
+    }
+
+    /// Exits presentation mode and clears transient session state without touching egui.
+    pub fn exit_gpui(&mut self) {
+        self.active = false;
+        self.projector_window = false;
+        self.projector_fullscreen = false;
+        self.projector_fullscreen_cmd = None;
+        self.single_screen_entered_at = -100.0;
+        self.confirm_exit_open = false;
+        self.voice_banner = VoiceBanner::None;
+        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.pending_voice_paraphrase = None;
+        self.tracker_translation_id.clear();
+        self.rolling_words.clear();
+        self.last_transcript.clear();
+        self.live_status = None;
+        self.advance_locked = false;
+        self.last_spoken_jump = None;
+        self.last_logged_verse = None;
+        self.last_passage_jump = None;
+        self.interim_cmd_fired = None;
+        self.last_cmd_fired = None;
+        self.last_paraphrase_jump = None;
+        self.last_scrolled_verse = None;
+        self.focus_jump_requested = false;
+        self.stage_cache.clear();
+        self.chapter_cache.clear();
+        self.console_galleys.clear();
+        self.cached_stage = None;
+        self.search_cache.clear();
+    }
+
+    /// Cached stage resolution for GPUI views.
+    pub fn resolve_cached_gpui(&mut self, library: &Library, translation_id: &str) -> StageContent {
+        self.resolve_cached(library, translation_id)
+    }
+
+    /// Advances the wheel roll spring animation at timestamp `now`, returning
+    /// `(progress_0_to_1, still_animating)`.
+    pub fn tick_roll_anim(&mut self, now: f64, reduce_motion: bool) -> (f32, bool) {
+        let t = self.verse_anim.update(1.0, self.anim_since, now, reduce_motion).clamp(0.0, 1.0);
+        (t, self.verse_anim.moving())
+    }
+
+    pub fn roll_dir(&self) -> f32 {
+        self.roll_dir
+    }
+
+    pub fn single_screen_entered_at(&self) -> f64 {
+        self.single_screen_entered_at
+    }
+
+    pub fn last_transcript(&self) -> &str {
+        &self.last_transcript
+    }
+
+    pub fn clear_last_logged_verse(&mut self) {
+        self.last_logged_verse = None;
+    }
+
+    /// Expires any timed-out voice recovery banner.
+    pub fn expire_banners(&mut self, now: f64) -> bool {
+        if self.auto_recovery().is_some_and(|r| now >= r.expires_at) {
+            self.clear_voice_banner();
+            return true;
+        }
+        false
+    }
+
+    /// Accepts an active `PendingJump` voice banner (if present) and returns any switched translation.
+    pub fn confirm_pending_jump_gpui(
+        &mut self,
+        library: &Library,
+        settings: &mut Settings,
+        now: f64,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if let Some(pj) = self.pending_jump().cloned() {
+            self.accept_pending_jump(pj.vref, pj.translation, library, settings, now, &mut actions);
+        }
+        actions
+    }
+
+    /// Polls any in-flight async lexical/semantic paraphrase lookup.
+    pub fn poll_pending_voice_paraphrase_gpui(
+        &mut self,
+        library: &Library,
+        settings: &Settings,
+        semantic: &mut semantic::SemanticController,
+        now: f64,
+    ) -> bool {
+        self.poll_pending_voice_paraphrase(library, settings, semantic, now)
+    }
+
+    /// Logs the currently projected verse into an active sermon recording once per `(verse, abbrev)`.
+    pub fn log_projected_verse_if_recording(&mut self, content: &StageContent, stt: &mut SttController) {
+        if stt.is_recording()
+            && let StageContent::Ready { current, .. } = content
+        {
+            let key = (current.vref, current.translation_abbrev.clone());
+            if self.last_logged_verse.as_ref() != Some(&key) {
+                let plain = plain_verse_text(current);
+                stt.record_projected_verse(
+                    &current.reference_label,
+                    &current.translation_abbrev,
+                    &plain,
+                );
+                self.last_logged_verse = Some(key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -419,8 +419,28 @@ impl Presenter {
         &mut self,
         library: &Library,
         settings: &mut Settings,
-        mut semantic: Option<&mut SemanticController>,
+        semantic: Option<&mut SemanticController>,
         wake_ctx: Option<&egui::Context>,
+        text: &str,
+        is_final: bool,
+        now: f64,
+        actions: &mut Vec<Action>,
+    ) {
+        let wake = wake_ctx.map(|c| {
+            let c = c.clone();
+            Arc::new(move || c.request_repaint()) as Arc<dyn Fn() + Send + Sync>
+        });
+        self.process_transcript_with_wakeup(library, settings, semantic, wake, text, is_final, now, actions);
+    }
+
+    /// UI-framework-independent transcript ingestion used by both GPUI and legacy egui.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_transcript_with_wakeup(
+        &mut self,
+        library: &Library,
+        settings: &mut Settings,
+        mut semantic: Option<&mut SemanticController>,
+        wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
         text: &str,
         is_final: bool,
         now: f64,
@@ -784,7 +804,7 @@ impl Presenter {
             let locals = local_paraphrase_translations(library, &settings.translation);
 
             if !locals.is_empty() {
-                if let Some(ctx) = wake_ctx {
+                if let Some(wake) = wake_cb {
                     // GUI path: offload BOTH full-Bible lexical scans (~93k verses across local
                     // translations) and ONNX semantic embedding off the UI thread so live speech
                     // never stalls rendering.
@@ -792,17 +812,17 @@ impl Presenter {
                     let bg_locals = locals;
                     let bg_window = window.clone();
                     let bg_origin = self.verse;
-                    let wake = ctx.clone();
+                    let wake_lex = wake.clone();
                     let _ = std::thread::Builder::new().name("voice-match".into()).spawn(move || {
                         let res = run_lexical_match(&bg_locals, &bg_window, bg_origin);
                         let _ = tx.send(res);
-                        wake.request_repaint();
+                        wake_lex();
                     });
 
                     let wait_semantic = match semantic.as_mut() {
                         Some(sem) if sem.is_ready() => {
-                            let wake = ctx.clone();
-                            sem.search_voice_async(&window, 8, move || wake.request_repaint()).is_none()
+                            let wake_sem = wake.clone();
+                            sem.search_voice_async(&window, 8, move || wake_sem()).is_none()
                         }
                         _ => false,
                     };
