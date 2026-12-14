@@ -120,7 +120,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS · build, tests, universal app and DMG
+    name: macOS Apple Silicon · build, tests, app and DMG
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -140,6 +140,34 @@ jobs:
             "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
       - uses: actions/upload-artifact@v4
         with:
-          name: hephzibah-bible-macos
+          name: hephzibah-bible-macos-arm64
+          path: |
+            dist/hephzibah-bible-*.dmg
+
+  macos-intel:
+    name: macOS Intel · build, tests, app and DMG
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Install ONNX Runtime & dylibbundler (Intel x86_64)
+        run: |
+          brew install onnxruntime dylibbundler
+          echo "ORT_LIB_LOCATION=$(brew --prefix onnxruntime)/lib" >> "$GITHUB_ENV"
+          echo "ORT_PREFER_DYNAMIC_LINK=1" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix onnxruntime)/lib" >> "$GITHUB_ENV"
+      - name: Tests
+        run: cargo test --workspace
+      - name: App, DMG and zip (ad-hoc signed, self-contained x86_64)
+        run: scripts/release-macos.sh --ad-hoc
+      - name: Startup phases (Intel x86_64)
+        run: |
+          BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
+            "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hephzibah-bible-macos-x86_64
           path: |
             dist/hephzibah-bible-*.dmg

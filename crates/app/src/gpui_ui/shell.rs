@@ -89,6 +89,7 @@ pub struct BibleAppShell {
     active_verse: u8,
     active_page: Page,
     sidebar_open: bool,
+    focus_mode: bool,
     active_popover: ActivePopover,
     palette: PaletteState,
     pages: StudyPagesState,
@@ -185,6 +186,7 @@ impl BibleAppShell {
             active_verse: 1,
             active_page: Page::Reader,
             sidebar_open: false,
+            focus_mode: false,
             active_popover: ActivePopover::None,
             palette,
             pages,
@@ -456,6 +458,10 @@ impl BibleAppShell {
         self.sidebar_open
     }
 
+    pub fn focus_mode(&self) -> bool {
+        self.focus_mode
+    }
+
     pub fn parallel_on(&self) -> bool {
         self.settings().is_some_and(|s| s.parallel_on)
     }
@@ -472,6 +478,7 @@ impl BibleAppShell {
                 mode: s.typo.mode,
                 sidebar_open: self.sidebar_open,
                 parallel_on: s.parallel_on,
+                focus_mode: self.focus_mode,
                 red_letters: s.typo.red_letters,
                 page: self.active_page,
             },
@@ -1426,6 +1433,27 @@ impl BibleAppShell {
         self.toggle_presenter(vref, false, cx);
     }
 
+    fn on_toggle_projector_window(
+        &mut self,
+        _: &actions::ToggleProjectorWindow,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_presenter_event(PresenterEvent::ToggleProjectorWindow, cx);
+    }
+
+    fn on_toggle_focus(&mut self, _: &actions::ToggleFocus, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        if self.focus_mode {
+            self.active_popover = ActivePopover::None;
+        }
+        if !cfg!(test) && window.is_fullscreen() != self.focus_mode {
+            window.toggle_fullscreen();
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
     fn open_projector_window(&mut self, cx: &mut Context<Self>) {
         if self.presenter_model.read(cx).projector_handle.is_some() {
             return;
@@ -1960,6 +1988,15 @@ impl BibleAppShell {
         }
         if !self.reader.selection.is_empty() {
             self.reader.clear_selection();
+            cx.notify();
+            return;
+        }
+        if self.focus_mode {
+            self.focus_mode = false;
+            if !cfg!(test) && window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            self.sync_menus(cx);
             cx.notify();
         }
     }
@@ -3129,7 +3166,7 @@ impl BibleAppShell {
             .w_full()
             .min_h_0()
             .bg(p.paper)
-            .when(self.sidebar_open && !settings_open, |this| {
+            .when(self.sidebar_open && !settings_open && !self.focus_mode, |this| {
                 this.when_some(self.backend.as_ref(), |this, b| {
                     let sermon_count = crate::sermon::list_recent_sermons(b.library.data_dir(), 200).len();
                     this.child(self.sidebar.render(
@@ -3393,23 +3430,19 @@ impl Render for BibleAppShell {
                 });
             }
         } else if self.scroll_probe.is_some() && self.backend.is_some() {
-            let entity = cx.entity().clone();
-            window.on_next_frame(move |_window, cx| {
-                let done = entity.update(cx, |this, cx| {
-                    this.reader.scroll_by(24.0);
-                    this.sync_scroll_position(cx);
-                    let ch = this.active_chapter.0;
-                    let report = this.scroll_probe.as_mut().and_then(|p| p.record_frame(frame_start, ch));
-                    if report.is_none() {
-                        cx.notify();
-                    }
-                    report
+            self.reader.scroll_by(24.0);
+            self.sync_scroll_position(cx);
+            let ch = self.active_chapter.0;
+            let done = self.scroll_probe.as_mut().and_then(|p| p.record_frame(frame_start, ch));
+            if let Some(json) = done {
+                println!("{json}");
+                window.on_next_frame(|_, cx| cx.quit());
+            } else {
+                let entity = cx.entity().clone();
+                window.on_next_frame(move |_window, cx| {
+                    entity.update(cx, |_, cx| cx.notify());
                 });
-                if let Some(json) = done {
-                    println!("{json}");
-                    cx.quit();
-                }
-            });
+            }
         } else if self.sidebar_probe.is_some() && self.backend.is_some() {
             let now = Instant::now();
             let (toggle, delay) = self.sidebar_probe.as_mut().unwrap().begin(now);
@@ -3436,6 +3469,8 @@ impl Render for BibleAppShell {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_presenter))
+            .on_action(cx.listener(Self::on_toggle_projector_window))
+            .on_action(cx.listener(Self::on_toggle_focus))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_show_shortcuts))
             .on_action(cx.listener(Self::on_open_palette))
@@ -3548,7 +3583,8 @@ impl Render for BibleAppShell {
                         }))
                     }
                 } else {
-                    root.child(self.render_titlebar(cx)).child(self.render_content(window, cx))
+                    root.when(!self.focus_mode, |this| this.child(self.render_titlebar(cx)))
+                        .child(self.render_content(window, cx))
                 }
             })
     }
@@ -3608,6 +3644,12 @@ pub fn run_gpui() -> anyhow::Result<()> {
         text_input::register_keybindings(cx);
         actions::register_keybindings(cx);
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         actions::set_app_menus(cx, MenuState::default());
 
         let bg_launch = std::env::var_os("BIBLE_RS_BACKGROUND").is_some();

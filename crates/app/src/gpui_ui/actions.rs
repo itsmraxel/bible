@@ -74,6 +74,7 @@ pub struct MenuState {
     pub mode: Mode,
     pub sidebar_open: bool,
     pub parallel_on: bool,
+    pub focus_mode: bool,
     pub red_letters: bool,
     pub page: Page,
 }
@@ -85,6 +86,7 @@ impl Default for MenuState {
             mode: Mode::Paragraph,
             sidebar_open: false,
             parallel_on: false,
+            focus_mode: false,
             red_letters: true,
             page: Page::Reader,
         }
@@ -161,7 +163,7 @@ pub fn set_app_menus(cx: &mut App, state: MenuState) {
         Menu::new("View").items([
             MenuItem::action("Sidebar", ToggleSidebar).checked(state.sidebar_open),
             MenuItem::action("Parallel Translations", ToggleParallel).checked(state.parallel_on),
-            MenuItem::action("Focus Mode", ToggleFocus),
+            MenuItem::action("Focus Mode", ToggleFocus).checked(state.focus_mode),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Theme").items([
                 MenuItem::action("Light", SetThemeLight).checked(state.theme == Theme::Light),
