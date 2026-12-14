@@ -27,8 +27,9 @@ use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
 use super::reader::format_popover::{FormatChange, apply_format_change, render_text_format_popover};
 use super::reader::scrollbar::BibleScrollbarState;
 use super::reader::{ReaderActions, ReaderState};
+use super::sidebar::{SidebarEvent, SidebarState};
 use super::text_input::{self, TextInput, TextInputEvent};
-use super::theme::{self, Palette, radius, space, text, titlebar};
+use super::theme::{self, Palette, space, titlebar};
 
 /// Events forwarded from non-UI threads (online library updates, deep links, updater) into GPUI.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +96,7 @@ pub struct BibleAppShell {
     active_page: Page,
     sidebar_open: bool,
     format_popover_open: bool,
+    sidebar: SidebarState,
     reader: ReaderState,
     scrollbar: BibleScrollbarState,
     reading_tracker: crate::reading::Tracker,
@@ -112,7 +114,18 @@ impl BibleAppShell {
     pub fn new(init: Option<Init>, online_gen: Arc<AtomicU64>, cx: &mut Context<Self>) -> Self {
         let initial_theme = init.as_ref().map_or(Theme::Light, |i| i.settings.theme);
         let search_input = cx.new(|cx| TextInput::new("Search or jump…", initial_theme, cx));
-        let sub = cx.subscribe(&search_input, Self::on_search_event);
+        let sidebar = SidebarState::new(initial_theme, cx);
+        let mut subscriptions = vec![cx.subscribe(&search_input, Self::on_search_event)];
+        subscriptions.extend(sidebar.subscribe(
+            cx,
+            |this, ev, cx| {
+                if matches!(ev, TextInputEvent::Changed(_) | TextInputEvent::Escape) {
+                    cx.notify();
+                }
+                let _ = this;
+            },
+            |this, ev, cx| this.on_sidebar_search_input(ev, cx),
+        ));
 
         let mut shell = Self {
             focus_handle: cx.focus_handle(),
@@ -123,6 +136,7 @@ impl BibleAppShell {
             active_page: Page::Reader,
             sidebar_open: false,
             format_popover_open: false,
+            sidebar,
             reader: ReaderState::new(),
             scrollbar: BibleScrollbarState::new(),
             reading_tracker: crate::reading::Tracker::default(),
@@ -131,7 +145,7 @@ impl BibleAppShell {
             online_gen,
             status_message: None,
             init_elapsed_ms: None,
-            _subscriptions: vec![sub],
+            _subscriptions: subscriptions,
         };
         let shell_weak = cx.entity().downgrade();
         shell.reader.list_state.set_scroll_handler(move |_ev, _window, cx| {
@@ -154,6 +168,9 @@ impl BibleAppShell {
         self.sidebar_open = init.settings.sidebar_open;
         self.init_elapsed_ms = Some(init.elapsed.as_secs_f64() * 1000.0);
         let theme = init.settings.theme;
+        self.sidebar.tab = init.settings.sidebar_tab;
+        self.sidebar.expanded_book = Some(chapter_idx.book());
+        self.sidebar.set_theme(theme, cx);
         self.backend = Some(Backend {
             study: init.study,
             library: init.library,
@@ -364,8 +381,117 @@ impl BibleAppShell {
             b.settings.save(&mut b.study);
         }
         self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.sidebar.set_theme(theme, cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn on_sidebar_search_input(&mut self, event: &TextInputEvent, cx: &mut Context<Self>) {
+        match event {
+            TextInputEvent::Changed(q) => {
+                if let Some(b) = &self.backend {
+                    self.sidebar.run_search(q, &b.library, &b.settings);
+                    self.reader.search_query = if q.trim().is_empty() { None } else { Some(q.clone()) };
+                    self.reader.whole_words = b.settings.whole_words;
+                }
+                cx.notify();
+            }
+            TextInputEvent::Submit(_) => {
+                if let Some(vref) = self.sidebar.step_search(1) {
+                    self.jump_to(vref.chapter_idx(), vref.verse, true, cx);
+                    self.reader.trigger_flash(vref);
+                }
+            }
+            TextInputEvent::Escape => {
+                self.reader.search_query = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn handle_sidebar_event(&mut self, event: SidebarEvent, cx: &mut Context<Self>) {
+        match event {
+            SidebarEvent::SelectTab(tab) => {
+                self.sidebar.tab = tab;
+                if let Some(b) = &mut self.backend {
+                    b.settings.sidebar_tab = tab;
+                    b.settings.save(&mut b.study);
+                }
+                cx.notify();
+            }
+            SidebarEvent::JumpChapter(ch, verse) => {
+                self.jump_to(ch, verse, true, cx);
+            }
+            SidebarEvent::TogglePin(book) => {
+                if let Some(b) = &mut self.backend {
+                    if b.settings.is_pinned(book) {
+                        b.settings.unpin_book(book);
+                    } else {
+                        b.settings.pin_book(book);
+                    }
+                    b.settings.save(&mut b.study);
+                }
+                cx.notify();
+            }
+            SidebarEvent::SetGrouping(grouping) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.book_grouping = grouping;
+                    b.settings.save(&mut b.study);
+                }
+                cx.notify();
+            }
+            SidebarEvent::ToggleExpandBook(book) => {
+                self.sidebar.expanded_book = if self.sidebar.expanded_book == Some(book) {
+                    None
+                } else {
+                    Some(book)
+                };
+                cx.notify();
+            }
+            SidebarEvent::ToggleGroupCollapse(name) => {
+                if !self.sidebar.collapsed_groups.remove(name) {
+                    self.sidebar.collapsed_groups.insert(name);
+                }
+                cx.notify();
+            }
+            SidebarEvent::SetSearchScope(scope) => {
+                self.sidebar.search_scope = scope;
+                let q = self.sidebar.search_input.read(cx).value().to_string();
+                if let Some(b) = &self.backend {
+                    self.sidebar.run_search(&q, &b.library, &b.settings);
+                }
+                cx.notify();
+            }
+            SidebarEvent::ToggleWholeWords => {
+                let q = self.sidebar.search_input.read(cx).value().to_string();
+                if let Some(b) = &mut self.backend {
+                    b.settings.whole_words = !b.settings.whole_words;
+                    b.settings.save(&mut b.study);
+                    self.reader.whole_words = b.settings.whole_words;
+                    self.sidebar.run_search(&q, &b.library, &b.settings);
+                }
+                cx.notify();
+            }
+            SidebarEvent::SelectSearchHit(i) => {
+                self.sidebar.search_active_hit = Some(i);
+                if let Some(hit) = self.sidebar.search_hits.get(i) {
+                    let vref = hit.vref;
+                    self.jump_to(vref.chapter_idx(), vref.verse, true, cx);
+                    self.reader.trigger_flash(vref);
+                }
+            }
+            SidebarEvent::ClearSearch => {
+                self.sidebar.search_input.update(cx, |i, cx| i.set_value("", cx));
+                self.sidebar.search_hits.clear();
+                self.sidebar.search_total = 0;
+                self.sidebar.search_active_hit = None;
+                self.reader.search_query = None;
+                cx.notify();
+            }
+            SidebarEvent::OpenPage(page) => {
+                self.on_open_page(page, cx);
+            }
+        }
     }
 
     // --- Action handlers ---
@@ -863,8 +989,9 @@ impl BibleAppShell {
             )
     }
 
-    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
+        let entity_sb = cx.entity().clone();
 
         div()
             .relative()
@@ -875,36 +1002,22 @@ impl BibleAppShell {
             .min_h_0()
             .bg(p.paper)
             .when(self.sidebar_open, |this| {
-                this.child(
-                    div()
-                        .w(px(theme::size::SIDEBAR))
-                        .flex_shrink_0()
-                        .m(px(titlebar::SIDEBAR_INSET))
-                        .p(px(space::S4))
-                        .rounded(px(radius::MD))
-                        .bg(p.sidebar)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow(p.shadows.panel.to_vec())
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S2))
-                        .child(
-                            div()
-                                .font_family(theme::UI_FONT)
-                                .text_size(px(text::UI_STRONG.size))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.ink)
-                                .child("Navigation"),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::UI_FONT)
-                                .text_size(px(text::SMALL.size))
-                                .text_color(p.ink_2)
-                                .child("Books, Search, and Study sidebar lands in M3."),
-                        ),
-                )
+                this.when_some(self.backend.as_ref(), |this, b| {
+                    this.child(self.sidebar.render(
+                        window,
+                        cx,
+                        self.active_chapter,
+                        self.active_page,
+                        &b.settings,
+                        &b.library,
+                        &b.study,
+                        0,
+                        p,
+                        move |ev, cx| {
+                            entity_sb.update(cx, |shell, cx| shell.handle_sidebar_event(ev, cx));
+                        },
+                    ))
+                })
             })
             .child(
                 div()
@@ -958,7 +1071,7 @@ impl Focusable for BibleAppShell {
 }
 
 impl Render for BibleAppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         div()
             .id("bible-app-shell")
@@ -1030,7 +1143,7 @@ impl Render for BibleAppShell {
             .bg(p.paper)
             .text_color(p.ink)
             .child(self.render_titlebar(cx))
-            .child(self.render_content(cx))
+            .child(self.render_content(window, cx))
     }
 }
 
@@ -1249,6 +1362,17 @@ mod tests {
         assert!(shell.read_with(&vcx, |s, _| s.format_popover_open));
         assert_eq!(shell.read_with(&vcx, |s, _| s.theme()), Theme::Dark);
         assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().typo.size), 24.0);
+
+        // Sidebar book pinning & canon section grouping persist cleanly.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_sidebar_event(SidebarEvent::TogglePin(BookId::PSALMS), cx);
+            this.handle_sidebar_event(SidebarEvent::SetGrouping(crate::sidebar::BookGrouping::Section), cx);
+        });
+        assert!(shell.read_with(&vcx, |s, _| s.settings().unwrap().is_pinned(BookId::PSALMS)));
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.settings().unwrap().book_grouping),
+            crate::sidebar::BookGrouping::Section
+        );
     }
 
     #[test]

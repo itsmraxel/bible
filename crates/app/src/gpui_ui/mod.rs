@@ -8,5 +8,6 @@ pub mod actions;
 pub mod primitives;
 pub mod reader;
 pub mod shell;
+pub mod sidebar;
 pub mod text_input;
 pub mod theme;
