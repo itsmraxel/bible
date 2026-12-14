@@ -5,4 +5,5 @@
 //! layouts — reusing `bible-core` and the app's non-UI engines untouched.
 
 pub mod primitives;
+pub mod text_input;
 pub mod theme;
