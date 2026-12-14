@@ -1,0 +1,18 @@
+crates/app/src/presenter/mod.rs
+  h_f2e9db15305491 46,1243,2331-2340,2392-2393,2398-2409,2411-2412,2414,2416-2425
+crates/app/src/presenter/voice.rs
+  h_f2e9db15305491 174-208,413-418,421-434,1249,1506-1548,1550-1551,1555-1557,1564-1566,1568-1572,1578-1582,1585,1599-1613,1618,1621-1630
+crates/core/src/speech_match.rs
+  h_f2e9db15305491 648-650,653-655,660-661,663-667,672-673,680-681,688-689,691,695-698,701-708,3333-3338,3406-3409
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e4878280d948d9f9667dbe02eea7429975816635",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
