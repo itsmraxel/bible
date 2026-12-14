@@ -1,0 +1,16 @@
+crates/app/src/gpui_ui/reader/mod.rs
+  h_f2e9db15305491 133,157,208,211-217,220-234,239-246,520-521
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 222-223,225,299-312,316,333,339-343,2933,2942-2944
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "eaf1804586a35473c8c98333d61f9d690a8c70b1",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
