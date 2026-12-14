@@ -33,8 +33,8 @@ probe() {
 import json, os, resource, subprocess, sys
 binary, name, count = sys.argv[1:]
 env = dict(os.environ, **{f"BIBLE_RS_{name}_PROBE": count})
-# Long runs must start at Genesis to distinguish a complete traversal from a stalled list.
-if name == "SCROLL" and int(count) > 900:
+# Start at Genesis so the default 900 frames do not hit the end of Revelation.
+if name == "SCROLL":
     import sqlite3
     with sqlite3.connect(os.path.join(env["BIBLE_RS_HOME"], "study.sqlite")) as db:
         row = db.execute("SELECT value FROM settings WHERE key='app'").fetchone()
