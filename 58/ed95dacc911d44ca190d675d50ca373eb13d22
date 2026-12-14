@@ -1,0 +1,21 @@
+crates/app/src/gpui_ui/theme.rs
+  s_a15309407f196b::t_3583cf9c29308f 1-255
+crates/app/Cargo.toml
+  s_a15309407f196b::t_47890501c94cbc 23-24,61-64,68,104,129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "58ed95dacc911d44ca190d675d50ca373eb13d22",
+  "prompts": {},
+  "sessions": {
+    "s_a15309407f196b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a271d9-9787-7431-8a73-c57d35b91051",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
