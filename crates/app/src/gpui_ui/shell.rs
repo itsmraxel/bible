@@ -23,11 +23,15 @@ use crate::reader::layout::Mode;
 use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
-use super::pages::{PageEvent, StudyPagesState};
+use super::pages::{PageEvent, SermonLiveStatus, StudyPagesState};
 use super::palette::{PaletteAction, PaletteState};
 use super::popovers::{
     ActivePopover, PopoverEvent, persist_note_edit, render_book_picker, render_compare_popover,
     render_note_popover, render_translation_picker, render_verse_action_bar,
+};
+use super::presenter::{
+    OperatorTab, PresenterCallback, PresenterEvent, PresenterModel, ProjectorWindow,
+    render_operator_desk, render_stage_surface,
 };
 use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
 use super::reader::format_popover::{FormatChange, apply_format_change, render_text_format_popover};
@@ -43,6 +47,7 @@ enum WakeEvent {
     OnlineUpdated,
     DeepLink,
     Updater,
+    Stt,
 }
 
 /// Creates a GPUI [`Application`] wired to the current desktop OS backend.
@@ -104,6 +109,12 @@ pub struct BibleAppShell {
     active_popover: ActivePopover,
     palette: PaletteState,
     pages: StudyPagesState,
+    presenter_model: Entity<PresenterModel>,
+    presenter_jump_input: Entity<TextInput>,
+    presenter_search_input: Entity<TextInput>,
+    stt: crate::stt::SttController,
+    wake_tx: Option<mpsc::Sender<WakeEvent>>,
+    presenter_poll_active: bool,
     book_picker_input: Entity<TextInput>,
     note_popover_input: Entity<TextInput>,
     sidebar: SidebarState,
@@ -128,6 +139,11 @@ impl BibleAppShell {
         let note_popover_input = cx.new(|cx| TextInput::new("Write a study note…", initial_theme, cx).multiline(true));
         let palette = PaletteState::new(initial_theme, cx);
         let pages = StudyPagesState::new(initial_theme, cx);
+        let presenter_model = cx.new(|_| PresenterModel::new(initial_theme));
+        let presenter_jump_input =
+            cx.new(|cx| TextInput::new("Quick jump (e.g. John 3:16 or keyword)…", initial_theme, cx));
+        let presenter_search_input =
+            cx.new(|cx| TextInput::new("Search scripture or paraphrase…", initial_theme, cx));
         let sidebar = SidebarState::new(initial_theme, cx);
         let mut subscriptions = vec![
             cx.subscribe(&search_input, Self::on_search_event),
@@ -147,6 +163,13 @@ impl BibleAppShell {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&presenter_jump_input, Self::on_presenter_jump_input),
+            cx.subscribe(&presenter_search_input, |_, _, ev, cx| {
+                if matches!(ev, TextInputEvent::Changed(_)) {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&presenter_model, |_, _, cx| cx.notify()),
         ];
         subscriptions.extend(sidebar.subscribe(
             cx,
@@ -170,6 +193,12 @@ impl BibleAppShell {
             active_popover: ActivePopover::None,
             palette,
             pages,
+            presenter_model,
+            presenter_jump_input,
+            presenter_search_input,
+            stt: crate::stt::SttController::default(),
+            wake_tx: None,
+            presenter_poll_active: false,
             book_picker_input,
             note_popover_input,
             sidebar,
@@ -209,8 +238,16 @@ impl BibleAppShell {
         self.sidebar.set_theme(theme, cx);
         self.palette.set_theme(theme, cx);
         self.pages.set_theme(theme, cx);
+        self.presenter_jump_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.presenter_search_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.presenter_model.update(cx, |m, _| {
+            m.presenter = crate::presenter::Presenter::from_settings(&init.settings);
+            m.app_theme = theme;
+            m.red_letters = init.settings.typo.red_letters;
+            m.reduce_motion = init.settings.reduce_motion;
+        });
         self.backend = Some(Backend {
             study: init.study,
             library: init.library,
@@ -380,6 +417,7 @@ impl BibleAppShell {
             WakeEvent::OnlineUpdated => {
                 self.online_gen.fetch_add(1, Ordering::Relaxed);
                 self.sync_reader();
+                self.sync_presenter_snapshot(cx);
                 cx.notify();
             }
             WakeEvent::DeepLink => {
@@ -388,6 +426,9 @@ impl BibleAppShell {
             }
             WakeEvent::Updater => {
                 cx.notify();
+            }
+            WakeEvent::Stt => {
+                self.poll_presenter_engines(cx);
             }
         }
     }
@@ -447,8 +488,11 @@ impl BibleAppShell {
         self.sidebar.set_theme(theme, cx);
         self.palette.set_theme(theme, cx);
         self.pages.set_theme(theme, cx);
+        self.presenter_jump_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.presenter_search_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.sync_presenter_snapshot(cx);
         self.sync_menus(cx);
         cx.notify();
     }
@@ -540,7 +584,12 @@ impl BibleAppShell {
                 self.apply_format_change(FormatChange::ToggleRedLetters, cx);
             }
             PaletteAction::TogglePresenter => {
-                self.status_message = Some("Presentation Mode lands in M4".into());
+                let vref = bible_core::VerseRef::new(
+                    self.active_chapter.book(),
+                    self.active_chapter.chapter(),
+                    self.active_verse,
+                );
+                self.toggle_presenter(vref, false, cx);
             }
             PaletteAction::OpenPage(page) => {
                 self.on_open_page(page, cx);
@@ -650,8 +699,7 @@ impl BibleAppShell {
             PopoverEvent::CopyWithRef => self.on_copy_selected(true, cx),
             PopoverEvent::CopyTextOnly => self.on_copy_selected(false, cx),
             PopoverEvent::PresentVerse(v) => {
-                self.status_message = Some(format!("Present {v} (Live Presenter lands in M4)"));
-                cx.notify();
+                self.enter_presenter(v, false, cx);
             }
         }
     }
@@ -1026,16 +1074,656 @@ impl BibleAppShell {
                 cx.notify();
             }
             PageEvent::SelectSermon(dir) => {
-                self.pages.selected_sermon = Some(dir);
+                self.pages.select_sermon(dir, cx);
+                cx.notify();
+            }
+            PageEvent::ToggleSermonRecording => {
+                self.toggle_sermon_recording(cx);
+            }
+            PageEvent::StartBatchTranscription(dir) => {
+                if let Some(b) = &self.backend {
+                    let wake = self.stt_wake_callback();
+                    self.stt.start_staged_transcription(
+                        b.library.data_dir().to_path_buf(),
+                        dir,
+                        b.settings.stt_model,
+                        move || wake(),
+                    );
+                    self.ensure_presenter_poll_loop(cx);
+                    self.sync_presenter_snapshot(cx);
+                    self.status_message = Some("Started clean sermon transcription…".into());
+                }
+                cx.notify();
+            }
+            PageEvent::CancelBatchTranscription => {
+                self.stt.cancel_batch();
+                self.sync_presenter_snapshot(cx);
+                cx.notify();
+            }
+            PageEvent::SaveSermonTitle(dir, title) => {
+                match crate::sermon::save_title(&dir, &title) {
+                    Ok(()) => {
+                        self.stt.refresh_sermons();
+                        self.status_message = Some("Saved sermon title".into());
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Failed to save title: {e}"));
+                    }
+                }
+                cx.notify();
+            }
+            PageEvent::ExportSermonMarkdown(dir) => {
+                let events = crate::sermon::load_events(&dir);
+                let title = crate::sermon::load_title(&dir);
+                let out = dir.join("transcript-export.md");
+                match std::fs::write(&out, crate::sermon::format_markdown(&title, &events)) {
+                    Ok(()) => self.status_message = Some(format!("Exported {}", out.display())),
+                    Err(e) => self.status_message = Some(format!("Export failed: {e}")),
+                }
+                cx.notify();
+            }
+            PageEvent::ExportSermonText(dir) => {
+                let events = crate::sermon::load_events(&dir);
+                let title = crate::sermon::load_title(&dir);
+                let out = dir.join("transcript-export.txt");
+                match std::fs::write(&out, crate::sermon::format_plain_text(&title, &events)) {
+                    Ok(()) => self.status_message = Some(format!("Exported {}", out.display())),
+                    Err(e) => self.status_message = Some(format!("Export failed: {e}")),
+                }
+                cx.notify();
+            }
+            PageEvent::PresentVerse(vref) => {
+                self.enter_presenter(vref, false, cx);
+            }
+            PageEvent::RequestDeleteSermon(dir) => {
+                self.pages.confirm_delete_sermon = Some(dir);
+                cx.notify();
+            }
+            PageEvent::CancelDeleteSermon => {
+                self.pages.confirm_delete_sermon = None;
                 cx.notify();
             }
             PageEvent::DeleteSermon(dir) => {
                 let _ = crate::sermon::delete_sermon(&dir);
+                self.stt.refresh_sermons();
                 if self.pages.selected_sermon.as_ref() == Some(&dir) {
                     self.pages.selected_sermon = None;
                 }
+                self.pages.confirm_delete_sermon = None;
                 cx.notify();
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M4: Live Presenter, Native Projector Window, Local STT & Sermon Recording
+    // -------------------------------------------------------------------------
+
+    fn stt_wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let tx = self.wake_tx.clone();
+        Arc::new(move || {
+            if let Some(tx) = &tx {
+                let _ = tx.send(WakeEvent::Stt);
+            }
+        })
+    }
+
+    fn sermon_live_status(&self) -> SermonLiveStatus {
+        let (batch_summary, batch_fraction) = match self.stt.batch_progress() {
+            Some(bp) => (Some(bp.summary()), bp.fraction()),
+            None => (None, 0.0),
+        };
+        SermonLiveStatus {
+            is_recording: self.stt.is_recording(),
+            recording_elapsed_secs: self.stt.recording_elapsed_secs(),
+            recording_parts: self.stt.recording_part_count(),
+            batch_summary,
+            batch_fraction,
+            active_batch_dir: self.stt.active_batch_dir().map(PathBuf::from),
+        }
+    }
+
+    pub fn is_presenter_active(&self, cx: &App) -> bool {
+        self.presenter_model.read(cx).presenter.active
+    }
+
+    pub fn sync_presenter_snapshot(&mut self, cx: &mut Context<Self>) {
+        let online_gen = self.online_gen.load(Ordering::Relaxed);
+        if let Some(b) = &self.backend {
+            let stt = &mut self.stt;
+            self.presenter_model.update(cx, |m, cx| {
+                m.sync_snapshot(&b.library, &b.settings, stt, online_gen);
+                cx.notify();
+            });
+        }
+    }
+
+    fn ensure_presenter_poll_loop(&mut self, cx: &mut Context<Self>) {
+        if self.presenter_poll_active {
+            return;
+        }
+        let need_poll = self.stt.needs_background_poll() || self.presenter_model.read(cx).animating;
+        if !need_poll {
+            return;
+        }
+        self.presenter_poll_active = true;
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(45)).await;
+                let keep_going = weak
+                    .update(cx, |shell, cx| {
+                        shell.poll_presenter_engines(cx);
+                        let still = shell.stt.needs_background_poll()
+                            || shell.presenter_model.read(cx).animating;
+                        if !still {
+                            shell.presenter_poll_active = false;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn enter_presenter(&mut self, verse: bible_core::VerseRef, projector_window: bool, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::None;
+        self.palette.close();
+        let now = self.presenter_model.read(cx).elapsed_now();
+        self.presenter_model.update(cx, |m, cx| {
+            m.presenter.enter_gpui(verse, projector_window, now);
+            cx.notify();
+        });
+        if projector_window {
+            self.open_projector_window(cx);
+        }
+        self.sync_presenter_snapshot(cx);
+        self.ensure_presenter_poll_loop(cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_presenter(&mut self, verse: bible_core::VerseRef, projector_window: bool, cx: &mut Context<Self>) {
+        if self.is_presenter_active(cx) {
+            self.handle_presenter_event(PresenterEvent::RequestExit, cx);
+        } else {
+            self.enter_presenter(verse, projector_window, cx);
+        }
+    }
+
+    fn on_toggle_presenter(&mut self, _: &actions::TogglePresenter, _w: &mut Window, cx: &mut Context<Self>) {
+        let vref = bible_core::VerseRef::new(
+            self.active_chapter.book(),
+            self.active_chapter.chapter(),
+            self.active_verse,
+        );
+        self.toggle_presenter(vref, false, cx);
+    }
+
+    fn open_projector_window(&mut self, cx: &mut Context<Self>) {
+        if self.presenter_model.read(cx).projector_handle.is_some() {
+            return;
+        }
+        let model = self.presenter_model.clone();
+        let shell_weak = cx.entity().downgrade();
+        let options = ProjectorWindow::window_options(cx);
+        let on_event: PresenterCallback = Rc::new(move |ev, cx| {
+            let _ = shell_weak.update(cx, |shell, cx| shell.handle_presenter_event(ev, cx));
+        });
+        let shell_close = cx.entity().downgrade();
+        let model_store = self.presenter_model.clone();
+        cx.spawn(async move |_this, cx| {
+            let task = cx.update(|cx| {
+                cx.open_window(options, move |window, cx| {
+                    window.on_window_should_close(cx, move |_, cx| {
+                        let _ = shell_close.update(cx, |shell, cx| {
+                            shell.handle_presenter_event(PresenterEvent::CloseProjectorWindow, cx);
+                        });
+                        true
+                    });
+                    cx.new(|cx| ProjectorWindow::new(model.clone(), on_event.clone(), cx))
+                })
+            });
+            if let Ok(handle) = task.await {
+                cx.update(|cx| {
+                    model_store.update(cx, |m, cx| {
+                        m.projector_handle = Some(handle);
+                        m.presenter.projector_window = true;
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn close_projector_window(&mut self, cx: &mut Context<Self>) {
+        let handle = self.presenter_model.update(cx, |m, cx| {
+            m.presenter.projector_window = false;
+            m.presenter.projector_fullscreen = false;
+            m.pending_projector_fullscreen = None;
+            cx.notify();
+            m.projector_handle.take()
+        });
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    fn toggle_sermon_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(b) = &self.backend {
+            let wake = self.stt_wake_callback();
+            if self.stt.is_recording() {
+                let _ = self.stt.stop_recording_with_handoff(
+                    b.library.data_dir(),
+                    b.settings.stt_model,
+                    b.settings.sermon_auto_clean_transcribe,
+                    move || wake(),
+                );
+                self.presenter_model.update(cx, |m, _| m.presenter.clear_last_logged_verse());
+                self.status_message = Some("Stopped and saved sermon recording".into());
+            } else {
+                self.presenter_model.update(cx, |m, _| m.presenter.clear_last_logged_verse());
+                self.stt.start_recording(
+                    b.library.data_dir(),
+                    b.settings.stt_model,
+                    b.settings.stt_source_mode,
+                    b.settings.stt_device.as_deref(),
+                    move || wake(),
+                );
+                self.status_message = Some("Started sermon recording".into());
+            }
+        }
+        self.sync_presenter_snapshot(cx);
+        self.ensure_presenter_poll_loop(cx);
+        cx.notify();
+    }
+
+    fn on_presenter_jump_input(
+        &mut self,
+        _input: Entity<TextInput>,
+        event: &TextInputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let TextInputEvent::Submit(raw) = event {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(parsed) = bible_core::reference::parse(trimmed) {
+                let target = bible_core::VerseRef::new(
+                    parsed.book,
+                    parsed.chapter,
+                    parsed.verse.unwrap_or(1),
+                );
+                self.presenter_jump_input.update(cx, |i, cx| i.set_value("", cx));
+                self.handle_presenter_event(PresenterEvent::JumpVerse(target), cx);
+            } else {
+                // Non-reference query falls back to Verify search rail cleanly.
+                let q = trimmed.to_string();
+                self.presenter_jump_input.update(cx, |i, cx| i.set_value("", cx));
+                self.presenter_search_input.update(cx, |i, cx| i.set_value(q, cx));
+                self.presenter_model.update(cx, |m, cx| {
+                    m.operator_tab = OperatorTab::Verify;
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    fn poll_presenter_engines(&mut self, cx: &mut Context<Self>) {
+        let transcripts = self.stt.poll();
+        let vad_speaking = self.stt.vad_speaking;
+        let vad_silence_ms = self.stt.vad_silence_ms;
+        let is_listening = self.stt.is_active();
+        let wake = self.stt_wake_callback();
+
+        // Lazily warm local ONNX semantic index when installed and presenter is active.
+        if self.is_presenter_active(cx)
+            && let Some(b) = &self.backend
+            && !self.stt.semantic.is_ready()
+            && !self.stt.semantic.is_busy()
+            && !matches!(self.stt.semantic.status, crate::semantic::SemanticStatus::Error(_))
+            && crate::semantic::is_model_installed(b.library.data_dir())
+        {
+            let wake_sem = wake.clone();
+            self.stt.semantic.ensure_loaded(b.library.data_dir(), move || wake_sem());
+        }
+
+        let mut switched_trans: Option<String> = None;
+        if self.is_presenter_active(cx)
+            && let Some(b) = &mut self.backend
+        {
+            let now = self.presenter_model.read(cx).elapsed_now();
+            let semantic = &mut self.stt.semantic;
+            self.presenter_model.update(cx, |m, _| {
+                let mut actions = Vec::new();
+                for (text, is_final) in transcripts {
+                    m.presenter.process_transcript_with_wakeup(
+                        &b.library,
+                        &mut b.settings,
+                        Some(semantic),
+                        Some(wake.clone()),
+                        &text,
+                        is_final,
+                        now,
+                        &mut actions,
+                    );
+                }
+                if is_listening {
+                    m.presenter.poll_vad_breath(
+                        &b.library,
+                        &b.settings,
+                        vad_speaking,
+                        vad_silence_ms,
+                        now,
+                    );
+                }
+                m.presenter.poll_pending_voice_paraphrase_gpui(&b.library, &b.settings, semantic, now);
+                for act in actions {
+                    if let crate::actions::Action::SetTranslation(id) = act {
+                        switched_trans = Some(id);
+                    }
+                }
+            });
+            if let Some(id) = switched_trans {
+                b.settings.translation = id;
+                b.settings.save(&mut b.study);
+            }
+        }
+        self.sync_presenter_snapshot(cx);
+        cx.notify();
+    }
+
+    pub fn handle_presenter_event(&mut self, event: PresenterEvent, cx: &mut Context<Self>) {
+        let now = self.presenter_model.read(cx).elapsed_now();
+        let mut persist_presenter_prefs = false;
+
+        match event {
+            PresenterEvent::StepNext => {
+                if let Some(b) = &self.backend {
+                    self.presenter_model.update(cx, |m, _| {
+                        m.presenter.step_next(&b.library, &b.settings.translation, now);
+                    });
+                }
+            }
+            PresenterEvent::StepPrev => {
+                if let Some(b) = &self.backend {
+                    self.presenter_model.update(cx, |m, _| {
+                        m.presenter.step_prev(&b.library, &b.settings.translation, now);
+                    });
+                }
+            }
+            PresenterEvent::ScrollWheel(dy) => {
+                if let Some(b) = &self.backend {
+                    self.presenter_model.update(cx, |m, _| {
+                        m.presenter.handle_scroll(dy, &b.library, &b.settings.translation, now);
+                    });
+                }
+            }
+            PresenterEvent::JumpVerse(vref) => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.set_verse(vref, now);
+                });
+            }
+            PresenterEvent::ToggleBlackout => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.blackout = !m.presenter.blackout;
+                });
+            }
+            PresenterEvent::CycleStageTheme => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.stage_theme = m.presenter.stage_theme.next();
+                });
+                persist_presenter_prefs = true;
+            }
+            PresenterEvent::SetStageTheme(st) => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.stage_theme = st;
+                });
+                persist_presenter_prefs = true;
+            }
+            PresenterEvent::ToggleWheelContext => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.show_next_preview = !m.presenter.show_next_preview;
+                });
+                persist_presenter_prefs = true;
+            }
+            PresenterEvent::ToggleAdvanceLock => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.advance_locked = !m.presenter.advance_locked;
+                });
+            }
+            PresenterEvent::CycleParaphraseMode => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_paraphrase_mode = b.settings.stt_paraphrase_mode.next();
+                    b.settings.save(&mut b.study);
+                }
+            }
+            PresenterEvent::PinMainText => {
+                self.presenter_model.update(cx, |m, _| m.presenter.pin_main_text());
+            }
+            PresenterEvent::ReturnToMainText => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.return_to_main_text(now);
+                });
+            }
+            PresenterEvent::GoBackHistory => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.go_back_history(now);
+                });
+            }
+            PresenterEvent::SetOperatorTab(tab) => {
+                self.presenter_model.update(cx, |m, _| m.operator_tab = tab);
+            }
+            PresenterEvent::ToggleProjectorWindow => {
+                let is_open = self.presenter_model.read(cx).presenter.projector_window;
+                if is_open {
+                    self.close_projector_window(cx);
+                } else {
+                    self.presenter_model.update(cx, |m, _| m.presenter.projector_window = true);
+                    self.open_projector_window(cx);
+                }
+            }
+            PresenterEvent::CloseProjectorWindow => {
+                self.close_projector_window(cx);
+            }
+            PresenterEvent::ToggleProjectorFullscreen => {
+                self.presenter_model.update(cx, |m, cx| {
+                    let next_fs = !m.presenter.projector_fullscreen;
+                    m.pending_projector_fullscreen = Some(next_fs);
+                    cx.notify();
+                });
+            }
+            PresenterEvent::SyncProjectorFullscreen(fs) => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.projector_fullscreen = fs;
+                    m.pending_projector_fullscreen = None;
+                });
+            }
+            PresenterEvent::ToggleListening => {
+                if let Some(b) = &self.backend {
+                    if self.stt.is_active() {
+                        self.stt.stop();
+                        self.presenter_model.update(cx, |m, _| m.presenter.live_status = None);
+                    } else {
+                        let wake = self.stt_wake_callback();
+                        self.stt.start(
+                            b.library.data_dir(),
+                            b.settings.stt_model,
+                            b.settings.stt_source_mode,
+                            b.settings.stt_device.as_deref(),
+                            move || wake(),
+                        );
+                    }
+                }
+            }
+            PresenterEvent::ToggleRecording => {
+                self.toggle_sermon_recording(cx);
+                return;
+            }
+            PresenterEvent::CancelBatchTranscription => {
+                self.stt.cancel_batch();
+            }
+            PresenterEvent::ConfirmPendingJump => {
+                if let Some(b) = &mut self.backend {
+                    let actions = self.presenter_model.update(cx, |m, _| {
+                        m.presenter.confirm_pending_jump_gpui(&b.library, &mut b.settings, now)
+                    });
+                    if !actions.is_empty() {
+                        b.settings.save(&mut b.study);
+                    }
+                }
+            }
+            PresenterEvent::PickSuggestion(idx) => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.select_quick_pick(idx, now);
+                });
+            }
+            PresenterEvent::UndoAutoRecovery => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.undo_auto_paraphrase(now);
+                });
+            }
+            PresenterEvent::PickRecoveryAlt(idx) => {
+                self.presenter_model.update(cx, |m, _| {
+                    m.presenter.select_recovery_alternate(idx, now);
+                });
+            }
+            PresenterEvent::DismissBanner => {
+                self.presenter_model.update(cx, |m, _| m.presenter.clear_voice_banner());
+            }
+            PresenterEvent::RequestExit => {
+                let need_confirm =
+                    self.stt.is_recording() || self.presenter_model.read(cx).presenter.projector_window;
+                if need_confirm {
+                    self.presenter_model.update(cx, |m, _| m.presenter.confirm_exit_open = true);
+                } else {
+                    self.finish_presenter_exit(cx);
+                    return;
+                }
+            }
+            PresenterEvent::ConfirmExit => {
+                self.finish_presenter_exit(cx);
+                return;
+            }
+            PresenterEvent::CancelExit => {
+                self.presenter_model.update(cx, |m, _| m.presenter.confirm_exit_open = false);
+            }
+        }
+
+        if persist_presenter_prefs && let Some(b) = &mut self.backend {
+            self.presenter_model.read(cx).presenter.sync_to_settings(&mut b.settings);
+            b.settings.save(&mut b.study);
+        }
+        self.sync_presenter_snapshot(cx);
+        self.ensure_presenter_poll_loop(cx);
+        cx.notify();
+    }
+
+    fn finish_presenter_exit(&mut self, cx: &mut Context<Self>) {
+        if self.stt.is_recording()
+            && let Some(b) = &self.backend
+        {
+            let wake = self.stt_wake_callback();
+            let _ = self.stt.stop_recording_with_handoff(
+                b.library.data_dir(),
+                b.settings.stt_model,
+                b.settings.sermon_auto_clean_transcribe,
+                move || wake(),
+            );
+        }
+        self.stt.stop();
+        self.close_projector_window(cx);
+        self.presenter_model.update(cx, |m, cx| {
+            m.presenter.exit_gpui();
+            cx.notify();
+        });
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn handle_presenter_key_down(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.is_presenter_active(cx) {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        let has_pending = self.presenter_model.read(cx).presenter.pending_jump().is_some();
+        let has_picks = !self.presenter_model.read(cx).presenter.quick_picks().is_empty();
+        let has_recovery = self.presenter_model.read(cx).presenter.auto_recovery().is_some();
+
+        match key {
+            "down" | "right" | "space" | "pagedown" => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::StepNext, cx);
+            }
+            "up" | "left" | "pageup" => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::StepPrev, cx);
+            }
+            "b" => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::ToggleBlackout, cx);
+            }
+            "t" => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::CycleStageTheme, cx);
+            }
+            "p" => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::ToggleProjectorWindow, cx);
+            }
+            "f" => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::ToggleProjectorFullscreen, cx);
+            }
+            "enter" if has_pending => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::ConfirmPendingJump, cx);
+            }
+            "1" if has_picks => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::PickSuggestion(0), cx);
+            }
+            "2" if has_picks => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::PickSuggestion(1), cx);
+            }
+            "3" if has_picks => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::PickSuggestion(2), cx);
+            }
+            "2" if has_recovery => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::PickRecoveryAlt(0), cx);
+            }
+            "3" if has_recovery => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::PickRecoveryAlt(1), cx);
+            }
+            "z" if has_recovery => {
+                cx.stop_propagation();
+                self.handle_presenter_event(PresenterEvent::UndoAutoRecovery, cx);
+            }
+            "escape" => {
+                cx.stop_propagation();
+                let is_rec = self.stt.is_recording();
+                let exit_now = self.presenter_model.update(cx, |m, _| {
+                    m.presenter.handle_escape_layer(is_rec)
+                });
+                if exit_now {
+                    self.finish_presenter_exit(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1268,7 +1956,7 @@ impl BibleAppShell {
         )
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette();
         let theme = self.theme();
         let is_dark = theme.is_dark();
@@ -1427,6 +2115,19 @@ impl BibleAppShell {
                             .child(self.search_input.clone()),
                     )
                     .child(
+                        Button::new("tb-present", "Present", theme)
+                            .palette(p, is_dark)
+                            .kind(ButtonKind::Secondary)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_toggle_presenter(&actions::TogglePresenter, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
                         Button::new("tb-format", "Aa", theme)
                             .palette(p, is_dark)
                             .kind(ButtonKind::Secondary)
@@ -1499,6 +2200,7 @@ impl BibleAppShell {
                     .when(self.active_page != Page::Reader, |this| {
                         this.when_some(self.backend.as_ref(), |this, b| {
                             let query = self.search_input.read(cx).value().to_string();
+                            let live = self.sermon_live_status();
                             let entity_pg = cx.entity().clone();
                             this.child(self.pages.render(
                                 self.active_page,
@@ -1507,6 +2209,7 @@ impl BibleAppShell {
                                 &b.library,
                                 &b.study,
                                 &b.settings,
+                                &live,
                                 p,
                                 move |ev, cx| {
                                     entity_pg.update(cx, |shell, cx| shell.handle_page_event(ev, cx));
@@ -1665,6 +2368,7 @@ impl Render for BibleAppShell {
             .key_context(SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_presenter))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_cycle_theme))
             .on_action(cx.listener(Self::on_set_theme_light))
@@ -1725,13 +2429,52 @@ impl Render for BibleAppShell {
             .on_action(cx.listener(|this, _: &actions::OpenNotes, _, cx| this.on_open_page(Page::Notes, cx)))
             .on_action(cx.listener(|this, _: &actions::OpenHistory, _, cx| this.on_open_page(Page::History, cx)))
             .on_action(cx.listener(|this, _: &actions::OpenSermons, _, cx| this.on_open_page(Page::Sermons, cx)))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                this.handle_presenter_key_down(ev, cx);
+            }))
             .flex()
             .flex_col()
             .size_full()
             .bg(p.paper)
             .text_color(p.ink)
-            .child(self.render_titlebar(cx))
-            .child(self.render_content(window, cx))
+            .map(|root| {
+                let (pres_active, dual_screen) = {
+                    let m = self.presenter_model.read(cx);
+                    (m.presenter.active, m.presenter.projector_window)
+                };
+                if pres_active {
+                    let entity = cx.entity().clone();
+                    if dual_screen {
+                        // Dual-screen mode: show Operator Desk in main window (titlebar + desk).
+                        let titlebar = self.render_titlebar(cx);
+                        let model = self.presenter_model.read(cx);
+                        let body = self.backend.as_ref().map(|b| {
+                            render_operator_desk(
+                                model,
+                                &self.presenter_jump_input,
+                                &self.presenter_search_input,
+                                cx,
+                                &b.library,
+                                &b.settings,
+                                p,
+                                move |ev, cx| {
+                                    entity.update(cx, |shell, cx| shell.handle_presenter_event(ev, cx));
+                                },
+                            )
+                        });
+                        root.child(titlebar).when_some(body, |this, el| this.child(el))
+                    } else {
+                        // Single-screen distraction-free stage (full-bleed).
+                        let model = self.presenter_model.read(cx);
+                        root.child(render_stage_surface(model, false, true, p, move |ev, cx| {
+                            entity.update(cx, |shell, cx| shell.handle_presenter_event(ev, cx));
+                        }))
+                    }
+                } else {
+                    root.child(self.render_titlebar(cx))
+                        .child(self.render_content(window, cx))
+                }
+            })
     }
 }
 
@@ -1798,13 +2541,18 @@ pub fn run_gpui() -> anyhow::Result<()> {
         };
 
         let online_gen = online_gen.clone();
+        let wake_tx_shell = wake_tx.clone();
         let wake_tx_updater = wake_tx.clone();
         let mut init_handle = Some(init_handle);
         let mut wake_rx = Some(wake_rx);
 
         cx.open_window(options, move |window, cx| {
             crate::trace(t0, "GPUI window ready");
-            let shell = cx.new(|cx| BibleAppShell::new(None, online_gen.clone(), cx));
+            let shell = cx.new(|cx| {
+                let mut s = BibleAppShell::new(None, online_gen.clone(), cx);
+                s.wake_tx = Some(wake_tx_shell.clone());
+                s
+            });
             let focus = shell.read(cx).focus_handle(cx);
             focus.focus(window, cx);
 
@@ -2121,6 +2869,214 @@ mod tests {
         assert_eq!(shell.read_with(&vcx, |s, _| s.active_page), Page::Reader);
         assert_eq!(shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.counts()), (0, 0, 0));
         assert!(shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.reading_since(0).is_empty()));
+    }
+
+    #[gpui::test]
+    async fn presenter_stage_operator_desk_voice_banners_and_guarded_exit(cx: &mut TestAppContext) {
+        let init = test_init();
+        let online_gen = crate::app::online_counter();
+
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(Default::default(), |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+
+        let john_3_16 = bible_core::VerseRef::new(BookId(42), 3, 16);
+        shell.update(&mut vcx, |this, cx| {
+            this.enter_presenter(john_3_16, false, cx);
+        });
+        vcx.run_until_parked();
+        assert!(shell.read_with(&vcx, |s, cx| s.is_presenter_active(cx)));
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse), john_3_16);
+
+        // Step next, toggle blackout, cycle stage theme, pin main text, jump far, return to main.
+        let ps_23_1 = bible_core::VerseRef::new(BookId::PSALMS, 23, 1);
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::StepNext, cx);
+            this.handle_presenter_event(PresenterEvent::ToggleBlackout, cx);
+            this.handle_presenter_event(PresenterEvent::CycleStageTheme, cx);
+            this.handle_presenter_event(PresenterEvent::PinMainText, cx);
+            this.handle_presenter_event(PresenterEvent::JumpVerse(ps_23_1), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse), ps_23_1);
+        assert!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.blackout));
+
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::ToggleBlackout, cx);
+            this.handle_presenter_event(PresenterEvent::ReturnToMainText, cx);
+        });
+        assert_eq!(
+            shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse),
+            bible_core::VerseRef::new(BookId(42), 3, 17)
+        );
+
+        // Switch into Operator Desk dual-screen mode & switch right rail tabs.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::ToggleProjectorWindow, cx);
+            this.handle_presenter_event(PresenterEvent::SetOperatorTab(OperatorTab::Chapter), cx);
+        });
+        vcx.run_until_parked();
+        assert!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.projector_window));
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).operator_tab), OperatorTab::Chapter);
+
+        // Quick Jump non-reference falls back to Verify search rail cleanly.
+        let jump_in = shell.read_with(&vcx, |s, _| s.presenter_jump_input.clone());
+        jump_in.update_in(&mut vcx, |input, window, cx| {
+            input.replace_text_in_range(None, "shepherd", window, cx);
+            cx.emit(TextInputEvent::Submit("shepherd".into()));
+        });
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).operator_tab), OperatorTab::Verify);
+
+        // Voice banner flows: PendingJump confirm -> QuickPicks pick -> AutoRecovery undo.
+        let rom_8_28 = bible_core::VerseRef::new(BookId(44), 8, 28);
+        shell.update(&mut vcx, |this, cx| {
+            this.presenter_model.update(cx, |m, _| {
+                m.presenter.voice_banner = crate::presenter::VoiceBanner::PendingJump(
+                    crate::presenter::PendingJump {
+                        vref: rom_8_28,
+                        label: "Romans 8:28".into(),
+                        reason: "Spoken reference",
+                        heard: "Romans 8 28".into(),
+                        translation: None,
+                    },
+                );
+            });
+            this.handle_presenter_event(PresenterEvent::ConfirmPendingJump, cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse), rom_8_28);
+
+        let gen_1_1 = bible_core::VerseRef::new(BookId::GENESIS, 1, 1);
+        shell.update(&mut vcx, |this, cx| {
+            this.presenter_model.update(cx, |m, _| {
+                m.presenter.voice_banner = crate::presenter::VoiceBanner::QuickPicks {
+                    picks: vec![crate::presenter::VoiceSuggestion {
+                        vref: gen_1_1,
+                        label: "Genesis 1:1".into(),
+                        snippet: "In the beginning".into(),
+                        score: 0.9,
+                        source: "Lexical",
+                    }],
+                    at: 1.0,
+                };
+            });
+            this.handle_presenter_event(PresenterEvent::PickSuggestion(0), cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse), gen_1_1);
+
+        shell.update(&mut vcx, |this, cx| {
+            this.presenter_model.update(cx, |m, _| {
+                m.presenter.voice_banner = crate::presenter::VoiceBanner::AutoRecovery(
+                    crate::presenter::AutoRecovery {
+                        previous_verse: rom_8_28,
+                        projected_label: "Genesis 1:1".into(),
+                        alternates: Vec::new(),
+                        expires_at: 999.0,
+                    },
+                );
+            });
+            this.handle_presenter_event(PresenterEvent::UndoAutoRecovery, cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse), rom_8_28);
+
+        // Guarded exit opens confirmation modal while dual-screen projector is active.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::RequestExit, cx);
+        });
+        assert!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.confirm_exit_open));
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::CancelExit, cx);
+        });
+        assert!(!shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.confirm_exit_open));
+        assert!(shell.read_with(&vcx, |s, cx| s.is_presenter_active(cx)));
+
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::ConfirmExit, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!shell.read_with(&vcx, |s, cx| s.is_presenter_active(cx)));
+    }
+
+    #[gpui::test]
+    async fn sermons_page_title_edit_present_verse_and_guarded_delete(cx: &mut TestAppContext) {
+        let init = test_init();
+        let data_dir = init.library.data_dir().to_path_buf();
+        let sermon_dir = crate::sermon::sermons_root(&data_dir).join("2026-12-14-010000");
+        std::fs::create_dir_all(&sermon_dir).unwrap();
+        let events = vec![crate::sermon::SermonEvent::Verse {
+            at_secs: 12.0,
+            reference: "Psalm 23:1".into(),
+            translation: "KJV".into(),
+            text: "The LORD is my shepherd; I shall not want.".into(),
+        }];
+        crate::sermon::write_exports(&sermon_dir, "transcript", "Sunday Service", &events).unwrap();
+        crate::sermon::save_title(&sermon_dir, "Sunday Service").unwrap();
+
+        let online_gen = crate::app::online_counter();
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(Default::default(), |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+
+        shell.update(&mut vcx, |this, cx| {
+            this.on_open_page(Page::Sermons, cx);
+            this.handle_page_event(PageEvent::SelectSermon(sermon_dir.clone()), cx);
+            this.handle_page_event(
+                PageEvent::SaveSermonTitle(sermon_dir.clone(), "Shepherd Message".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(crate::sermon::load_title(&sermon_dir), "Shepherd Message");
+
+        // Present directly from a detected sermon scripture reference.
+        let ps_23_1 = bible_core::VerseRef::new(BookId::PSALMS, 23, 1);
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_page_event(PageEvent::PresentVerse(ps_23_1), cx);
+        });
+        assert!(shell.read_with(&vcx, |s, cx| s.is_presenter_active(cx)));
+        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.verse), ps_23_1);
+
+        // Exit presenter and test two-step sermon delete confirmation.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::ConfirmExit, cx);
+            this.handle_page_event(PageEvent::RequestDeleteSermon(sermon_dir.clone()), cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, _| s.pages.confirm_delete_sermon.clone()), Some(sermon_dir.clone()));
+        assert!(sermon_dir.exists());
+
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_page_event(PageEvent::DeleteSermon(sermon_dir.clone()), cx);
+        });
+        assert!(!sermon_dir.exists());
     }
 
     #[test]

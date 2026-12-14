@@ -8,6 +8,7 @@ pub mod actions;
 pub mod pages;
 pub mod palette;
 pub mod popovers;
+pub mod presenter;
 pub mod primitives;
 pub mod reader;
 pub mod shell;

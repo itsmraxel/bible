@@ -74,7 +74,27 @@ pub enum PageEvent {
     SetHistoryRange(HistoryRange),
     ClearHistory(i64),
     SelectSermon(PathBuf),
+    ToggleSermonRecording,
+    StartBatchTranscription(PathBuf),
+    CancelBatchTranscription,
+    SaveSermonTitle(PathBuf, String),
+    ExportSermonMarkdown(PathBuf),
+    ExportSermonText(PathBuf),
+    PresentVerse(VerseRef),
+    RequestDeleteSermon(PathBuf),
+    CancelDeleteSermon,
     DeleteSermon(PathBuf),
+}
+
+/// Live sermon recording & batch transcription snapshot passed into the Sermons page.
+#[derive(Debug, Clone, Default)]
+pub struct SermonLiveStatus {
+    pub is_recording: bool,
+    pub recording_elapsed_secs: f64,
+    pub recording_parts: u32,
+    pub batch_summary: Option<String>,
+    pub batch_fraction: f32,
+    pub active_batch_dir: Option<PathBuf>,
 }
 
 type PageCallback = Rc<dyn Fn(PageEvent, &mut App)>;
@@ -91,12 +111,16 @@ pub struct StudyPagesState {
     pub note_editor: Entity<TextInput>,
     pub history_range: HistoryRange,
     pub selected_sermon: Option<PathBuf>,
+    pub sermon_title_editor: Entity<TextInput>,
+    pub confirm_delete_sermon: Option<PathBuf>,
 }
 
 impl StudyPagesState {
     pub fn new(theme: Theme, cx: &mut App) -> Self {
         let note_editor =
             cx.new(|cx| TextInput::new("Write a study note for this verse…", theme, cx).multiline(true));
+        let sermon_title_editor =
+            cx.new(|cx| TextInput::new("Sermon title…", theme, cx));
         Self {
             translation_filter: TranslationFilter::All,
             translation_sort: TranslationSort::Kind,
@@ -108,11 +132,21 @@ impl StudyPagesState {
             note_editor,
             history_range: HistoryRange::Week,
             selected_sermon: None,
+            sermon_title_editor,
+            confirm_delete_sermon: None,
         }
     }
 
     pub fn set_theme(&self, theme: Theme, cx: &mut App) {
         self.note_editor.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.sermon_title_editor.update(cx, |i, cx| i.set_theme(theme, cx));
+    }
+
+    pub fn select_sermon(&mut self, dir: PathBuf, cx: &mut App) {
+        let title = sermon::load_title(&dir);
+        self.selected_sermon = Some(dir);
+        self.confirm_delete_sermon = None;
+        self.sermon_title_editor.update(cx, |ed, cx| ed.set_value(title, cx));
     }
 
     pub fn subscribe_note_editor<V: 'static>(
@@ -159,6 +193,7 @@ impl StudyPagesState {
         library: &Library,
         study: &StudyStore,
         settings: &Settings,
+        sermon_live: &SermonLiveStatus,
         palette: &'static Palette,
         on_event: impl Fn(PageEvent, &mut App) + 'static,
     ) -> impl IntoElement {
@@ -179,9 +214,9 @@ impl StudyPagesState {
             Page::History => {
                 self.render_history(query, library, study, settings, palette, cb).into_any_element()
             }
-            Page::Sermons => {
-                self.render_sermons(query, library, settings, palette, cb).into_any_element()
-            }
+            Page::Sermons => self
+                .render_sermons(query, cx, library, settings, sermon_live, palette, cb)
+                .into_any_element(),
             Page::Reader => div().into_any_element(),
         }
     }
@@ -1332,30 +1367,96 @@ impl StudyPagesState {
         render_page_shell("History", subtitle, right_actions, filter_row, body, theme, palette, cb)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_sermons(
         &self,
         query: &str,
+        cx: &App,
         library: &Library,
         settings: &Settings,
+        live: &SermonLiveStatus,
         palette: &'static Palette,
         cb: PageCallback,
     ) -> impl IntoElement {
         let all = sermon::list_recent_sermons(library.data_dir(), 200);
         let filtered = filter_sermons(&all, query);
-        let subtitle = match all.len() {
-            0 => "Recorded sermons and transcripts with detected verses".to_string(),
-            1 => "1 saved sermon".to_string(),
-            n => format!("{n} saved sermons"),
+        let subtitle = if live.is_recording {
+            format!(
+                "Recording in progress · {} ({} part{})",
+                sermon::format_hms(live.recording_elapsed_secs),
+                live.recording_parts.max(1),
+                if live.recording_parts <= 1 { "" } else { "s" }
+            )
+        } else {
+            match all.len() {
+                0 => "Recorded sermons and transcripts with detected verses".to_string(),
+                1 => "1 saved sermon".to_string(),
+                n => format!("{n} saved sermons"),
+            }
         };
         let is_dark = settings.theme.is_dark();
         let theme = settings.theme;
 
+        let cb_rec = cb.clone();
+        let right_actions = Button::new(
+            "serm-record-toggle",
+            if live.is_recording {
+                format!("● Stop Recording ({})", sermon::format_hms(live.recording_elapsed_secs))
+            } else {
+                "● Record Sermon".into()
+            },
+            theme,
+        )
+        .kind(if live.is_recording { ButtonKind::Danger } else { ButtonKind::Primary })
+        .size(ButtonSize::Compact)
+        .on_click(move |_, _, cx| cb_rec(PageEvent::ToggleSermonRecording, cx))
+        .into_any_element();
+
+        let cb_cancel_batch = cb.clone();
+        let sub_bar = live.batch_summary.as_ref().map(|summary| {
+            let pct = (live.batch_fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+            div()
+                .w_full()
+                .p(px(space::S3))
+                .rounded(px(radius::MD))
+                .bg(palette.accent_soft)
+                .border_1()
+                .border_color(palette.accent)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2))
+                .child(
+                    div()
+                        .font_family(theme::UI_FONT)
+                        .text_size(px(text::SMALL.size))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent)
+                        .child(format!("Clean Batch Transcription: {summary} ({pct}%)")),
+                )
+                .child(
+                    Button::new("serm-cancel-batch", "Cancel", theme)
+                        .kind(ButtonKind::Ghost)
+                        .size(ButtonSize::Compact)
+                        .on_click(move |_, _, cx| cb_cancel_batch(PageEvent::CancelBatchTranscription, cx)),
+                )
+                .into_any_element()
+        });
+
         let body = if all.is_empty() {
+            let cb_start = cb.clone();
             render_empty_state(
                 "🎙",
                 "No recorded sermons yet",
-                "Record a sermon during Live Presentation to generate a timestamped transcript with clickable scripture references.",
-                None,
+                "Start a standalone sermon recording right here or during Live Presentation to capture crash-safe audio and timestamped scripture transcripts.",
+                Some(
+                    Button::new("serm-empty-rec", "Start Recording", theme)
+                        .kind(ButtonKind::Primary)
+                        .on_click(move |_, _, cx| cb_start(PageEvent::ToggleSermonRecording, cx))
+                        .into_any_element(),
+                ),
                 &[],
                 palette,
             )
@@ -1446,8 +1547,24 @@ impl StudyPagesState {
             {
                 let transcript = sermon::load_best_transcript(&dir)
                     .map(|(is_clean, _, md)| (is_clean, sermon::parse_transcript_markdown(&md)));
+                let cb_title = cb.clone();
+                let cb_batch = cb.clone();
+                let cb_exp_md = cb.clone();
+                let cb_exp_txt = cb.clone();
+                let cb_req_del = cb.clone();
+                let cb_cancel_del = cb.clone();
                 let cb_del = cb.clone();
+                let title_dir = dir.clone();
+                let batch_dir = dir.clone();
+                let md_dir = dir.clone();
+                let txt_dir = dir.clone();
+                let req_del_dir = dir.clone();
                 let del_dir = dir.clone();
+                let title_editor = self.sermon_title_editor.clone();
+                let title_text = title_editor.read(cx).value().to_string();
+                let confirming_del = self.confirm_delete_sermon.as_ref() == Some(&dir);
+                let batch_running_here = live.active_batch_dir.as_ref() == Some(&dir);
+
                 div()
                     .flex_1()
                     .min_w(px(320.0))
@@ -1462,43 +1579,147 @@ impl StudyPagesState {
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .gap(px(space::S2))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(space::S2))
+                                    .child(div().flex_1().min_w(px(200.0)).child(self.sermon_title_editor.clone()))
                                     .child(
-                                        div()
-                                            .font_family(theme::READING_FONT)
-                                            .text_size(px(text::SUBTITLE.size))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.ink)
-                                            .child(summary.title.clone()),
-                                    )
+                                        Button::new("sermon-save-title", "Save Title", theme)
+                                            .kind(ButtonKind::Secondary)
+                                            .size(ButtonSize::Compact)
+                                            .on_click(move |_, _, cx| {
+                                                let val = title_editor.read(cx).value().to_string();
+                                                cb_title(PageEvent::SaveSermonTitle(title_dir.clone(), val), cx);
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2))
                                     .child(
                                         div()
                                             .font_family(theme::UI_FONT)
                                             .text_size(px(text::SMALL.size))
                                             .text_color(palette.ink_2)
                                             .child(format!(
-                                                "{} · {}",
+                                                "{} · {} · {} audio part{}",
+                                                if title_text.trim().is_empty() {
+                                                    summary.title.as_str()
+                                                } else {
+                                                    title_text.trim()
+                                                },
                                                 sermon::format_hms(summary.duration_secs),
-                                                summary.name
+                                                summary.part_count,
+                                                if summary.part_count == 1 { "" } else { "s" }
                                             )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(space::S1))
+                                            .when(summary.part_count > 0 && !batch_running_here, |this| {
+                                                this.child(
+                                                    Button::new(
+                                                        "sermon-clean-transcribe",
+                                                        if summary.has_clean_transcript {
+                                                            "Re-Transcribe"
+                                                        } else {
+                                                            "Clean Transcribe"
+                                                        },
+                                                        theme,
+                                                    )
+                                                    .kind(ButtonKind::Primary)
+                                                    .size(ButtonSize::Compact)
+                                                    .on_click(move |_, _, cx| {
+                                                        cb_batch(
+                                                            PageEvent::StartBatchTranscription(
+                                                                batch_dir.clone(),
+                                                            ),
+                                                            cx,
+                                                        )
+                                                    }),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("sermon-exp-md", "Export .md", theme)
+                                                    .kind(ButtonKind::Ghost)
+                                                    .size(ButtonSize::Compact)
+                                                    .on_click(move |_, _, cx| {
+                                                        cb_exp_md(
+                                                            PageEvent::ExportSermonMarkdown(md_dir.clone()),
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("sermon-exp-txt", "Export .txt", theme)
+                                                    .kind(ButtonKind::Ghost)
+                                                    .size(ButtonSize::Compact)
+                                                    .on_click(move |_, _, cx| {
+                                                        cb_exp_txt(
+                                                            PageEvent::ExportSermonText(txt_dir.clone()),
+                                                            cx,
+                                                        )
+                                                    }),
+                                            )
+                                            .when(!confirming_del, |this| {
+                                                this.child(
+                                                    Button::new("sermon-delete", "Delete", theme)
+                                                        .kind(ButtonKind::Danger)
+                                                        .size(ButtonSize::Compact)
+                                                        .on_click(move |_, _, cx| {
+                                                            cb_req_del(
+                                                                PageEvent::RequestDeleteSermon(
+                                                                    req_del_dir.clone(),
+                                                                ),
+                                                                cx,
+                                                            )
+                                                        }),
+                                                )
+                                            })
+                                            .when(confirming_del, |this| {
+                                                this.child(
+                                                    Button::new("sermon-del-cancel", "Cancel", theme)
+                                                        .kind(ButtonKind::Ghost)
+                                                        .size(ButtonSize::Compact)
+                                                        .on_click(move |_, _, cx| {
+                                                            cb_cancel_del(
+                                                                PageEvent::CancelDeleteSermon,
+                                                                cx,
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new(
+                                                        "sermon-del-confirm",
+                                                        "Confirm Delete",
+                                                        theme,
+                                                    )
+                                                    .kind(ButtonKind::Danger)
+                                                    .size(ButtonSize::Compact)
+                                                    .on_click(move |_, _, cx| {
+                                                        cb_del(
+                                                            PageEvent::DeleteSermon(del_dir.clone()),
+                                                            cx,
+                                                        )
+                                                    }),
+                                                )
+                                            }),
                                     ),
-                            )
-                            .child(
-                                Button::new("sermon-delete", "Delete Sermon", theme)
-                                    .kind(ButtonKind::Danger)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(move |_, _, cx| {
-                                        cb_del(PageEvent::DeleteSermon(del_dir.clone()), cx)
-                                    }),
                             ),
                     )
                     .child(Divider::horizontal(palette))
@@ -1544,23 +1765,50 @@ impl StudyPagesState {
                                                         )),
                                                 )
                                                 .when_some(verse_ref, |this, vref| {
+                                                    let cb_pres = cb.clone();
                                                     this.child(
-                                                        Button::new(
-                                                            SharedString::from(format!("serm-v-{idx}")),
-                                                            "Open",
-                                                            theme,
-                                                        )
-                                                        .kind(ButtonKind::Secondary)
-                                                        .size(ButtonSize::Compact)
-                                                        .on_click(move |_, _, cx| {
-                                                            cb_v(
-                                                                PageEvent::Jump(
-                                                                    vref.chapter_idx(),
-                                                                    vref.verse,
-                                                                ),
-                                                                cx,
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(space::S1))
+                                                            .child(
+                                                                Button::new(
+                                                                    SharedString::from(format!(
+                                                                        "serm-v-{idx}"
+                                                                    )),
+                                                                    "Open",
+                                                                    theme,
+                                                                )
+                                                                .kind(ButtonKind::Secondary)
+                                                                .size(ButtonSize::Compact)
+                                                                .on_click(move |_, _, cx| {
+                                                                    cb_v(
+                                                                        PageEvent::Jump(
+                                                                            vref.chapter_idx(),
+                                                                            vref.verse,
+                                                                        ),
+                                                                        cx,
+                                                                    )
+                                                                }),
                                                             )
-                                                        }),
+                                                            .child(
+                                                                Button::new(
+                                                                    SharedString::from(format!(
+                                                                        "serm-vp-{idx}"
+                                                                    )),
+                                                                    "Present",
+                                                                    theme,
+                                                                )
+                                                                .kind(ButtonKind::Primary)
+                                                                .size(ButtonSize::Compact)
+                                                                .on_click(move |_, _, cx| {
+                                                                    cb_pres(
+                                                                        PageEvent::PresentVerse(vref),
+                                                                        cx,
+                                                                    )
+                                                                }),
+                                                            ),
                                                     )
                                                 }),
                                         )
@@ -1665,7 +1913,16 @@ impl StudyPagesState {
                 .into_any_element()
         };
 
-        render_page_shell("Sermons", subtitle, None, None, body, theme, palette, cb)
+        render_page_shell(
+            "Sermons",
+            subtitle,
+            Some(right_actions),
+            sub_bar,
+            body,
+            theme,
+            palette,
+            cb,
+        )
     }
 }
 
