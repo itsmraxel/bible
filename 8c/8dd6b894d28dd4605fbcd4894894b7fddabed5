@@ -1,0 +1,14 @@
+crates/app/Cargo.toml
+  h_f2e9db15305491 24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c8dd6b894d28dd4605fbcd4894894b7fddabed5",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
