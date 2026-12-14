@@ -13,9 +13,7 @@ use bible_core::books::{BookId, CHAPTER_COUNT, ChapterIdx, VerseRef};
 use bible_core::library::{Chapter, Library};
 use bible_core::model::{MarkKind, Style, Translation, VerseView};
 use bible_core::study::HighlightColor;
-use gpui::{
-    Font, FontFeatures, FontStyle, FontWeight, Hsla, SharedString, TextRun, UnderlineStyle, px,
-};
+use gpui::{Font, FontFeatures, FontStyle, FontWeight, Hsla, SharedString, TextRun, UnderlineStyle, px};
 
 use crate::gpui_ui::theme::{self, Palette};
 use crate::reader::layout::{Mode, Typography};
@@ -263,10 +261,7 @@ impl ChapterBlocks {
             return 0;
         }
         let i = self.verse_to_block.partition_point(|(v, _)| *v < verse);
-        self.verse_to_block
-            .get(i)
-            .or_else(|| self.verse_to_block.last())
-            .map_or(0, |(_, idx)| *idx)
+        self.verse_to_block.get(i).or_else(|| self.verse_to_block.last()).map_or(0, |(_, idx)| *idx)
     }
 }
 
@@ -446,10 +441,8 @@ impl BibleIndex {
 
 fn count_parallel_blocks(primary: Option<&Translation>, ch: ChapterIdx, quiet: bool) -> usize {
     let book_title = usize::from(ch.chapter() == 1 && !quiet);
-    let verses = primary
-        .map(|t| t.verses_in(ch).len())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| ch.kjv_verses() as usize);
+    let verses =
+        primary.map(|t| t.verses_in(ch).len()).filter(|&n| n > 0).unwrap_or_else(|| ch.kjv_verses() as usize);
     // BookTitle? + ChapterHeader + ParallelHeader + N ParallelRows + ChapterSpacer
     book_title + 2 + verses.max(1) + 1
 }
@@ -582,12 +575,7 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
     } else {
         ("CHAPTER".into(), ch.chapter().to_string().into())
     };
-    blocks.push(ReaderBlock::ChapterHeader {
-        chapter: ch,
-        label,
-        numeral,
-        quiet: config.quiet_head,
-    });
+    blocks.push(ReaderBlock::ChapterHeader { chapter: ch, label, numeral, quiet: config.quiet_head });
 
     // Parallel multi-column layout.
     if config.columns.len() > 1 {
@@ -596,10 +584,7 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
             .columns
             .iter()
             .map(|id| {
-                let ab = library
-                    .get(id)
-                    .map(|e| e.meta.abbrev.clone())
-                    .unwrap_or_else(|| id.to_uppercase());
+                let ab = library.get(id).map(|e| e.meta.abbrev.clone()).unwrap_or_else(|| id.to_uppercase());
                 (id.clone(), ab)
             })
             .collect();
@@ -669,7 +654,11 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
                         translation_id: id.clone(),
                         verse: None,
                         global_index: None,
-                        text: if vnum == 1 { "API key required in Settings".into() } else { SharedString::default() },
+                        text: if vnum == 1 {
+                            "API key required in Settings".into()
+                        } else {
+                            SharedString::default()
+                        },
                         runs: Vec::new(),
                         verses: Vec::new(),
                     }),
@@ -687,7 +676,11 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
                         translation_id: id.clone(),
                         verse: None,
                         global_index: None,
-                        text: if vnum == 1 { "Not in this translation".into() } else { SharedString::default() },
+                        text: if vnum == 1 {
+                            "Not in this translation".into()
+                        } else {
+                            SharedString::default()
+                        },
                         runs: Vec::new(),
                         verses: Vec::new(),
                     }),
@@ -766,7 +759,8 @@ fn build_verse_per_line_blocks(
                     MarkKind::PsalmTitle => {
                         let txt = trans.mark_text(m).trim();
                         if !txt.is_empty() {
-                            blocks.push(ReaderBlock::PsalmTitle { chapter: ch, text: txt.to_string().into() });
+                            blocks
+                                .push(ReaderBlock::PsalmTitle { chapter: ch, text: txt.to_string().into() });
                         }
                     }
                     _ => {}
@@ -889,7 +883,14 @@ fn build_paragraph_blocks(
                         push_inline_verse_number(&mut p_text, &mut p_runs, v.number, v.number_end);
                         wrote_number = true;
                     }
-                    append_verse_slice(&mut p_text, &mut p_runs, &mut p_verses, v, cursor_byte..offset, cursor_char);
+                    append_verse_slice(
+                        &mut p_text,
+                        &mut p_runs,
+                        &mut p_verses,
+                        v,
+                        cursor_byte..offset,
+                        cursor_char,
+                    );
                     blocks.push(ReaderBlock::PoetryLine {
                         chapter: ch,
                         text: p_text.into(),
@@ -949,7 +950,8 @@ fn build_paragraph_blocks(
                         active_poetry = None;
                         let txt = trans.mark_text(m).trim();
                         if !txt.is_empty() {
-                            blocks.push(ReaderBlock::PsalmTitle { chapter: ch, text: txt.to_string().into() });
+                            blocks
+                                .push(ReaderBlock::PsalmTitle { chapter: ch, text: txt.to_string().into() });
                         }
                     }
                     MarkKind::Blank => {
@@ -1216,11 +1218,7 @@ pub fn build_text_runs(
                     });
                 }
                 if let Some(u) = o.underline {
-                    underline = Some(UnderlineStyle {
-                        color: Some(u),
-                        thickness: px(1.5),
-                        wavy: false,
-                    });
+                    underline = Some(UnderlineStyle { color: Some(u), thickness: px(1.5), wavy: false });
                 }
             }
         }
@@ -1251,10 +1249,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-blocks-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         Library::open(&dir, Arc::new(|| {}))

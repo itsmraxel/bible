@@ -56,11 +56,7 @@ impl SecretStore {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        if cfg!(windows) {
-            "Windows Credential Manager"
-        } else {
-            "local secrets file (mode 0600)"
-        }
+        if cfg!(windows) { "Windows Credential Manager" } else { "local secrets file (mode 0600)" }
     }
 
     /// Returns the effective API key: user's saved key, `None` if they disabled the built-in key,
@@ -116,11 +112,7 @@ impl SecretStore {
     fn put_with_builtin(&self, key: &str, value: &str, builtin: Option<&str>) -> Result<()> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
-            if builtin.is_some() {
-                self.set_raw(key, BUILTIN_DISABLED)
-            } else {
-                self.delete_raw(key)
-            }
+            if builtin.is_some() { self.set_raw(key, BUILTIN_DISABLED) } else { self.delete_raw(key) }
         } else {
             self.set_raw(key, trimmed)
         }

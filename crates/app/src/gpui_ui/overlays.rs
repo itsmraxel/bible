@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 
 use bible_core::VerseRef;
 use bible_core::library::Library;
-use gpui::{
-    App, FontWeight, Hsla, IntoElement, MouseButton, SharedString, div, hsla, prelude::*, px,
-};
+use gpui::{App, FontWeight, Hsla, IntoElement, MouseButton, SharedString, div, hsla, prelude::*, px};
 use image::{Rgba, RgbaImage};
 
 use crate::app::Settings;
@@ -433,7 +431,9 @@ pub fn render_onboarding(
                                     Button::new("ob-skip", "Skip", theme)
                                         .kind(ButtonKind::Ghost)
                                         .size(ButtonSize::Compact)
-                                        .on_click(move |_, _, cx| cb_skip(OverlayEvent::OnboardingFinish, cx)),
+                                        .on_click(move |_, _, cx| {
+                                            cb_skip(OverlayEvent::OnboardingFinish, cx)
+                                        }),
                                 )
                                 .when(step > 0, |this| {
                                     this.child(
@@ -536,19 +536,35 @@ struct CardColors {
 }
 
 fn card_colors(style: CardStyle) -> CardColors {
-    let from_p = |p: &'static Palette, rgba_bg: [u8; 4], rgba_accent: [u8; 4], rgba_border: [u8; 4]| {
-        CardColors { bg: p.paper, ink: p.ink, accent: p.accent, muted: p.ink_3, rgba_bg, rgba_accent, rgba_border }
-    };
+    let from_p =
+        |p: &'static Palette, rgba_bg: [u8; 4], rgba_accent: [u8; 4], rgba_border: [u8; 4]| CardColors {
+            bg: p.paper,
+            ink: p.ink,
+            accent: p.accent,
+            muted: p.ink_3,
+            rgba_bg,
+            rgba_accent,
+            rgba_border,
+        };
     match style {
-        CardStyle::Paper => {
-            from_p(theme::active_palette(Theme::Light), [0xFA, 0xF8, 0xF4, 0xFF], [0x8E, 0x2B, 0x2B, 0xFF], [0xE2, 0xDC, 0xD2, 0xFF])
-        }
-        CardStyle::Sepia => {
-            from_p(theme::active_palette(Theme::Sepia), [0xF5, 0xEC, 0xDC, 0xFF], [0x8A, 0x5A, 0x2B, 0xFF], [0xDE, 0xCF, 0xB8, 0xFF])
-        }
-        CardStyle::Night => {
-            from_p(theme::active_palette(Theme::Dark), [0x15, 0x16, 0x1A, 0xFF], [0xE2, 0xB8, 0x72, 0xFF], [0x2C, 0x2E, 0x36, 0xFF])
-        }
+        CardStyle::Paper => from_p(
+            theme::active_palette(Theme::Light),
+            [0xFA, 0xF8, 0xF4, 0xFF],
+            [0x8E, 0x2B, 0x2B, 0xFF],
+            [0xE2, 0xDC, 0xD2, 0xFF],
+        ),
+        CardStyle::Sepia => from_p(
+            theme::active_palette(Theme::Sepia),
+            [0xF5, 0xEC, 0xDC, 0xFF],
+            [0x8A, 0x5A, 0x2B, 0xFF],
+            [0xDE, 0xCF, 0xB8, 0xFF],
+        ),
+        CardStyle::Night => from_p(
+            theme::active_palette(Theme::Dark),
+            [0x15, 0x16, 0x1A, 0xFF],
+            [0xE2, 0xB8, 0x72, 0xFF],
+            [0x2C, 0x2E, 0x36, 0xFF],
+        ),
         CardStyle::Ink => CardColors {
             bg: theme::active_palette(Theme::Light).accent,
             ink: hsla(0.0, 0.0, 1.0, 0.98),
@@ -767,20 +783,16 @@ pub fn render_share_sheet(
                                         .gap(px(space::S1))
                                         .child(section_cap("Style", palette))
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap(px(space::S1))
-                                                .children(
-                                                    [
-                                                        (CardStyle::Paper, "Paper"),
-                                                        (CardStyle::Sepia, "Sepia"),
-                                                        (CardStyle::Night, "Night"),
-                                                        (CardStyle::Ink, "Ink"),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(st, lbl)| {
+                                            div().flex().flex_row().flex_wrap().gap(px(space::S1)).children(
+                                                [
+                                                    (CardStyle::Paper, "Paper"),
+                                                    (CardStyle::Sepia, "Sepia"),
+                                                    (CardStyle::Night, "Night"),
+                                                    (CardStyle::Ink, "Ink"),
+                                                ]
+                                                .into_iter()
+                                                .map(
+                                                    |(st, lbl)| {
                                                         let cb_s = cb.clone();
                                                         Button::new(
                                                             SharedString::from(format!("sh-st-{lbl}")),
@@ -793,8 +805,9 @@ pub fn render_share_sheet(
                                                         .on_click(move |_, _, cx| {
                                                             cb_s(OverlayEvent::ShareSetStyle(st), cx)
                                                         })
-                                                    }),
+                                                    },
                                                 ),
+                                            ),
                                         ),
                                 )
                                 .child(
@@ -804,19 +817,15 @@ pub fn render_share_sheet(
                                         .gap(px(space::S1))
                                         .child(section_cap("Aspect", palette))
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap(px(space::S1))
-                                                .children(
-                                                    [
-                                                        (Shape::Square, "Square"),
-                                                        (Shape::Portrait, "Portrait"),
-                                                        (Shape::Wide, "Wide"),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(sh, lbl)| {
+                                            div().flex().flex_row().flex_wrap().gap(px(space::S1)).children(
+                                                [
+                                                    (Shape::Square, "Square"),
+                                                    (Shape::Portrait, "Portrait"),
+                                                    (Shape::Wide, "Wide"),
+                                                ]
+                                                .into_iter()
+                                                .map(
+                                                    |(sh, lbl)| {
                                                         let cb_sh = cb.clone();
                                                         Button::new(
                                                             SharedString::from(format!("sh-sh-{lbl}")),
@@ -829,8 +838,9 @@ pub fn render_share_sheet(
                                                         .on_click(move |_, _, cx| {
                                                             cb_sh(OverlayEvent::ShareSetShape(sh), cx)
                                                         })
-                                                    }),
+                                                    },
                                                 ),
+                                            ),
                                         ),
                                 )
                                 .child(
@@ -874,19 +884,15 @@ pub fn render_share_sheet(
                                         .gap(px(space::S1))
                                         .child(section_cap("Copy Format", palette))
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap(px(space::S1))
-                                                .children(
-                                                    [
-                                                        (CopyFormat::Plain, "Plain"),
-                                                        (CopyFormat::WithReference, "With Ref"),
-                                                        (CopyFormat::Markdown, "Markdown"),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(fmt, lbl)| {
+                                            div().flex().flex_row().flex_wrap().gap(px(space::S1)).children(
+                                                [
+                                                    (CopyFormat::Plain, "Plain"),
+                                                    (CopyFormat::WithReference, "With Ref"),
+                                                    (CopyFormat::Markdown, "Markdown"),
+                                                ]
+                                                .into_iter()
+                                                .map(
+                                                    |(fmt, lbl)| {
                                                         let cb_f = cb.clone();
                                                         Button::new(
                                                             SharedString::from(format!("sh-fmt-{lbl}")),
@@ -899,8 +905,9 @@ pub fn render_share_sheet(
                                                         .on_click(move |_, _, cx| {
                                                             cb_f(OverlayEvent::ShareSetCopyFormat(fmt), cx)
                                                         })
-                                                    }),
+                                                    },
                                                 ),
+                                            ),
                                         ),
                                 )
                                 .child(Divider::horizontal(palette))
@@ -1048,12 +1055,9 @@ pub fn render_shortcuts_overlay(
                                                 .child(sc.label),
                                         )
                                         .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(2.0))
-                                                .children(caps.into_iter().map(|cap| Keycap::new(cap, palette))),
+                                            div().flex().flex_row().items_center().gap(px(2.0)).children(
+                                                caps.into_iter().map(|cap| Keycap::new(cap, palette)),
+                                            ),
                                         )
                                 }))
                         })),
@@ -1078,21 +1082,17 @@ pub fn render_update_sheet(
     let status = updater::status();
 
     let (title, body, frac) = match &status {
-        updater::Status::Checking => (
-            "Checking for Updates…",
-            "Looking for a newer release of Hephzibah Bible.".to_string(),
-            None,
-        ),
+        updater::Status::Checking => {
+            ("Checking for Updates…", "Looking for a newer release of Hephzibah Bible.".to_string(), None)
+        }
         updater::Status::UpToDate => (
             "You’re Up to Date",
             format!("Hephzibah Bible {} is the latest version.", updater::CURRENT),
             None,
         ),
-        updater::Status::Available { version } => (
-            "Update Available",
-            format!("Hephzibah Bible {version} is ready to download and install."),
-            None,
-        ),
+        updater::Status::Available { version } => {
+            ("Update Available", format!("Hephzibah Bible {version} is ready to download and install."), None)
+        }
         updater::Status::Downloading { version, progress } => {
             let total = progress.total().max(1);
             let f = (progress.done() as f32 / total as f32).clamp(0.0, 1.0);

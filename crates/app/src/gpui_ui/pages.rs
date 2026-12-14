@@ -12,9 +12,7 @@ use bible_core::books::{BookId, ChapterIdx, VerseRef};
 use bible_core::bundled;
 use bible_core::library::{Entry, EntryKind, Library};
 use bible_core::study::{Bookmark, Highlight, HighlightColor, Note, ReadingSession, StudyStore};
-use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, SharedString, div, prelude::*, px,
-};
+use gpui::{App, Context, Entity, FontWeight, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::app::Settings;
 use crate::gpui_ui::primitives::{Badge, Button, ButtonKind, ButtonSize, Divider, Keycap};
@@ -119,8 +117,7 @@ impl StudyPagesState {
     pub fn new(theme: Theme, cx: &mut App) -> Self {
         let note_editor =
             cx.new(|cx| TextInput::new("Write a study note for this verse…", theme, cx).multiline(true));
-        let sermon_title_editor =
-            cx.new(|cx| TextInput::new("Sermon title…", theme, cx));
+        let sermon_title_editor = cx.new(|cx| TextInput::new("Sermon title…", theme, cx));
         Self {
             translation_filter: TranslationFilter::All,
             translation_sort: TranslationSort::Kind,
@@ -199,9 +196,9 @@ impl StudyPagesState {
     ) -> impl IntoElement {
         let cb: PageCallback = Rc::new(on_event);
         match page {
-            Page::Translations => self
-                .render_translations(query, library, settings, palette, cb)
-                .into_any_element(),
+            Page::Translations => {
+                self.render_translations(query, library, settings, palette, cb).into_any_element()
+            }
             Page::Bookmarks => {
                 self.render_bookmarks(query, library, study, settings, palette, cb).into_any_element()
             }
@@ -214,9 +211,9 @@ impl StudyPagesState {
             Page::History => {
                 self.render_history(query, library, study, settings, palette, cb).into_any_element()
             }
-            Page::Sermons => self
-                .render_sermons(query, cx, library, settings, sermon_live, palette, cb)
-                .into_any_element(),
+            Page::Sermons => {
+                self.render_sermons(query, cx, library, settings, sermon_live, palette, cb).into_any_element()
+            }
             Page::Reader => div().into_any_element(),
         }
     }
@@ -250,12 +247,7 @@ impl StudyPagesState {
             .selected_translation
             .as_deref()
             .filter(|id| shown.iter().any(|e| e.meta.id == *id))
-            .or_else(|| {
-                shown
-                    .iter()
-                    .find(|e| e.meta.id == settings.translation)
-                    .map(|e| e.meta.id.as_str())
-            })
+            .or_else(|| shown.iter().find(|e| e.meta.id == settings.translation).map(|e| e.meta.id.as_str()))
             .or_else(|| shown.first().map(|e| e.meta.id.as_str()))
             .map(str::to_string);
         let inspected = selected_id.as_deref().and_then(|id| library.get(id)).cloned();
@@ -283,13 +275,8 @@ impl StudyPagesState {
             .justify_between()
             .gap(px(space::S2))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1))
-                    .children([
+                div().flex().flex_row().flex_wrap().items_center().gap(px(space::S1)).children(
+                    [
                         (TranslationFilter::All, "All", entries.len()),
                         (TranslationFilter::Bundled, "Bundled", nb),
                         (TranslationFilter::Imported, "Imported", ni),
@@ -308,7 +295,8 @@ impl StudyPagesState {
                         .selected(active)
                         .size(ButtonSize::Compact)
                         .on_click(move |_, _, cx| cb_f(PageEvent::SetTranslationFilter(f), cx))
-                    })),
+                    }),
+                ),
             )
             .child(
                 Button::new("tr-sort-toggle", sort_label, theme)
@@ -328,13 +316,8 @@ impl StudyPagesState {
             )
             .into_any_element()
         } else {
-            let list = div()
-                .flex_1()
-                .min_w(px(320.0))
-                .flex()
-                .flex_col()
-                .gap(px(space::S2))
-                .children(shown.into_iter().map(|entry| {
+            let list = div().flex_1().min_w(px(320.0)).flex().flex_col().gap(px(space::S2)).children(
+                shown.into_iter().map(|entry| {
                     let id = entry.meta.id.clone();
                     let id_sel = id.clone();
                     let id_read = id.clone();
@@ -362,9 +345,7 @@ impl StudyPagesState {
                         .border_1()
                         .border_color(if is_selected { palette.accent } else { palette.border })
                         .cursor_pointer()
-                        .hover(move |s| {
-                            if is_selected { s } else { s.bg(palette.hover_wash(is_dark)) }
-                        })
+                        .hover(move |s| if is_selected { s } else { s.bg(palette.hover_wash(is_dark)) })
                         .on_click(move |_, _, cx| cb_sel(PageEvent::SelectTranslation(id_sel.clone()), cx))
                         .flex()
                         .flex_row()
@@ -462,10 +443,7 @@ impl StudyPagesState {
                                         .selected(is_parallel)
                                         .size(ButtonSize::Compact)
                                         .on_click(move |_, _, cx| {
-                                            cb_par(
-                                                PageEvent::ToggleParallelTranslation(id_par.clone()),
-                                                cx,
-                                            )
+                                            cb_par(PageEvent::ToggleParallelTranslation(id_par.clone()), cx)
                                         }),
                                     )
                                 })
@@ -484,7 +462,8 @@ impl StudyPagesState {
                                     )
                                 }),
                         )
-                }));
+                }),
+            );
 
             let inspector = inspected.map(|entry| {
                 let id = entry.meta.id.clone();
@@ -525,7 +504,11 @@ impl StudyPagesState {
                     )
                     .child(Divider::horizontal(palette))
                     .child(inspector_row("Abbreviation", entry.meta.abbrev.clone(), palette))
-                    .child(inspector_row("Language", language_name(&entry.meta.language).to_string(), palette))
+                    .child(inspector_row(
+                        "Language",
+                        language_name(&entry.meta.language).to_string(),
+                        palette,
+                    ))
                     .child(inspector_row("Features", translation_features(&entry), palette))
                     .child(inspector_row("License", entry.copyright(), palette))
                     .when(!is_active, |this| {
@@ -675,9 +658,14 @@ impl StudyPagesState {
                                             )
                                             .kind(ButtonKind::Secondary)
                                             .size(ButtonSize::Compact)
-                                            .on_click(move |_, _, cx| {
-                                                cb_jump(PageEvent::Jump(vref.chapter_idx(), vref.verse), cx)
-                                            }),
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    cb_jump(
+                                                        PageEvent::Jump(vref.chapter_idx(), vref.verse),
+                                                        cx,
+                                                    )
+                                                },
+                                            ),
                                         )
                                         .child(
                                             Button::new(
@@ -687,9 +675,9 @@ impl StudyPagesState {
                                             )
                                             .kind(ButtonKind::Ghost)
                                             .size(ButtonSize::Compact)
-                                            .on_click(move |_, _, cx| {
-                                                cb_rem(PageEvent::RemoveBookmark(vref), cx)
-                                            }),
+                                            .on_click(
+                                                move |_, _, cx| cb_rem(PageEvent::RemoveBookmark(vref), cx),
+                                            ),
                                         ),
                                 ),
                         )
@@ -720,8 +708,7 @@ impl StudyPagesState {
         cb: PageCallback,
     ) -> impl IntoElement {
         let all = study.highlights_dated();
-        let filtered =
-            filter_highlights(&all, self.highlight_filter, library, &settings.translation, query);
+        let filtered = filter_highlights(&all, self.highlight_filter, library, &settings.translation, query);
         let subtitle = match all.len() {
             0 => "Color passages as you read".to_string(),
             1 => "1 highlighted passage".to_string(),
@@ -870,9 +857,7 @@ impl StudyPagesState {
                                                 .gap(px(space::S1))
                                                 .child(
                                                     Button::new(
-                                                        SharedString::from(format!(
-                                                            "hl-open-{vkey}-{start}"
-                                                        )),
+                                                        SharedString::from(format!("hl-open-{vkey}-{start}")),
                                                         "Open",
                                                         theme,
                                                     )
@@ -880,19 +865,14 @@ impl StudyPagesState {
                                                     .size(ButtonSize::Compact)
                                                     .on_click(move |_, _, cx| {
                                                         cb_jump(
-                                                            PageEvent::Jump(
-                                                                vref.chapter_idx(),
-                                                                vref.verse,
-                                                            ),
+                                                            PageEvent::Jump(vref.chapter_idx(), vref.verse),
                                                             cx,
                                                         )
                                                     }),
                                                 )
                                                 .child(
                                                     Button::new(
-                                                        SharedString::from(format!(
-                                                            "hl-del-{vkey}-{start}"
-                                                        )),
+                                                        SharedString::from(format!("hl-del-{vkey}-{start}")),
                                                         "Remove",
                                                         theme,
                                                     )
@@ -985,61 +965,59 @@ impl StudyPagesState {
                 .filter(|v| filtered.iter().any(|(rv, _)| rv == v))
                 .or_else(|| filtered.first().map(|(rv, _)| *rv));
 
-            let list_pane = div()
-                .w(px(280.0))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1 + 2.0))
-                .children(filtered.into_iter().map(|(vref, note)| {
-                    let cb_sel = cb.clone();
-                    let selected = active_vref == Some(vref);
-                    let ref_label = format_verse_ref(library, &settings.translation, vref);
-                    let preview: String = note.body.lines().next().unwrap_or("").chars().take(72).collect();
-                    let vkey = verse_key(vref);
-                    div()
-                        .id(SharedString::from(format!("note-item-{vkey}")))
-                        .p(px(space::S3))
-                        .rounded(px(radius::MD))
-                        .cursor_pointer()
-                        .bg(if selected { palette.accent_soft } else { palette.surface })
-                        .border_1()
-                        .border_color(if selected { palette.accent } else { palette.border })
-                        .hover(move |s| if selected { s } else { s.bg(palette.hover_wash(is_dark)) })
-                        .on_click(move |_, _, cx| cb_sel(PageEvent::SelectNote(vref), cx))
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(theme::UI_FONT)
-                                        .text_size(px(text::UI_STRONG.size))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if selected { palette.accent } else { palette.ink })
-                                        .child(ref_label),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(theme::UI_FONT)
-                                        .text_size(px(text::CAPTION.size))
-                                        .text_color(palette.ink_3)
-                                        .child(time::ago(note.updated)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::UI_FONT)
-                                .text_size(px(text::SMALL.size))
-                                .text_color(palette.ink_2)
-                                .child(preview),
-                        )
-                }));
+            let list_pane =
+                div().w(px(280.0)).flex_shrink_0().flex().flex_col().gap(px(space::S1 + 2.0)).children(
+                    filtered.into_iter().map(|(vref, note)| {
+                        let cb_sel = cb.clone();
+                        let selected = active_vref == Some(vref);
+                        let ref_label = format_verse_ref(library, &settings.translation, vref);
+                        let preview: String =
+                            note.body.lines().next().unwrap_or("").chars().take(72).collect();
+                        let vkey = verse_key(vref);
+                        div()
+                            .id(SharedString::from(format!("note-item-{vkey}")))
+                            .p(px(space::S3))
+                            .rounded(px(radius::MD))
+                            .cursor_pointer()
+                            .bg(if selected { palette.accent_soft } else { palette.surface })
+                            .border_1()
+                            .border_color(if selected { palette.accent } else { palette.border })
+                            .hover(move |s| if selected { s } else { s.bg(palette.hover_wash(is_dark)) })
+                            .on_click(move |_, _, cx| cb_sel(PageEvent::SelectNote(vref), cx))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(theme::UI_FONT)
+                                            .text_size(px(text::UI_STRONG.size))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if selected { palette.accent } else { palette.ink })
+                                            .child(ref_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::UI_FONT)
+                                            .text_size(px(text::CAPTION.size))
+                                            .text_color(palette.ink_3)
+                                            .child(time::ago(note.updated)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::UI_FONT)
+                                    .text_size(px(text::SMALL.size))
+                                    .text_color(palette.ink_2)
+                                    .child(preview),
+                            )
+                    }),
+                );
 
             let editor_pane = if let Some(vref) = active_vref {
                 let ref_label = format_verse_ref(library, &settings.translation, vref);
@@ -1083,10 +1061,7 @@ impl StudyPagesState {
                                             .text_color(palette.ink)
                                             .child(ref_label),
                                     )
-                                    .child(Badge::subtle(
-                                        if dirty { "Unsaved" } else { "Saved" },
-                                        palette,
-                                    )),
+                                    .child(Badge::subtle(if dirty { "Unsaved" } else { "Saved" }, palette)),
                             )
                             .child(
                                 div()
@@ -1099,10 +1074,7 @@ impl StudyPagesState {
                                             .kind(ButtonKind::Secondary)
                                             .size(ButtonSize::Compact)
                                             .on_click(move |_, _, cx| {
-                                                cb_jump(
-                                                    PageEvent::Jump(vref.chapter_idx(), vref.verse),
-                                                    cx,
-                                                )
+                                                cb_jump(PageEvent::Jump(vref.chapter_idx(), vref.verse), cx)
                                             }),
                                     )
                                     .child(
@@ -1139,21 +1111,15 @@ impl StudyPagesState {
                         )
                     })
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(space::S2))
-                            .child(
-                                Button::new("note-save-btn", "Save Note", theme)
-                                    .kind(ButtonKind::Primary)
-                                    .size(ButtonSize::Regular)
-                                    .on_click(move |_, _, cx| {
-                                        let body = editor_entity.read(cx).value().to_string();
-                                        cb_save(PageEvent::SaveNote(vref, body), cx);
-                                    }),
-                            ),
+                        div().flex().flex_row().items_center().justify_end().gap(px(space::S2)).child(
+                            Button::new("note-save-btn", "Save Note", theme)
+                                .kind(ButtonKind::Primary)
+                                .size(ButtonSize::Regular)
+                                .on_click(move |_, _, cx| {
+                                    let body = editor_entity.read(cx).value().to_string();
+                                    cb_save(PageEvent::SaveNote(vref, body), cx);
+                                }),
+                        ),
                     )
             } else {
                 div().flex_1()
@@ -1235,21 +1201,23 @@ impl StudyPagesState {
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S1))
-                .children([
-                    (HistoryRange::Today, "Today"),
-                    (HistoryRange::Week, "Last 7 Days"),
-                    (HistoryRange::All, "All Time"),
-                ]
-                .into_iter()
-                .map(|(range, label)| {
-                    let cb_r = cb.clone();
-                    let active = self.history_range == range;
-                    Button::new(SharedString::from(format!("hist-range-{label}")), label, theme)
-                        .kind(ButtonKind::Ghost)
-                        .selected(active)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, _, cx| cb_r(PageEvent::SetHistoryRange(range), cx))
-                }))
+                .children(
+                    [
+                        (HistoryRange::Today, "Today"),
+                        (HistoryRange::Week, "Last 7 Days"),
+                        (HistoryRange::All, "All Time"),
+                    ]
+                    .into_iter()
+                    .map(|(range, label)| {
+                        let cb_r = cb.clone();
+                        let active = self.history_range == range;
+                        Button::new(SharedString::from(format!("hist-range-{label}")), label, theme)
+                            .kind(ButtonKind::Ghost)
+                            .selected(active)
+                            .size(ButtonSize::Compact)
+                            .on_click(move |_, _, cx| cb_r(PageEvent::SetHistoryRange(range), cx))
+                    }),
+                )
                 .into_any_element()
         });
 
@@ -1479,13 +1447,8 @@ impl StudyPagesState {
                 .cloned()
                 .or_else(|| filtered.first().map(|s| s.dir.clone()));
 
-            let list_pane = div()
-                .w(px(280.0))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S2))
-                .children(filtered.iter().map(|s| {
+            let list_pane = div().w(px(280.0)).flex_shrink_0().flex().flex_col().gap(px(space::S2)).children(
+                filtered.iter().map(|s| {
                     let cb_sel = cb.clone();
                     let dir = s.dir.clone();
                     let selected = active_dir.as_ref() == Some(&s.dir);
@@ -1540,7 +1503,8 @@ impl StudyPagesState {
                                     if s.part_count == 1 { "" } else { "s" }
                                 )),
                         )
-                }));
+                }),
+            );
 
             let detail_pane = if let Some(dir) = active_dir
                 && let Some(summary) = filtered.iter().find(|s| s.dir == dir)
@@ -1588,14 +1552,22 @@ impl StudyPagesState {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(space::S2))
-                                    .child(div().flex_1().min_w(px(200.0)).child(self.sermon_title_editor.clone()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(200.0))
+                                            .child(self.sermon_title_editor.clone()),
+                                    )
                                     .child(
                                         Button::new("sermon-save-title", "Save Title", theme)
                                             .kind(ButtonKind::Secondary)
                                             .size(ButtonSize::Compact)
                                             .on_click(move |_, _, cx| {
                                                 let val = title_editor.read(cx).value().to_string();
-                                                cb_title(PageEvent::SaveSermonTitle(title_dir.clone(), val), cx);
+                                                cb_title(
+                                                    PageEvent::SaveSermonTitle(title_dir.clone(), val),
+                                                    cx,
+                                                );
                                             }),
                                     ),
                             )
@@ -1697,10 +1669,7 @@ impl StudyPagesState {
                                                         .kind(ButtonKind::Ghost)
                                                         .size(ButtonSize::Compact)
                                                         .on_click(move |_, _, cx| {
-                                                            cb_cancel_del(
-                                                                PageEvent::CancelDeleteSermon,
-                                                                cx,
-                                                            )
+                                                            cb_cancel_del(PageEvent::CancelDeleteSermon, cx)
                                                         }),
                                                 )
                                                 .child(
@@ -1712,10 +1681,7 @@ impl StudyPagesState {
                                                     .kind(ButtonKind::Danger)
                                                     .size(ButtonSize::Compact)
                                                     .on_click(move |_, _, cx| {
-                                                        cb_del(
-                                                            PageEvent::DeleteSermon(del_dir.clone()),
-                                                            cx,
-                                                        )
+                                                        cb_del(PageEvent::DeleteSermon(del_dir.clone()), cx)
                                                     }),
                                                 )
                                             }),
@@ -1732,16 +1698,17 @@ impl StudyPagesState {
                                 if is_clean { "Clean Transcript" } else { "Draft Transcript" },
                                 palette,
                             ))
-                            .children(items.into_iter().enumerate().map(|(idx, item)| match item {
-                                TranscriptItem::Verse {
-                                    timestamp,
-                                    reference_label,
-                                    translation,
-                                    verse_ref,
-                                    text: body_text,
-                                } => {
-                                    let cb_v = cb.clone();
-                                    div()
+                            .children(items.into_iter().enumerate().map(|(idx, item)| {
+                                match item {
+                                    TranscriptItem::Verse {
+                                        timestamp,
+                                        reference_label,
+                                        translation,
+                                        verse_ref,
+                                        text: body_text,
+                                    } => {
+                                        let cb_v = cb.clone();
+                                        div()
                                         .p(px(space::S3))
                                         .rounded(px(radius::SM))
                                         .bg(palette.accent_soft)
@@ -1820,74 +1787,77 @@ impl StudyPagesState {
                                                 .text_color(palette.ink)
                                                 .child(body_text),
                                         )
-                                }
-                                TranscriptItem::Spoken { timestamp, text: spoken, mentioned_verses } => {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(space::S1))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_baseline()
-                                                .gap(px(space::S2))
-                                                .child(
-                                                    div()
-                                                        .font_family(theme::UI_FONT)
-                                                        .text_size(px(text::CAPTION.size))
-                                                        .text_color(palette.ink_3)
-                                                        .child(timestamp),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .font_family(theme::UI_FONT)
-                                                        .text_size(px(text::UI.size))
-                                                        .line_height(px(20.0))
-                                                        .text_color(palette.ink)
-                                                        .child(spoken),
-                                                ),
-                                        )
-                                        .when(!mentioned_verses.is_empty(), |this| {
-                                            this.child(
+                                    }
+                                    TranscriptItem::Spoken { timestamp, text: spoken, mentioned_verses } => {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(space::S1))
+                                            .child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
-                                                    .flex_wrap()
-                                                    .gap(px(space::S1))
-                                                    .children(mentioned_verses.into_iter().enumerate().map(
-                                                        |(vi, vref)| {
-                                                            let cb_m = cb.clone();
-                                                            let label = format_verse_ref(
-                                                                library,
-                                                                &settings.translation,
-                                                                vref,
-                                                            );
-                                                            Button::new(
-                                                                SharedString::from(format!(
-                                                                    "serm-m-{idx}-{vi}"
-                                                                )),
-                                                                label,
-                                                                theme,
-                                                            )
-                                                            .kind(ButtonKind::Ghost)
-                                                            .selected(true)
-                                                            .size(ButtonSize::Compact)
-                                                            .on_click(move |_, _, cx| {
-                                                                cb_m(
-                                                                    PageEvent::Jump(
-                                                                        vref.chapter_idx(),
-                                                                        vref.verse,
-                                                                    ),
-                                                                    cx,
-                                                                )
-                                                            })
-                                                        },
-                                                    )),
+                                                    .items_baseline()
+                                                    .gap(px(space::S2))
+                                                    .child(
+                                                        div()
+                                                            .font_family(theme::UI_FONT)
+                                                            .text_size(px(text::CAPTION.size))
+                                                            .text_color(palette.ink_3)
+                                                            .child(timestamp),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .font_family(theme::UI_FONT)
+                                                            .text_size(px(text::UI.size))
+                                                            .line_height(px(20.0))
+                                                            .text_color(palette.ink)
+                                                            .child(spoken),
+                                                    ),
                                             )
-                                        })
+                                            .when(!mentioned_verses.is_empty(), |this| {
+                                                this.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .flex_wrap()
+                                                        .gap(px(space::S1))
+                                                        .children(
+                                                            mentioned_verses.into_iter().enumerate().map(
+                                                                |(vi, vref)| {
+                                                                    let cb_m = cb.clone();
+                                                                    let label = format_verse_ref(
+                                                                        library,
+                                                                        &settings.translation,
+                                                                        vref,
+                                                                    );
+                                                                    Button::new(
+                                                                        SharedString::from(format!(
+                                                                            "serm-m-{idx}-{vi}"
+                                                                        )),
+                                                                        label,
+                                                                        theme,
+                                                                    )
+                                                                    .kind(ButtonKind::Ghost)
+                                                                    .selected(true)
+                                                                    .size(ButtonSize::Compact)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cb_m(
+                                                                            PageEvent::Jump(
+                                                                                vref.chapter_idx(),
+                                                                                vref.verse,
+                                                                            ),
+                                                                            cx,
+                                                                        )
+                                                                    })
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                            })
+                                    }
                                 }
                             }))
                             .into_any_element(),
@@ -1913,16 +1883,7 @@ impl StudyPagesState {
                 .into_any_element()
         };
 
-        render_page_shell(
-            "Sermons",
-            subtitle,
-            Some(right_actions),
-            sub_bar,
-            body,
-            theme,
-            palette,
-            cb,
-        )
+        render_page_shell("Sermons", subtitle, Some(right_actions), sub_bar, body, theme, palette, cb)
     }
 }
 
@@ -2278,11 +2239,7 @@ fn session_title(s: &ReadingSession, library: &Library) -> String {
     format!("{name} {}", s.chapter)
 }
 
-pub fn filter_history(
-    sessions: &[ReadingSession],
-    library: &Library,
-    query: &str,
-) -> Vec<ReadingSession> {
+pub fn filter_history(sessions: &[ReadingSession], library: &Library, query: &str) -> Vec<ReadingSession> {
     let q = query.trim().to_lowercase();
     sessions
         .iter()
@@ -2318,11 +2275,7 @@ pub fn filter_sermons(sermons: &[SermonSummary], query: &str) -> Vec<SermonSumma
     let q = query.trim().to_lowercase();
     sermons
         .iter()
-        .filter(|s| {
-            q.is_empty()
-                || s.title.to_lowercase().contains(&q)
-                || s.name.to_lowercase().contains(&q)
-        })
+        .filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.name.to_lowercase().contains(&q))
         .cloned()
         .collect()
 }
@@ -2335,10 +2288,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-pages-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         let lib = Library::open(&dir, Arc::new(|| {}));
@@ -2349,7 +2299,8 @@ mod tests {
     #[test]
     fn filters_translations_bookmarks_highlights_notes_and_history() {
         let (_dir, lib, mut study) = test_env();
-        let trs = filter_translations(lib.entries(), TranslationFilter::Bundled, TranslationSort::Name, "king");
+        let trs =
+            filter_translations(lib.entries(), TranslationFilter::Bundled, TranslationSort::Name, "king");
         assert!(trs.iter().any(|e| e.meta.id == "kjv"));
 
         let gen1 = VerseRef::new(BookId::GENESIS, 1, 1);

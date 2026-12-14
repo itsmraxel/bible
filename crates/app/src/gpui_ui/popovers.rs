@@ -10,9 +10,7 @@ use std::rc::Rc;
 use bible_core::books::{BOOK_COUNT, BookId, ChapterIdx, VerseRef};
 use bible_core::library::{Chapter, Library};
 use bible_core::study::{HighlightColor, StudyStore};
-use gpui::{
-    App, Entity, FontWeight, IntoElement, SharedString, div, prelude::*, px,
-};
+use gpui::{App, Entity, FontWeight, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::app::Settings;
 use crate::gpui_ui::primitives::{Badge, Button, ButtonKind, ButtonSize, Divider, SectionHeader};
@@ -26,10 +24,16 @@ pub enum ActivePopover {
     #[default]
     None,
     TextFormat,
-    BookPicker { selected_book: BookId },
+    BookPicker {
+        selected_book: BookId,
+    },
     TranslationPicker,
     Compare(VerseRef),
-    Note { verse: VerseRef, saved_base: String, error: Option<String> },
+    Note {
+        verse: VerseRef,
+        saved_base: String,
+        error: Option<String>,
+    },
 }
 
 /// Actions emitted by the popovers and verse selection bar.
@@ -97,11 +101,7 @@ pub fn render_book_picker(
         .overflow_hidden()
         .occlude()
         .child(
-            div()
-                .p(px(space::S2))
-                .border_b_1()
-                .border_color(palette.separator)
-                .child(filter_input.clone()),
+            div().p(px(space::S2)).border_b_1().border_color(palette.separator).child(filter_input.clone()),
         )
         .child(
             div()
@@ -153,35 +153,34 @@ pub fn render_book_picker(
                         .flex_col()
                         .gap(px(space::S2))
                         .child(SectionHeader::new(shown_book.info().name, palette))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children((1..=shown_book.info().chapters).map(|ch| {
-                                    let cb = cb.clone();
-                                    let idx = ChapterIdx::new(shown_book, ch).unwrap_or(ChapterIdx::FIRST);
-                                    let current = idx == active_chapter;
-                                    div()
-                                        .id(SharedString::from(format!("bp-ch-{}-{ch}", shown_book.0)))
-                                        .w(px(36.0))
-                                        .h(px(30.0))
-                                        .rounded(px(radius::XS + 2.0))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(if current { palette.accent } else { palette.fill })
-                                        .text_color(if current { palette.on_accent } else { palette.ink })
-                                        .font_family(theme::UI_FONT)
-                                        .text_size(px(text::SMALL.size))
-                                        .font_weight(if current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                        .hover(move |s| if current { s } else { s.bg(palette.fill_strong) })
-                                        .on_click(move |_, _, cx| cb(PopoverEvent::JumpChapter(idx, 1), cx))
-                                        .child(ch.to_string())
-                                })),
-                        ),
+                        .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
+                            (1..=shown_book.info().chapters).map(|ch| {
+                                let cb = cb.clone();
+                                let idx = ChapterIdx::new(shown_book, ch).unwrap_or(ChapterIdx::FIRST);
+                                let current = idx == active_chapter;
+                                div()
+                                    .id(SharedString::from(format!("bp-ch-{}-{ch}", shown_book.0)))
+                                    .w(px(36.0))
+                                    .h(px(30.0))
+                                    .rounded(px(radius::XS + 2.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if current { palette.accent } else { palette.fill })
+                                    .text_color(if current { palette.on_accent } else { palette.ink })
+                                    .font_family(theme::UI_FONT)
+                                    .text_size(px(text::SMALL.size))
+                                    .font_weight(if current {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .hover(move |s| if current { s } else { s.bg(palette.fill_strong) })
+                                    .on_click(move |_, _, cx| cb(PopoverEvent::JumpChapter(idx, 1), cx))
+                                    .child(ch.to_string())
+                            }),
+                        )),
                 ),
         )
 }
@@ -495,7 +494,9 @@ pub fn render_compare_popover(
                     let id = entry.meta.id.clone();
                     let id_par = id.clone();
                     let body = match library.chapter(&id, ch) {
-                        Chapter::Ready(t) => t.find(verse).map(|v| v.text.to_string()).unwrap_or_else(|| "—".into()),
+                        Chapter::Ready(t) => {
+                            t.find(verse).map(|v| v.text.to_string()).unwrap_or_else(|| "—".into())
+                        }
                         Chapter::Pending => "Loading…".into(),
                         _ => "Unavailable".into(),
                     };
@@ -537,7 +538,12 @@ pub fn render_compare_popover(
                                                 .kind(ButtonKind::Ghost)
                                                 .size(ButtonSize::Compact)
                                                 .on_click(move |_, _, cx| {
-                                                    cb_par(PopoverEvent::ToggleParallelTranslation(id_par.clone()), cx)
+                                                    cb_par(
+                                                        PopoverEvent::ToggleParallelTranslation(
+                                                            id_par.clone(),
+                                                        ),
+                                                        cx,
+                                                    )
                                                 }),
                                         ),
                                 ),

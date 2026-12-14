@@ -181,10 +181,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-presenter-gpui-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         Library::open(&dir, Arc::new(|| {}))

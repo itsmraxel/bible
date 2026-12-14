@@ -6,12 +6,11 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId,
-    IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
+    div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -543,7 +542,8 @@ impl EntityInputHandler for TextInput {
             new_text
         };
 
-        let mut updated = String::with_capacity(self.content.len() - (range.end - range.start) + inserted.len());
+        let mut updated =
+            String::with_capacity(self.content.len() - (range.end - range.start) + inserted.len());
         updated.push_str(&self.content[..range.start]);
         updated.push_str(inserted);
         updated.push_str(&self.content[range.end..]);
@@ -571,7 +571,8 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let mut updated = String::with_capacity(self.content.len() - (range.end - range.start) + new_text.len());
+        let mut updated =
+            String::with_capacity(self.content.len() - (range.end - range.start) + new_text.len());
         updated.push_str(&self.content[..range.start]);
         updated.push_str(new_text);
         updated.push_str(&self.content[range.end..]);
@@ -795,7 +796,10 @@ impl Element for TextCanvas {
                         line.shaped.x_for_index(cursor_offset - line.byte_range.start) - scroll_x
                     };
                     let top = bounds.top() + line_height * row as f32;
-                    cursor = Some(fill(Bounds::new(point(bounds.left() + x, top), size(px(1.5), line_height)), p.accent));
+                    cursor = Some(fill(
+                        Bounds::new(point(bounds.left() + x, top), size(px(1.5), line_height)),
+                        p.accent,
+                    ));
                     break;
                 }
             }
@@ -808,7 +812,10 @@ impl Element for TextCanvas {
                     let x1 = line.shaped.x_for_index(s - line.byte_range.start) - scroll_x;
                     let x2 = line.shaped.x_for_index(e - line.byte_range.start) - scroll_x;
                     selections.push(fill(
-                        Bounds::from_corners(point(bounds.left() + x1, top), point(bounds.left() + x2, top + line_height)),
+                        Bounds::from_corners(
+                            point(bounds.left() + x1, top),
+                            point(bounds.left() + x2, top + line_height),
+                        ),
                         p.selection,
                     ));
                 }
@@ -835,7 +842,8 @@ impl Element for TextCanvas {
             window.paint_quad(sel);
         }
         for (row, line) in prepaint.lines.iter().enumerate() {
-            let origin = point(bounds.left() - prepaint.scroll_x, bounds.top() + prepaint.line_height * row as f32);
+            let origin =
+                point(bounds.left() - prepaint.scroll_x, bounds.top() + prepaint.line_height * row as f32);
             let _ = line.shaped.paint(origin, prepaint.line_height, TextAlign::Left, None, window, cx);
         }
         if focus_handle.is_focused(window)

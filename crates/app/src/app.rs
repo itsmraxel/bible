@@ -159,7 +159,7 @@ impl Settings {
     }
 
     pub fn load(study: &StudyStore) -> Self {
-        study.setting("app").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        study.setting("app").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
     }
 
     pub fn save(&self, study: &mut StudyStore) {

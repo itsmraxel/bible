@@ -679,11 +679,7 @@ impl AsyncSearchSlot {
                 if gen_flag.load(Ordering::Relaxed) != my_gen {
                     return;
                 }
-                if let Ok(qvec) = guard.embed_one(&q) {
-                    idx.search(&qvec, want)
-                } else {
-                    Vec::new()
-                }
+                if let Ok(qvec) = guard.embed_one(&q) { idx.search(&qvec, want) } else { Vec::new() }
             } else {
                 Vec::new()
             };
@@ -1123,10 +1119,7 @@ mod tests {
 
     #[test]
     fn install_status_cache_respects_ttl_and_invalidation() {
-        let tmp = std::env::temp_dir().join(format!(
-            "bible-rs-sem-cache-test-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("bible-rs-sem-cache-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         invalidate_install_cache(&tmp);
 

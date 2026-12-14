@@ -54,9 +54,15 @@ pub enum SttStatus {
 #[derive(Debug, Clone)]
 pub enum SttEvent {
     Status(SttStatus),
-    Transcript { text: String, is_final: bool },
+    Transcript {
+        text: String,
+        is_final: bool,
+    },
     /// Real-time VAD speech/silence state (used for anticipatory breath-window page turns).
-    Vad { speaking: bool, silence_ms: u32 },
+    Vad {
+        speaking: bool,
+        silence_ms: u32,
+    },
 }
 
 /// Abstraction over the local ASR backend so the speech segmentation loop can be unit-tested
@@ -344,9 +350,8 @@ pub fn spawn_worker(
             // Dedicated fast VAD ingest thread: drains `audio_rx` continuously so live audio
             // frames are never dropped while ONNX runs on CPU. Spawn BEFORE reporting Listening
             // so a thread-creation failure surfaces as an Error rather than hanging silently.
-            let ingest_handle = match std::thread::Builder::new()
-                .name("stt-vad-ingest".into())
-                .spawn(move || {
+            let ingest_handle =
+                match std::thread::Builder::new().name("stt-vad-ingest".into()).spawn(move || {
                     let mut segmenter = SpeechSegmenter::new(vad);
                     let mut last_vad_speaking = false;
                     let mut last_vad_silence_bucket = 0u32;
@@ -390,15 +395,15 @@ pub fn spawn_worker(
                         cvar.notify_all();
                     }
                 }) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = event_tx.send(SttEvent::Status(SttStatus::Error(format!(
-                        "Could not start audio ingest thread: {e}"
-                    ))));
-                    wake();
-                    return;
-                }
-            };
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = event_tx.send(SttEvent::Status(SttStatus::Error(format!(
+                            "Could not start audio ingest thread: {e}"
+                        ))));
+                        wake();
+                        return;
+                    }
+                };
 
             let _ = event_tx.send(SttEvent::Status(SttStatus::Listening {
                 model,

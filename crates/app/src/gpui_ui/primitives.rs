@@ -6,8 +6,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, Hsla, IntoElement, RenderOnce, SharedString,
-    Window, div, linear_color_stop, linear_gradient, prelude::*, px,
+    AnyElement, App, ClickEvent, Div, ElementId, Hsla, IntoElement, RenderOnce, SharedString, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 
 use super::theme::{Palette, Theme, radius, size, space, text, titlebar};
@@ -135,7 +135,13 @@ impl RenderOnce for Button {
                 if self.selected {
                     (p.accent_soft, p.accent, gpui::transparent_black(), p.accent_soft, false)
                 } else {
-                    (gpui::transparent_black(), p.ink, gpui::transparent_black(), p.hover_wash(self.is_dark), false)
+                    (
+                        gpui::transparent_black(),
+                        p.ink,
+                        gpui::transparent_black(),
+                        p.hover_wash(self.is_dark),
+                        false,
+                    )
                 }
             }
         };
@@ -433,16 +439,11 @@ impl RenderOnce for FadeMask {
             // 0 deg = bottom to top: solid at bottom edge (0.0), transparent at top (1.0).
             FadeEdge::Bottom => 0.0,
         };
-        let mut el = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .h(px(self.height))
-            .bg(linear_gradient(
-                angle,
-                linear_color_stop(opaque, 0.0),
-                linear_color_stop(transparent, 1.0),
-            ));
+        let mut el = div().absolute().left_0().right_0().h(px(self.height)).bg(linear_gradient(
+            angle,
+            linear_color_stop(opaque, 0.0),
+            linear_color_stop(transparent, 1.0),
+        ));
         el = match self.edge {
             FadeEdge::Top => el.top_0(),
             FadeEdge::Bottom => el.bottom_0(),

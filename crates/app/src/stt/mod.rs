@@ -318,7 +318,8 @@ impl SttController {
                         ));
                     } else {
                         let _ = self.stop_recording();
-                        self.session_recorder.last_notice = Some(format!("Recording stopped — audio error: {e}"));
+                        self.session_recorder.last_notice =
+                            Some(format!("Recording stopped — audio error: {e}"));
                     }
                 }
                 return;

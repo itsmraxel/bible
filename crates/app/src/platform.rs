@@ -36,11 +36,7 @@ pub const SHOW_IN_FILE_BROWSER: &str = if cfg!(target_os = "macos") {
 };
 
 /// Where an online translation's API key is kept, in its row of the Translations page.
-pub const KEY_SAVED: &str = if cfg!(windows) {
-    "key in Credential Manager"
-} else {
-    "key saved"
-};
+pub const KEY_SAVED: &str = if cfg!(windows) { "key in Credential Manager" } else { "key saved" };
 
 /// Application display name shown in window titles, menus, About, and onboarding.
 pub const APP_NAME: &str = "Hephzibah Bible";

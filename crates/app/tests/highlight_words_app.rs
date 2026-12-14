@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use bible_core::books::{BookId, ChapterIdx, VerseRef};
 use bible_core::study::{HighlightColor, TextSpan};
-use gpui::{AppContext, Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size};
+use gpui::{
+    AppContext, Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+};
 use hephzibah_bible::app::{initialize, online_counter};
 use hephzibah_bible::gpui_ui::actions::{self, MenuState};
 use hephzibah_bible::gpui_ui::shell::BibleAppShell;
@@ -17,9 +19,7 @@ use hephzibah_bible::gpui_ui::{text_input, theme};
 const JOHN: BookId = BookId(42);
 
 fn char_offset(text: &str, needle: &str) -> usize {
-    text[..text.find(needle).unwrap_or_else(|| panic!("{needle:?} not found in {text:?}"))]
-        .chars()
-        .count()
+    text[..text.find(needle).unwrap_or_else(|| panic!("{needle:?} not found in {text:?}"))].chars().count()
 }
 
 #[gpui::test]

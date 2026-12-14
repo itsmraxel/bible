@@ -9,9 +9,7 @@ const PERIOD: Duration = Duration::from_millis(900);
 const SETTLE: Duration = Duration::from_millis(400);
 
 fn epoch_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
 /// Measures startup latency (window open, background init, first paint) and emits JSON.

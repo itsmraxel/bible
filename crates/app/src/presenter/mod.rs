@@ -12,10 +12,10 @@ pub use voice::{AutoRecovery, ParaphraseMode, PendingJump, VoiceBanner, VoiceSug
 
 use std::collections::HashMap;
 
+use bible_core::VerseRef;
 use bible_core::books::BookId;
 use bible_core::library::Library;
 use bible_core::speech_match::ReadingTracker;
-use bible_core::VerseRef;
 
 use crate::actions::Action;
 use crate::app::Settings;
@@ -324,9 +324,9 @@ impl Presenter {
     ///   unexpectedly teleports back to an earlier book from minutes ago.
     pub fn smart_go_back(&mut self, library: &Library, translation_id: &str, now: f64) -> bool {
         const PEEK_WINDOW_S: f64 = 20.0;
-        let is_fresh_peek = self.last_passage_jump.is_some_and(|(landing, at)| {
-            landing == self.verse && (now - at).abs() <= PEEK_WINDOW_S
-        });
+        let is_fresh_peek = self
+            .last_passage_jump
+            .is_some_and(|(landing, at)| landing == self.verse && (now - at).abs() <= PEEK_WINDOW_S);
         if is_fresh_peek && self.go_back_history(now) {
             return true;
         }
@@ -391,13 +391,7 @@ impl Presenter {
     /// Handles mouse-wheel / trackpad vertical scroll with an iOS-wheel detent:
     /// negative `delta_y` (scroll down/forward) rolls to the next verse;
     /// positive `delta_y` (scroll up/backward) rolls to the previous verse.
-    pub fn handle_scroll(
-        &mut self,
-        delta_y: f32,
-        library: &Library,
-        translation_id: &str,
-        now: f64,
-    ) -> bool {
+    pub fn handle_scroll(&mut self, delta_y: f32, library: &Library, translation_id: &str, now: f64) -> bool {
         if delta_y.abs() < 0.01 {
             self.scroll_accum *= 0.82;
             if self.scroll_accum.abs() < 0.5 {
@@ -455,13 +449,13 @@ impl Presenter {
         }
         let content = resolve_stage(library, translation_id, self.verse);
         if matches!(content, StageContent::Ready { .. }) {
-            self.cached_stage = Some((self.verse, translation_id.to_string(), self.online_gen, content.clone()));
+            self.cached_stage =
+                Some((self.verse, translation_id.to_string(), self.online_gen, content.clone()));
         } else {
             self.cached_stage = None;
         }
         content
     }
-
 
     // -------------------------------------------------------------------------
     // UI-agnostic Presenter hooks (used by GPUI Presentation Stage & Operator Desk)
@@ -577,11 +571,7 @@ impl Presenter {
             let key = (current.vref, current.translation_abbrev.clone());
             if self.last_logged_verse.as_ref() != Some(&key) {
                 let plain = plain_verse_text(current);
-                stt.record_projected_verse(
-                    &current.reference_label,
-                    &current.translation_abbrev,
-                    &plain,
-                );
+                stt.record_projected_verse(&current.reference_label, &current.translation_abbrev, &plain);
                 self.last_logged_verse = Some(key);
             }
         }
@@ -592,8 +582,8 @@ impl Presenter {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use bible_core::{BookId, ChapterIdx};
+    use std::sync::Arc;
 
     fn test_library() -> Library {
         let dir = std::env::temp_dir().join(format!("bible-rs-presenter-test-{}", std::process::id()));
@@ -675,7 +665,9 @@ mod tests {
     #[test]
     fn resolve_stage_populates_translation_abbrev_for_online_translations() {
         use bible_core::model::{TranslationBuilder, TranslationMeta};
-        use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
+        use bible_core::online::{
+            BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source,
+        };
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
 
@@ -699,7 +691,9 @@ mod tests {
                 b.begin_chapter(c.chapter() as u32);
                 b.begin_verse(1, 1);
                 b.text("The book of the generation of Jesus Christ, the son of David, the son of Abraham.");
-                Ok(FetchedChapter { chapter: b.finish(), copyright: Some("© Test".into()), fums_token: None })
+                Ok(FetchedChapter {
+                    chapter: b.finish(), copyright: Some("© Test".into()), fums_token: None
+                })
             }
         }
 
@@ -751,7 +745,9 @@ mod tests {
     #[test]
     fn make_resolved_falls_back_to_library_abbrev_and_uppercase_id_when_chapter_abbrev_empty() {
         use bible_core::model::{TranslationBuilder, TranslationMeta};
-        use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
+        use bible_core::online::{
+            BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source,
+        };
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -867,7 +863,14 @@ mod tests {
         let mut p = Presenter::default();
         let mut actions = Vec::new();
         // 1. Spoken accented reference jumps immediately when auto-jump is on.
-        p.process_transcript(&lib, &mut settings, "let us open to salm twenty three verse one", true, 1.0, &mut actions);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "let us open to salm twenty three verse one",
+            true,
+            1.0,
+            &mut actions,
+        );
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 1));
 
         // 2. Speaker reads the first half of Psalm 23:1 -> stays on 23:1 while tracking progress.
@@ -876,12 +879,26 @@ mod tests {
         assert!(p.tracker.progress() > 0.4);
 
         // Speaker finishes 23:1 and starts reading the faded preview of 23:2 -> seamlessly advances to 23:2!
-        p.process_transcript(&lib, &mut settings, "i shall not want he maketh me to lie down", false, 3.5, &mut actions);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "i shall not want he maketh me to lie down",
+            false,
+            3.5,
+            &mut actions,
+        );
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
 
         // 3. When auto-jump is off (Confirm mode), a spoken reference queues a PendingJump banner instead of jumping.
         settings.stt_auto_jump = false;
-        p.process_transcript(&lib, &mut settings, "turn to romans chapter eight verse twenty eight", true, 6.0, &mut actions);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "turn to romans chapter eight verse twenty eight",
+            true,
+            6.0,
+            &mut actions,
+        );
         assert_eq!(p.verse, VerseRef::new(BookId(18), 23, 2));
         let pending = p.pending_jump().expect("expected confirmation banner");
         assert_eq!(pending.vref, VerseRef::new(BookId(44), 8, 28));
@@ -1009,7 +1026,14 @@ mod tests {
         let luke5_4 = VerseRef::new(BookId(41), 5, 4);
         let matt7_7 = VerseRef::new(BookId(39), 7, 7);
         p.set_verse(luke5_4, 1.0);
-        p.process_transcript(&lib, &mut settings, "turn to matthew chapter 7 verse 7", true, 2.0, &mut actions);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "turn to matthew chapter 7 verse 7",
+            true,
+            2.0,
+            &mut actions,
+        );
         assert_eq!(p.verse, matt7_7);
 
         // "let's go back" (interim + final) returns to Luke 5:4 once (and does NOT stay stuck or bounce!)
@@ -1377,7 +1401,14 @@ mod tests {
         // 1. Queuing a PendingJump clears rolling_words so dismissal doesn't re-parse stale words.
         let mut p = Presenter::default();
         p.verse = VerseRef::new(BookId(42), 3, 16);
-        p.process_transcript(&lib, &mut settings, "turn to romans chapter eight verse twenty eight", true, 1.0, &mut actions);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "turn to romans chapter eight verse twenty eight",
+            true,
+            1.0,
+            &mut actions,
+        );
         assert!(p.pending_jump().is_some(), "expected PendingJump when stt_auto_jump is false");
         assert!(p.rolling_words.is_empty(), "PendingJump should clear rolling_words");
 
@@ -1468,7 +1499,9 @@ mod tests {
 
     #[test]
     fn ruc216_voice_translation_switch_preserves_verse_and_matches_online_editions() {
-        use bible_core::online::{BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source};
+        use bible_core::online::{
+            BookShare, CachePolicy, FetchedChapter, OnlineConfig, ProviderKind, Source,
+        };
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -1627,9 +1660,19 @@ mod tests {
         p.process_transcript(&lib, &mut settings, "give me NASB 1995", true, 24.0, &mut actions);
         assert_eq!(settings.translation, "yv-100", "edition-specific request should select NASB1995");
 
-        p.process_transcript(&lib, &mut settings, "Matthew 1 verse 3 in Louis Segond", true, 26.0, &mut actions);
+        p.process_transcript(
+            &lib,
+            &mut settings,
+            "Matthew 1 verse 3 in Louis Segond",
+            true,
+            26.0,
+            &mut actions,
+        );
         assert_eq!(p.verse, mat1_3);
-        assert_eq!(settings.translation, "yv-93", "combined reference + custom translation should apply both");
+        assert_eq!(
+            settings.translation, "yv-93",
+            "combined reference + custom translation should apply both"
+        );
 
         // 6. Confirm mode preserves requested translation on PendingJump without mutating live stage,
         //    and accepting a PendingJump with a missing translation reports status feedback.

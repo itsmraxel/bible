@@ -14,9 +14,9 @@ pub mod model;
 pub mod online;
 pub mod reference;
 pub mod search;
-pub mod speech_match;
 #[cfg(feature = "native")]
 pub mod secrets;
+pub mod speech_match;
 pub mod study;
 pub mod usfm;
 pub mod xml;

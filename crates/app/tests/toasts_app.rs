@@ -58,9 +58,8 @@ async fn toasts_cap_expire_and_collapse_bookmark_toggles(cx: &mut TestAppContext
         s.push_toast("Fourth toast", cx);
     });
     vcx.refresh().unwrap();
-    let msgs: Vec<String> = shell.read_with(&vcx, |s, _| {
-        s.toasts().items().iter().map(|t| t.message.clone()).collect()
-    });
+    let msgs: Vec<String> =
+        shell.read_with(&vcx, |s, _| s.toasts().items().iter().map(|t| t.message.clone()).collect());
     assert_eq!(msgs, vec!["Second toast", "Third toast", "Fourth toast"]);
 
     // Repeatedly toggling a bookmark on John 3:8 collapses into a single toast with latest state.

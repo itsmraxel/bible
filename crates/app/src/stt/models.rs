@@ -70,9 +70,7 @@ impl SttModelId {
             SttModelId::MoonshineMedium => {
                 "~290 MB · Great everyday balance of speed and accuracy with lower RAM"
             }
-            SttModelId::MoonshineTiny => {
-                "~60 MB · Smallest and fastest — built for older or low-RAM laptops"
-            }
+            SttModelId::MoonshineTiny => "~60 MB · Smallest and fastest — built for older or low-RAM laptops",
         }
     }
 
@@ -253,13 +251,13 @@ fn download_and_extract(
         });
         wake();
         let vad_tmp = root.join(format!("{SILERO_VAD_FILENAME}.tmp"));
-        if let Ok(mut resp) = agent.get(SILERO_VAD_URL).call() {
-            if let Ok(mut out) = File::create(&vad_tmp) {
-                if io::copy(&mut resp.body_mut().as_reader(), &mut out).is_ok() {
-                    let _ = fs::rename(&vad_tmp, &vad_dst);
-                } else {
-                    let _ = fs::remove_file(&vad_tmp);
-                }
+        if let Ok(mut resp) = agent.get(SILERO_VAD_URL).call()
+            && let Ok(mut out) = File::create(&vad_tmp)
+        {
+            if io::copy(&mut resp.body_mut().as_reader(), &mut out).is_ok() {
+                let _ = fs::rename(&vad_tmp, &vad_dst);
+            } else {
+                let _ = fs::remove_file(&vad_tmp);
             }
         }
     }

@@ -15,9 +15,7 @@ use hephzibah_bible::gpui_ui::{text_input, theme};
 const JOHN: BookId = BookId(42);
 
 #[gpui::test]
-async fn in_the_app_the_picker_guards_chapter_keys_and_escape_while_copying_works(
-    cx: &mut TestAppContext,
-) {
+async fn in_the_app_the_picker_guards_chapter_keys_and_escape_while_copying_works(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("bible-rs-gpui-book-picker-app-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -66,14 +64,20 @@ async fn in_the_app_the_picker_guards_chapter_keys_and_escape_while_copying_work
     // Chapter navigation actions do not move the reader behind the open picker.
     shell.update_in(&mut vcx, |s, w, cx| s.trigger_next_chapter(w, cx));
     assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter()), john1);
-    assert!(matches!(shell.read_with(&vcx, |s, _| s.active_popover().clone()), ActivePopover::BookPicker { .. }));
+    assert!(matches!(
+        shell.read_with(&vcx, |s, _| s.active_popover().clone()),
+        ActivePopover::BookPicker { .. }
+    ));
 
     // Copying (plain text and with reference) still works while the picker is open.
     let plain = shell.update(&mut vcx, |s, cx| s.copy_selected_text(false, cx));
     let with_ref = shell.update(&mut vcx, |s, cx| s.copy_selected_text(true, cx));
     assert!(plain.as_deref().is_some_and(|t| t.contains("In the beginning was the Word")));
     assert!(with_ref.as_deref().is_some_and(|t| t.contains("John 1:1")));
-    assert!(matches!(shell.read_with(&vcx, |s, _| s.active_popover().clone()), ActivePopover::BookPicker { .. }));
+    assert!(matches!(
+        shell.read_with(&vcx, |s, _| s.active_popover().clone()),
+        ActivePopover::BookPicker { .. }
+    ));
 
     // Escape closes the picker first without dropping the selected verse.
     shell.update_in(&mut vcx, |s, w, cx| s.trigger_escape(w, cx));

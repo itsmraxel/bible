@@ -54,9 +54,7 @@ async fn open_parallel(
 }
 
 #[gpui::test]
-async fn remove_column_removes_that_column_and_the_last_one_leaves_parallel_view(
-    cx: &mut TestAppContext,
-) {
+async fn remove_column_removes_that_column_and_the_last_one_leaves_parallel_view(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("bible-rs-gpui-parallel-{}", std::process::id()));
 
     // Removing the only extra column turns off parallel view completely.

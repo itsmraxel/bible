@@ -4,13 +4,13 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use bible_core::books::{BIBLE_SECTIONS, BOOK_COUNT, BibleSection, BookId, ChapterIdx, FIRST_NT_BOOK, VerseRef};
+use bible_core::books::{
+    BIBLE_SECTIONS, BOOK_COUNT, BibleSection, BookId, ChapterIdx, FIRST_NT_BOOK, VerseRef,
+};
 use bible_core::library::Library;
 use bible_core::search::{self, Scope};
 use bible_core::study::StudyStore;
-use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px,
-};
+use gpui::{App, Context, Entity, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px};
 
 use crate::actions::SidebarTab;
 use crate::app::Settings;
@@ -98,9 +98,8 @@ impl SidebarState {
         if trimmed.is_empty() {
             return;
         }
-        let Ok(trans) = library
-            .load(&settings.translation)
-            .or_else(|_| library.load(bible_core::bundled::DEFAULT_ID))
+        let Ok(trans) =
+            library.load(&settings.translation).or_else(|_| library.load(bible_core::bundled::DEFAULT_ID))
         else {
             return;
         };
@@ -112,11 +111,7 @@ impl SidebarState {
                 let vref = VerseRef::new(vv.chapter.book(), vv.chapter.chapter(), vv.number);
                 let label = format!("{} {}:{}", trans.meta.ref_name(vref.book), vref.chapter, vref.verse);
                 let snippet: String = vv.text.chars().take(120).collect();
-                self.search_hits.push(SearchHit {
-                    vref,
-                    label: label.into(),
-                    snippet: snippet.into(),
-                });
+                self.search_hits.push(SearchHit { vref, label: label.into(), snippet: snippet.into() });
             }
         }
     }
@@ -128,7 +123,13 @@ impl SidebarState {
         }
         let len = self.search_hits.len() as i32;
         let next = match self.search_active_hit {
-            None => if delta >= 0 { 0 } else { len - 1 },
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
             Some(cur) => (cur as i32 + delta).rem_euclid(len),
         } as usize;
         self.search_active_hit = Some(next);
@@ -213,34 +214,32 @@ impl SidebarState {
             .gap(px(space::S1))
             .border_b_1()
             .border_color(palette.separator)
-            .children([
-                (SidebarTab::Books, "Books"),
-                (SidebarTab::Search, "Search"),
-                (SidebarTab::Study, "Study"),
-            ].into_iter().map(|(tab, label)| {
-                let cb = cb.clone();
-                let selected = self.tab == tab;
-                div()
-                    .id(SharedString::from(format!("sb-tab-{label}")))
-                    .flex_1()
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(radius::XS + 2.0))
-                    .cursor_pointer()
-                    .font_family(theme::UI_FONT)
-                    .text_size(px(text::SMALL.size))
-                    .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .bg(if selected { palette.raised } else { gpui::transparent_black() })
-                    .text_color(if selected { palette.ink } else { palette.ink_2 })
-                    .when(selected, |this| this.shadow(palette.shadows.knob.to_vec()))
-                    .hover(move |s| {
-                        if selected { s } else { s.bg(palette.hover_wash(is_dark)) }
-                    })
-                    .on_click(move |_, _, cx| cb(SidebarEvent::SelectTab(tab), cx))
-                    .child(label)
-            }));
+            .children(
+                [(SidebarTab::Books, "Books"), (SidebarTab::Search, "Search"), (SidebarTab::Study, "Study")]
+                    .into_iter()
+                    .map(|(tab, label)| {
+                        let cb = cb.clone();
+                        let selected = self.tab == tab;
+                        div()
+                            .id(SharedString::from(format!("sb-tab-{label}")))
+                            .flex_1()
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radius::XS + 2.0))
+                            .cursor_pointer()
+                            .font_family(theme::UI_FONT)
+                            .text_size(px(text::SMALL.size))
+                            .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            .bg(if selected { palette.raised } else { gpui::transparent_black() })
+                            .text_color(if selected { palette.ink } else { palette.ink_2 })
+                            .when(selected, |this| this.shadow(palette.shadows.knob.to_vec()))
+                            .hover(move |s| if selected { s } else { s.bg(palette.hover_wash(is_dark)) })
+                            .on_click(move |_, _, cx| cb(SidebarEvent::SelectTab(tab), cx))
+                            .child(label)
+                    }),
+            );
 
         let body: gpui::AnyElement = match self.tab {
             SidebarTab::Books => self
@@ -300,7 +299,15 @@ impl SidebarState {
             list_content = list_content
                 .child(div().px(px(space::S2)).child(SectionHeader::new("Pinned", palette)))
                 .children(visible_pins.into_iter().map(|book| {
-                    self.render_book_row(book, true, active_chapter, active_book, palette, is_dark, cb.clone())
+                    self.render_book_row(
+                        book,
+                        true,
+                        active_chapter,
+                        active_book,
+                        palette,
+                        is_dark,
+                        cb.clone(),
+                    )
                 }))
                 .child(Divider::horizontal(palette));
         }
@@ -343,7 +350,15 @@ impl SidebarState {
             if !collapsed {
                 list_content = list_content.children(books_in_group.into_iter().map(|book| {
                     let is_pinned = settings.is_pinned(book);
-                    self.render_book_row(book, is_pinned, active_chapter, active_book, palette, is_dark, cb.clone())
+                    self.render_book_row(
+                        book,
+                        is_pinned,
+                        active_chapter,
+                        active_book,
+                        palette,
+                        is_dark,
+                        cb.clone(),
+                    )
                 }));
             }
         }
@@ -364,21 +379,17 @@ impl SidebarState {
                     .border_b_1()
                     .border_color(palette.separator)
                     .child(self.book_filter_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(space::S1))
-                            .children(BookGrouping::ALL.into_iter().map(|g| {
-                                let cb = cb.clone();
-                                Button::new(format!("sb-grp-{}", g.label()), g.label(), settings.theme)
-                                    .palette(palette, is_dark)
-                                    .kind(ButtonKind::Ghost)
-                                    .size(ButtonSize::Compact)
-                                    .selected(grouping == g)
-                                    .on_click(move |_, _, cx| cb(SidebarEvent::SetGrouping(g), cx))
-                            })),
-                    ),
+                    .child(div().flex().flex_row().gap(px(space::S1)).children(
+                        BookGrouping::ALL.into_iter().map(|g| {
+                            let cb = cb.clone();
+                            Button::new(format!("sb-grp-{}", g.label()), g.label(), settings.theme)
+                                .palette(palette, is_dark)
+                                .kind(ButtonKind::Ghost)
+                                .size(ButtonSize::Compact)
+                                .selected(grouping == g)
+                                .on_click(move |_, _, cx| cb(SidebarEvent::SetGrouping(g), cx))
+                        }),
+                    )),
             )
             .child(list_content)
     }
@@ -416,9 +427,7 @@ impl SidebarState {
                     .items_center()
                     .justify_between()
                     .bg(if is_active { palette.accent_soft } else { gpui::transparent_black() })
-                    .hover(move |s| {
-                        if is_active { s } else { s.bg(palette.hover_wash(is_dark)) }
-                    })
+                    .hover(move |s| if is_active { s } else { s.bg(palette.hover_wash(is_dark)) })
                     .on_click(move |_, _, cx| cb_expand(SidebarEvent::ToggleExpandBook(book), cx))
                     .child(
                         div()
@@ -481,9 +490,7 @@ impl SidebarState {
                                 .font_weight(if current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .bg(if current { palette.accent } else { palette.fill })
                                 .text_color(if current { palette.on_accent } else { palette.ink })
-                                .hover(move |s| {
-                                    if current { s } else { s.bg(palette.fill_strong) }
-                                })
+                                .hover(move |s| if current { s } else { s.bg(palette.fill_strong) })
                                 .on_click(move |_, _, cx| cb_ch(SidebarEvent::JumpChapter(ch_idx, 1), cx))
                                 .child(ch_num.to_string())
                         })),
@@ -701,9 +708,7 @@ impl SidebarState {
                             .text_color(if selected { palette.accent } else { palette.ink })
                             .child(label),
                     )
-                    .when_some(count, |this, n| {
-                        this.child(Badge::subtle(n.to_string(), palette))
-                    })
+                    .when_some(count, |this, n| this.child(Badge::subtle(n.to_string(), palette)))
             }))
     }
 }
@@ -721,10 +726,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-sidebar-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         let library = Library::open(&dir, Arc::new(|| {}));

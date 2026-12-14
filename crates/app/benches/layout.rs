@@ -32,8 +32,7 @@ fn bench_index_and_blocks(c: &mut Criterion) {
         });
     });
 
-    let parallel_cfg =
-        BlockConfig::from_settings(&["kjv".to_string(), "web".to_string()], &typo);
+    let parallel_cfg = BlockConfig::from_settings(&["kjv".to_string(), "web".to_string()], &typo);
     c.bench_function("gpui_build_chapter_blocks_parallel_psalm_119", |b| {
         b.iter(|| {
             let blocks =

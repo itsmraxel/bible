@@ -111,21 +111,17 @@ pub fn render_text_format_popover(
                 .flex_col()
                 .gap(px(space::S1 + 2.0))
                 .child(SectionHeader::new("Appearance", palette))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(space::S2))
-                        .children(Theme::ALL.into_iter().map(|t| {
-                            let cb = cb.clone();
-                            Button::new(format!("fmt-theme-{}", t.label()), t.label(), current_theme)
-                                .palette(palette, is_dark)
-                                .kind(ButtonKind::Secondary)
-                                .size(ButtonSize::Compact)
-                                .selected(t == current_theme)
-                                .on_click(move |_, _, cx| cb(FormatChange::SetTheme(t), cx))
-                        })),
-                ),
+                .child(div().flex().flex_row().gap(px(space::S2)).children(Theme::ALL.into_iter().map(
+                    |t| {
+                        let cb = cb.clone();
+                        Button::new(format!("fmt-theme-{}", t.label()), t.label(), current_theme)
+                            .palette(palette, is_dark)
+                            .kind(ButtonKind::Secondary)
+                            .size(ButtonSize::Compact)
+                            .selected(t == current_theme)
+                            .on_click(move |_, _, cx| cb(FormatChange::SetTheme(t), cx))
+                    },
+                ))),
         )
         .child(Divider::horizontal(palette))
         // Font size stepper

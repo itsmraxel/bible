@@ -5,9 +5,7 @@ use std::rc::Rc;
 
 use bible_core::library::{EntryKind, Library};
 use bible_core::study::HighlightColor;
-use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, SharedString, div, prelude::*, px,
-};
+use gpui::{App, Context, Entity, FontWeight, IntoElement, KeyDownEvent, SharedString, div, prelude::*, px};
 
 use crate::actions::{ExportKind, SettingsTab};
 use crate::app::Settings;
@@ -252,9 +250,7 @@ impl SettingsState {
             SettingsTab::Presentation => {
                 self.render_presentation(library, settings, stt, palette, cb.clone()).into_any_element()
             }
-            SettingsTab::Shortcuts => {
-                self.render_shortcuts(settings, palette, cb.clone()).into_any_element()
-            }
+            SettingsTab::Shortcuts => self.render_shortcuts(settings, palette, cb.clone()).into_any_element(),
             SettingsTab::Data => self.render_data(library, settings, palette, cb.clone()).into_any_element(),
             SettingsTab::About => self.render_about(settings, palette, cb.clone()).into_any_element(),
         };
@@ -393,12 +389,8 @@ impl SettingsState {
                 .child(setting_row(
                     "Line Spacing",
                     format!("{:.2}×", typo.line_height),
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(space::S1))
-                        .children([(1.5, "Compact"), (1.65, "Standard"), (1.85, "Relaxed")].into_iter().map(
+                    div().flex().flex_row().flex_wrap().gap(px(space::S1)).children(
+                        [(1.5, "Compact"), (1.65, "Standard"), (1.85, "Relaxed")].into_iter().map(
                             |(val, lbl)| {
                                 let cb_lh = cb.clone();
                                 let active = (typo.line_height - val).abs() < 0.08;
@@ -408,19 +400,16 @@ impl SettingsState {
                                     .size(ButtonSize::Compact)
                                     .on_click(move |_, _, cx| cb_lh(SettingsEvent::SetLineHeight(val), cx))
                             },
-                        )),
+                        ),
+                    ),
                     palette,
                 ))
                 .child(Divider::horizontal(palette))
                 .child(setting_row(
                     "Line Width (Measure)",
                     format!("{:.0} em", typo.measure),
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(space::S1))
-                        .children([(28.0, "Narrow"), (32.0, "Standard"), (38.0, "Wide")].into_iter().map(
+                    div().flex().flex_row().flex_wrap().gap(px(space::S1)).children(
+                        [(28.0, "Narrow"), (32.0, "Standard"), (38.0, "Wide")].into_iter().map(
                             |(val, lbl)| {
                                 let cb_m = cb.clone();
                                 let active = (typo.measure - val).abs() < 2.0;
@@ -430,7 +419,8 @@ impl SettingsState {
                                     .size(ButtonSize::Compact)
                                     .on_click(move |_, _, cx| cb_m(SettingsEvent::SetMeasure(val), cx))
                             },
-                        )),
+                        ),
+                    ),
                     palette,
                 ))
                 .child(Divider::horizontal(palette))
@@ -446,7 +436,9 @@ impl SettingsState {
                                 .kind(ButtonKind::Ghost)
                                 .selected(typo.mode == Mode::Paragraph)
                                 .size(ButtonSize::Compact)
-                                .on_click(move |_, _, cx| cb_para(SettingsEvent::SetMode(Mode::Paragraph), cx)),
+                                .on_click(move |_, _, cx| {
+                                    cb_para(SettingsEvent::SetMode(Mode::Paragraph), cx)
+                                }),
                         )
                         .child(
                             Button::new("set-mode-vpl", "Verse per Line", theme)
@@ -521,19 +513,20 @@ impl SettingsState {
                     .child(setting_row(
                         "Color Theme",
                         "Light paper, warm Sepia, or low-glare Dark.",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(space::S1))
-                            .children(Theme::ALL.into_iter().map(|t| {
+                        div().flex().flex_row().flex_wrap().gap(px(space::S1)).children(
+                            Theme::ALL.into_iter().map(|t| {
                                 let cb_t = cb.clone();
-                                Button::new(SharedString::from(format!("set-th-{}", t.label())), t.label(), theme)
-                                    .kind(ButtonKind::Ghost)
-                                    .selected(settings.theme == t && !settings.theme_system)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(move |_, _, cx| cb_t(SettingsEvent::SetTheme(t), cx))
-                            })),
+                                Button::new(
+                                    SharedString::from(format!("set-th-{}", t.label())),
+                                    t.label(),
+                                    theme,
+                                )
+                                .kind(ButtonKind::Ghost)
+                                .selected(settings.theme == t && !settings.theme_system)
+                                .size(ButtonSize::Compact)
+                                .on_click(move |_, _, cx| cb_t(SettingsEvent::SetTheme(t), cx))
+                            }),
+                        ),
                         palette,
                     ))
                     .child(toggle_row(
@@ -549,12 +542,8 @@ impl SettingsState {
                     .child(setting_row(
                         "Accent Swatch",
                         "Used for links, active controls, and badges.",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(space::S2))
-                            .children(Accent::ALL.into_iter().map(|acc| {
+                        div().flex().flex_row().flex_wrap().gap(px(space::S2)).children(
+                            Accent::ALL.into_iter().map(|acc| {
                                 let cb_a = cb.clone();
                                 let active = settings.accent == acc;
                                 let sw = theme::accent_swatch(acc);
@@ -580,7 +569,8 @@ impl SettingsState {
                                             .text_color(palette.ink)
                                             .child(acc.label()),
                                     )
-                            })),
+                            }),
+                        ),
                         palette,
                     )),
             ))
@@ -1282,9 +1272,7 @@ impl SettingsState {
                             Button::new("set-sc-reset-all", "Reset All Defaults", theme)
                                 .kind(ButtonKind::Secondary)
                                 .size(ButtonSize::Compact)
-                                .on_click(move |_, _, cx| {
-                                    cb_reset_all(SettingsEvent::ResetAllShortcuts, cx)
-                                }),
+                                .on_click(move |_, _, cx| cb_reset_all(SettingsEvent::ResetAllShortcuts, cx)),
                         )
                     }),
             )
@@ -1293,11 +1281,8 @@ impl SettingsState {
                     group,
                     "",
                     palette,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S2))
-                        .children(keymap::ALL.iter().filter(|s| s.group == group).map(|sc| {
+                    div().flex().flex_col().gap(px(space::S2)).children(
+                        keymap::ALL.iter().filter(|s| s.group == group).map(|sc| {
                             let caps = keymap::keycaps(sc, &settings.shortcuts);
                             let customizable = sc.default.is_some();
                             let overridden = settings.shortcuts.contains_key(sc.id);
@@ -1340,9 +1325,11 @@ impl SettingsState {
                                                     ButtonKind::Ghost
                                                 })
                                                 .size(ButtonSize::Compact)
-                                                .on_click(move |_, _, cx| {
-                                                    cb_cap(SettingsEvent::BeginCaptureShortcut(id), cx)
-                                                }),
+                                                .on_click(
+                                                    move |_, _, cx| {
+                                                        cb_cap(SettingsEvent::BeginCaptureShortcut(id), cx)
+                                                    },
+                                                ),
                                             )
                                         })
                                         .when(overridden, |this| {
@@ -1354,13 +1341,16 @@ impl SettingsState {
                                                 )
                                                 .kind(ButtonKind::Ghost)
                                                 .size(ButtonSize::Compact)
-                                                .on_click(move |_, _, cx| {
-                                                    cb_res(SettingsEvent::ResetShortcut(id), cx)
-                                                }),
+                                                .on_click(
+                                                    move |_, _, cx| {
+                                                        cb_res(SettingsEvent::ResetShortcut(id), cx)
+                                                    },
+                                                ),
                                             )
                                         }),
                                 )
-                        })),
+                        }),
+                    ),
                 )
             }))
     }
@@ -1397,28 +1387,23 @@ impl SettingsState {
                     .flex()
                     .flex_col()
                     .gap(px(space::S3))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(space::S1 + 2.0))
-                            .children(["Highlights", "Notes", "Bookmarks", "History"].into_iter().enumerate().map(
-                                |(i, lbl)| {
-                                    let cb_t = cb.clone();
-                                    let on = settings.export_include.get(i).copied().unwrap_or(false);
-                                    Button::new(
-                                        SharedString::from(format!("set-exp-inc-{i}")),
-                                        if on { format!("✓ {lbl}") } else { lbl.to_string() },
-                                        theme,
-                                    )
-                                    .kind(ButtonKind::Ghost)
-                                    .selected(on)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(move |_, _, cx| cb_t(SettingsEvent::ToggleExportInclude(i), cx))
-                                },
-                            )),
-                    )
+                    .child(div().flex().flex_row().flex_wrap().gap(px(space::S1 + 2.0)).children(
+                        ["Highlights", "Notes", "Bookmarks", "History"].into_iter().enumerate().map(
+                            |(i, lbl)| {
+                                let cb_t = cb.clone();
+                                let on = settings.export_include.get(i).copied().unwrap_or(false);
+                                Button::new(
+                                    SharedString::from(format!("set-exp-inc-{i}")),
+                                    if on { format!("✓ {lbl}") } else { lbl.to_string() },
+                                    theme,
+                                )
+                                .kind(ButtonKind::Ghost)
+                                .selected(on)
+                                .size(ButtonSize::Compact)
+                                .on_click(move |_, _, cx| cb_t(SettingsEvent::ToggleExportInclude(i), cx))
+                            },
+                        ),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1478,14 +1463,18 @@ impl SettingsState {
                                     .kind(ButtonKind::Ghost)
                                     .selected(!settings.backup_weekly)
                                     .size(ButtonSize::Compact)
-                                    .on_click(move |_, _, cx| cb_daily(SettingsEvent::SetBackupWeekly(false), cx)),
+                                    .on_click(move |_, _, cx| {
+                                        cb_daily(SettingsEvent::SetBackupWeekly(false), cx)
+                                    }),
                             )
                             .child(
                                 Button::new("set-bk-weekly", "Weekly", theme)
                                     .kind(ButtonKind::Ghost)
                                     .selected(settings.backup_weekly)
                                     .size(ButtonSize::Compact)
-                                    .on_click(move |_, _, cx| cb_weekly(SettingsEvent::SetBackupWeekly(true), cx)),
+                                    .on_click(move |_, _, cx| {
+                                        cb_weekly(SettingsEvent::SetBackupWeekly(true), cx)
+                                    }),
                             ),
                         palette,
                     ))
@@ -1532,7 +1521,9 @@ impl SettingsState {
                             Button::new("set-erase-cancel", "Cancel", theme)
                                 .kind(ButtonKind::Ghost)
                                 .size(ButtonSize::Compact)
-                                .on_click(move |_, _, cx| cb_cancel_erase(SettingsEvent::CancelEraseStudy, cx)),
+                                .on_click(move |_, _, cx| {
+                                    cb_cancel_erase(SettingsEvent::CancelEraseStudy, cx)
+                                }),
                         )
                         .child(
                             Button::new("set-erase-confirm", "Confirm Erase All", theme)
