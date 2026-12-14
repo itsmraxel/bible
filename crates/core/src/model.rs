@@ -292,6 +292,20 @@ impl VerseView<'_> {
 }
 
 impl Translation {
+    #[cfg(test)]
+    // Count reserved model buffers, excluding metadata, allocator overhead and search.
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        self.text.capacity()
+            + self.extra.capacity()
+            + bytes(&self.verses)
+            + bytes(&self.chapter_start)
+            + bytes(&self.marks)
+            + bytes(&self.spans)
+    }
+
     pub fn id(&self) -> &str {
         &self.meta.id
     }
@@ -428,15 +442,26 @@ pub struct TranslationBuilder {
 
 impl TranslationBuilder {
     pub fn new(meta: TranslationMeta) -> Self {
-        let mut meta = meta;
+        Self::with_capacity(meta, 4 << 20, 31_200)
+    }
+
+    /// Online passages grow on demand, without reserving a whole Bible per cached chapter.
+    pub(crate) fn for_chapter(c: ChapterIdx) -> Self {
+        let mut b = Self::with_capacity(TranslationMeta::default(), 0, 0);
+        b.begin_book(c.book());
+        b.begin_chapter(c.chapter() as u32);
+        b
+    }
+
+    fn with_capacity(mut meta: TranslationMeta, text_bytes: usize, verse_count: usize) -> Self {
         if meta.books.len() != BOOK_COUNT {
             meta.books = vec![BookTitle::default(); BOOK_COUNT];
         }
         Self {
             meta,
-            text: String::with_capacity(4 << 20),
+            text: String::with_capacity(text_bytes),
             extra: String::new(),
-            verses: Vec::with_capacity(31_200),
+            verses: Vec::with_capacity(verse_count),
             marks: Vec::new(),
             spans: Vec::new(),
             book: None,
@@ -763,6 +788,21 @@ fn collapse_ws(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "bundled")]
+    #[test]
+    fn bundled_memory_budget() {
+        let mut total = 0;
+        for &(id, data) in crate::bundled::BUNDLED {
+            let t = crate::format::decode(data).unwrap();
+            let model = t.buffer_bytes();
+            let search = t.search_index().corpus_len() + (t.verse_count() + 1) * size_of::<u32>();
+            eprintln!("{id} model buffers {model}, search payload {search} bytes");
+            total += model + search;
+        }
+        eprintln!("All bundled models and search payloads {total} bytes");
+        assert!(total <= crate::bundled::IDS.len() * 12 * 1024 * 1024);
+    }
+
     use super::*;
 
     fn meta() -> TranslationMeta {
