@@ -40,7 +40,7 @@ impl Default for Typography {
             justify: false,
             verse_numbers: true,
             headings: true,
-            measure: 34.0,
+            measure: reading::MEASURE / reading::SIZE_DEFAULT,
             quiet_head: false,
         }
     }

@@ -565,7 +565,8 @@ impl Presenter {
 
     /// Logs the currently projected verse into an active sermon recording once per `(verse, abbrev)`.
     pub fn log_projected_verse_if_recording(&mut self, content: &StageContent, stt: &mut SttController) {
-        if stt.is_recording()
+        if self.active
+            && stt.is_recording()
             && let StageContent::Ready { current, .. } = content
         {
             let key = (current.vref, current.translation_abbrev.clone());

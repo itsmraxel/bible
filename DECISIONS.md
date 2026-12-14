@@ -254,8 +254,8 @@ The interface follows the high-fidelity designs in the Paper file "Bible" (Scree
   refused rather than guessed.
 - **One chapter at a time.** The reader's selection never crosses a chapter, so a range that
   does (`jhn.3.16-jhn.4.2`) opens at its first verse.
-- **macOS: an `NSAppleEventManager` handler for `GURL`.** The handler is installed before GPUI's
-  event loop starts, so links that launch the app and links arriving while running both wake the
+- **macOS: GPUI's native `Application::on_open_urls`.** Registered on the GPUI `Application`
+  before `run()`, so links that launch the app and links arriving while running both wake the
   shell via the async wakeup channel and select/center the target passage cleanly.
 - **Linux and the CLI:** `bible-rs bible://…` and `bible-rs open …` start the app at the link.
   There is no Linux package to carry a `.desktop` handler yet, and no single-instance handoff,
@@ -271,9 +271,9 @@ guide.
   software renderer if no hardware adapter is available) with DirectWrite text shaping.
 - **Shortcuts & menus.** Menus and keyboard shortcuts map through GPUI's native action/keybinding
   system (`secondary` -> `Ctrl` on Windows, `Cmd` on macOS), with `F11` for full-screen focus mode.
-- **NSIS per-user installer.** `scripts/package-windows.sh` builds a per-user NSIS installer with
-  statically linked C runtime (`.cargo/config.toml`), requiring no administrator prompt or Visual
-  C++ Redistributable.
+- **NSIS per-user installer.** `scripts/package-windows.sh` builds a per-user NSIS installer
+  (bundling `DirectML.dll` alongside `hephzibah-bible.exe`), requiring no administrator prompt.
+  It links against the dynamic MSVC runtime (`/MD`) to match `ort-sys`'s prebuilt ONNX Runtime.
 - **Updates & Share Verse.** GitHub release updates check daily and on demand; Share Verse renders
   verse cards to PNG and copies/saves them cleanly; API keys live in Windows Credential Manager via
   `keyring`.

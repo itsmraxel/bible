@@ -90,6 +90,8 @@ pub struct PresenterModel {
     pub batch_summary: Option<String>,
     pub batch_fraction: f32,
     pub projector_handle: Option<WindowHandle<ProjectorWindow>>,
+    pub projector_open_gen: u64,
+    pub projector_opening: bool,
     pub pending_projector_fullscreen: Option<bool>,
 }
 
@@ -114,6 +116,8 @@ impl PresenterModel {
             batch_summary: None,
             batch_fraction: 0.0,
             projector_handle: None,
+            projector_open_gen: 0,
+            projector_opening: false,
             pending_projector_fullscreen: None,
         }
     }

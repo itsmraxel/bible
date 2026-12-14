@@ -451,7 +451,10 @@ impl SidebarState {
                                     .cursor_pointer()
                                     .text_size(px(text::CAPTION.size))
                                     .text_color(if is_pinned { palette.accent } else { palette.ink_3 })
-                                    .on_click(move |_, _, cx| cb_pin(SidebarEvent::TogglePin(book), cx))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cb_pin(SidebarEvent::TogglePin(book), cx);
+                                    })
                                     .child(if is_pinned { "★" } else { "☆" }),
                             )
                             .child(

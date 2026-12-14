@@ -960,10 +960,9 @@ impl StudyPagesState {
             )
             .into_any_element()
         } else {
-            let active_vref = self
-                .selected_note
-                .filter(|v| filtered.iter().any(|(rv, _)| rv == v))
-                .or_else(|| filtered.first().map(|(rv, _)| *rv));
+            // Only keep the editor bound to the explicitly selected note while it remains visible;
+            // never silently rebind to a different filtered note while holding another note's draft.
+            let active_vref = self.selected_note.filter(|v| filtered.iter().any(|(rv, _)| rv == v));
 
             let list_pane =
                 div().w(px(280.0)).flex_shrink_0().flex().flex_col().gap(px(space::S1 + 2.0)).children(
@@ -1649,10 +1648,13 @@ impl StudyPagesState {
                                                     }),
                                             )
                                             .when(!confirming_del, |this| {
+                                                let delete_locked = live.is_recording
+                                                    || live.active_batch_dir.as_ref() == Some(&req_del_dir);
                                                 this.child(
                                                     Button::new("sermon-delete", "Delete", theme)
                                                         .kind(ButtonKind::Danger)
                                                         .size(ButtonSize::Compact)
+                                                        .disabled(delete_locked)
                                                         .on_click(move |_, _, cx| {
                                                             cb_req_del(
                                                                 PageEvent::RequestDeleteSermon(
@@ -1664,6 +1666,8 @@ impl StudyPagesState {
                                                 )
                                             })
                                             .when(confirming_del, |this| {
+                                                let delete_locked = live.is_recording
+                                                    || live.active_batch_dir.as_ref() == Some(&del_dir);
                                                 this.child(
                                                     Button::new("sermon-del-cancel", "Cancel", theme)
                                                         .kind(ButtonKind::Ghost)
@@ -1680,6 +1684,7 @@ impl StudyPagesState {
                                                     )
                                                     .kind(ButtonKind::Danger)
                                                     .size(ButtonSize::Compact)
+                                                    .disabled(delete_locked)
                                                     .on_click(move |_, _, cx| {
                                                         cb_del(PageEvent::DeleteSermon(del_dir.clone()), cx)
                                                     }),

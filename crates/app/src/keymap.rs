@@ -189,21 +189,105 @@ impl Key {
             "F10" => Key::F10,
             "F11" => Key::F11,
             "F12" => Key::F12,
-            "ArrowLeft" => Key::ArrowLeft,
-            "ArrowRight" => Key::ArrowRight,
-            "ArrowUp" => Key::ArrowUp,
-            "ArrowDown" => Key::ArrowDown,
-            "Space" | " " => Key::Space,
+            "ArrowLeft" | "left" => Key::ArrowLeft,
+            "ArrowRight" | "right" => Key::ArrowRight,
+            "ArrowUp" | "up" => Key::ArrowUp,
+            "ArrowDown" | "down" => Key::ArrowDown,
+            "Space" | "space" | " " => Key::Space,
             "Comma" | "," => Key::Comma,
             "Period" | "." => Key::Period,
             "Slash" | "/" => Key::Slash,
             "Backslash" | "\\" => Key::Backslash,
             "OpenBracket" | "[" => Key::OpenBracket,
             "CloseBracket" | "]" => Key::CloseBracket,
-            "Plus" | "+" => Key::Plus,
+            "Plus" | "+" | "=" => Key::Plus,
             "Minus" | "-" => Key::Minus,
             _ => return None,
         })
+    }
+}
+
+impl Chord {
+    /// Formats this chord into GPUI's `KeyBinding::new` syntax (e.g. `"cmd-shift-p"`, `"f5"`).
+    pub fn to_gpui_keystroke(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.cmd {
+            parts.push("cmd");
+        }
+        if self.ctrl {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        let key = match self.key {
+            Key::A => "a",
+            Key::B => "b",
+            Key::C => "c",
+            Key::D => "d",
+            Key::E => "e",
+            Key::F => "f",
+            Key::G => "g",
+            Key::H => "h",
+            Key::I => "i",
+            Key::J => "j",
+            Key::K => "k",
+            Key::L => "l",
+            Key::M => "m",
+            Key::N => "n",
+            Key::O => "o",
+            Key::P => "p",
+            Key::Q => "q",
+            Key::R => "r",
+            Key::S => "s",
+            Key::T => "t",
+            Key::U => "u",
+            Key::V => "v",
+            Key::W => "w",
+            Key::X => "x",
+            Key::Y => "y",
+            Key::Z => "z",
+            Key::Num0 => "0",
+            Key::Num1 => "1",
+            Key::Num2 => "2",
+            Key::Num3 => "3",
+            Key::Num4 => "4",
+            Key::Num5 => "5",
+            Key::Num6 => "6",
+            Key::Num7 => "7",
+            Key::Num8 => "8",
+            Key::Num9 => "9",
+            Key::F1 => "f1",
+            Key::F2 => "f2",
+            Key::F3 => "f3",
+            Key::F4 => "f4",
+            Key::F5 => "f5",
+            Key::F6 => "f6",
+            Key::F7 => "f7",
+            Key::F8 => "f8",
+            Key::F9 => "f9",
+            Key::F10 => "f10",
+            Key::F11 => "f11",
+            Key::F12 => "f12",
+            Key::ArrowLeft => "left",
+            Key::ArrowRight => "right",
+            Key::ArrowUp => "up",
+            Key::ArrowDown => "down",
+            Key::Space => "space",
+            Key::Comma => ",",
+            Key::Period => ".",
+            Key::Slash => "/",
+            Key::Backslash => "\\",
+            Key::OpenBracket => "[",
+            Key::CloseBracket => "]",
+            Key::Plus => "=",
+            Key::Minus => "-",
+        };
+        parts.push(key);
+        parts.join("-")
     }
 }
 

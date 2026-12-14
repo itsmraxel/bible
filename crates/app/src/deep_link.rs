@@ -1,10 +1,8 @@
 //! Opening `bible://` links ([`bible_core::link`]) in the running app.
 //!
-//! Links arrive from the command line (`bible-rs bible://jhn.3.16`, which is how Linux desktops
-//! pass them) and, on macOS, from the system as a `GURL` Apple Event, both while the app is
-//! running and when a link launches it. They queue here until the reader can take them: a link
-//! that arrives before the first frame, or while the first-launch screens show, opens once the
-//! reader is up.
+//! Links arrive from the command line (`hephzibah-bible bible://jhn.3.16`, which is how Linux
+//! desktops pass them) and, on macOS, via GPUI's native `Application::on_open_urls`, both while
+//! the app is running and when a link launches it. They queue here until the reader can take them.
 
 use std::sync::{Arc, Mutex};
 

@@ -33,11 +33,7 @@ impl ProjectorWindow {
         let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Hephzibah Bible — Projector".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
+            titlebar: None,
             focus: false,
             show: true,
             app_id: Some("hephzibah-bible-projector".into()),
@@ -105,8 +101,9 @@ impl Render for ProjectorWindow {
                 }
                 "f" => {
                     cx.stop_propagation();
+                    let next_fs = !window.is_fullscreen();
                     window.toggle_fullscreen();
-                    cb_keys(PresenterEvent::SyncProjectorFullscreen(!window.is_fullscreen()), cx);
+                    cb_keys(PresenterEvent::SyncProjectorFullscreen(next_fs), cx);
                 }
                 "escape" => {
                     cx.stop_propagation();

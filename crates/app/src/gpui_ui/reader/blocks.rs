@@ -353,13 +353,18 @@ impl BibleIndex {
         let primary_id = self.config.columns.first().map(String::as_str).unwrap_or("");
         let primary_local = library.load(primary_id).ok();
         let parallel = self.config.columns.len() > 1;
+        let col_locals: Vec<Option<Arc<Translation>>> = if parallel {
+            self.config.columns.iter().map(|id| library.load(id).ok()).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut total = 0usize;
         self.chapter_start[0] = 0;
         for i in 0..CHAPTER_COUNT {
             let ch = ChapterIdx(i as u16);
             let count = if parallel {
-                count_parallel_blocks(primary_local.as_deref(), ch, self.config.quiet_head)
+                count_parallel_blocks(&col_locals, ch, self.config.quiet_head)
             } else if let Some(trans) = primary_local.as_deref() {
                 count_chapter_blocks(trans, ch, &self.config)
             } else {
@@ -384,9 +389,8 @@ impl BibleIndex {
         let needs_rebuild = match self.cache.get(&ch) {
             Some(cached) if !cached.provisional => false,
             Some(_) => {
-                // Re-check if online chapter finished loading.
-                let primary_id = self.config.columns.first().map(String::as_str).unwrap_or("");
-                matches!(library.chapter(primary_id, ch), Chapter::Ready(_))
+                // Re-check once every configured column is no longer pending.
+                self.config.columns.iter().all(|id| !matches!(library.chapter(id, ch), Chapter::Pending))
             }
             None => true,
         };
@@ -439,12 +443,17 @@ impl BibleIndex {
     }
 }
 
-fn count_parallel_blocks(primary: Option<&Translation>, ch: ChapterIdx, quiet: bool) -> usize {
+fn count_parallel_blocks(cols: &[Option<Arc<Translation>>], ch: ChapterIdx, quiet: bool) -> usize {
     let book_title = usize::from(ch.chapter() == 1 && !quiet);
-    let verses =
-        primary.map(|t| t.verses_in(ch).len()).filter(|&n| n > 0).unwrap_or_else(|| ch.kjv_verses() as usize);
+    let max_v = cols
+        .iter()
+        .flatten()
+        .flat_map(|t| t.verses_in(ch))
+        .map(|v| v.number.max(v.number_end))
+        .max()
+        .unwrap_or_else(|| ch.kjv_verses());
     // BookTitle? + ChapterHeader + ParallelHeader + N ParallelRows + ChapterSpacer
-    book_title + 2 + verses.max(1) + 1
+    book_title + 2 + (max_v as usize).max(1) + 1
 }
 
 fn count_chapter_blocks(trans: &Translation, ch: ChapterIdx, config: &BlockConfig) -> usize {
@@ -778,7 +787,10 @@ fn build_verse_per_line_blocks(
             v.number.to_string()
         };
         let block_ix = blocks.len();
-        verse_to_block.push((v.number, block_ix));
+        let end_v = v.number_end.max(v.number);
+        for vn in v.number..=end_v {
+            verse_to_block.push((vn, block_ix));
+        }
         blocks.push(ReaderBlock::VerseLine {
             chapter: ch,
             verse: vref,

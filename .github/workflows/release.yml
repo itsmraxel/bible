@@ -117,8 +117,8 @@ jobs:
         with:
           name: hephzibah-bible-${{ github.ref_name }}-macos
           path: |
-            dist/hephzibah-bible-*universal.dmg
-            dist/hephzibah-bible-*-universal.zip
+            dist/hephzibah-bible-*.dmg
+            dist/hephzibah-bible-*.zip
             dist/hephzibah-bible-*-SHA256SUMS.txt
             dist/appcast.xml
           if-no-files-found: error
@@ -127,7 +127,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/hephzibah-bible-*universal.dmg dist/hephzibah-bible-*-universal.zip dist/hephzibah-bible-*-SHA256SUMS.txt dist/appcast.xml)
+          assets=(dist/hephzibah-bible-*.dmg dist/hephzibah-bible-*.zip dist/hephzibah-bible-*-SHA256SUMS.txt dist/appcast.xml)
           draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
           case "$draft" in
             none)

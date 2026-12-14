@@ -328,7 +328,7 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 cp -c "$DMG" "$LATEST_DMG" 2>/dev/null || cp "$DMG" "$LATEST_DMG" # -c: APFS clone, no extra space
 (cd dist && shasum -a 256 "$(basename "$DMG")" "$(basename "$LATEST_DMG")" "$(basename "$ZIP")") >"$SUMS"
 
-if [[ "$NOTARIZE" == "1" ]]; then
+if [[ "$NOTARIZE" == "1" && "$USE_SPARKLE" == "1" ]]; then
   step "Writing the update feed"
   # The key item trusts generate_keys, which created it; sign_update reading it directly would
   # make the keychain ask. The export lives in $TMP (mode 700) only while signing.

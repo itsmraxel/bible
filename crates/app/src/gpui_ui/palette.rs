@@ -94,8 +94,13 @@ impl PaletteState {
         let mut out = Vec::new();
 
         // 1. Instant scripture reference jump.
-        if !trimmed.is_empty()
-            && let Some(r) = bible_core::reference::parse(trimmed)
+        // Only treat queries with an explicit chapter/verse number (e.g. `John 3`, `Ps 23:1`) as
+        // instant reference jumps so ordinary words like `dark`, `love`, or `hope` don't fuzzy-match
+        // book names (Mark 1 / Luke 1 / Hosea 1) and block commands or verse search.
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let parsed_ref =
+            if !trimmed.is_empty() && has_digit { bible_core::reference::parse(trimmed) } else { None };
+        if let Some(r) = parsed_ref
             && let Some(ch) = ChapterIdx::new(r.book, r.chapter)
         {
             let v = r.verse.unwrap_or(1);
@@ -111,9 +116,9 @@ impl PaletteState {
         if trimmed.is_empty() {
             for &(ch, v) in history.recent().take(4) {
                 let label = if v > 1 {
-                    format!("{} {}:{}", ch.book().info().name, ch.chapter(), v)
+                    format!("{} {}:{}", ch.book().ref_name(), ch.chapter(), v)
                 } else {
-                    format!("{} {}", ch.book().info().name, ch.chapter())
+                    format!("{} {}", ch.book().ref_name(), ch.chapter())
                 };
                 out.push(PaletteItem {
                     title: label.into(),
@@ -180,7 +185,7 @@ impl PaletteState {
 
         // 4. Live SIMD verse search fallback for non-reference queries >= 2 chars.
         if trimmed.len() >= 2
-            && bible_core::reference::parse(trimmed).is_none()
+            && parsed_ref.is_none()
             && let Ok(trans) =
                 library.load(&settings.translation).or_else(|_| library.load(bible_core::bundled::DEFAULT_ID))
         {

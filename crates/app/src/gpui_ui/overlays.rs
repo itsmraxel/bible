@@ -577,7 +577,7 @@ fn card_colors(style: CardStyle) -> CardColors {
     }
 }
 
-/// Renders a crisp, rounded-corner verse card PNG buffer using the `image` crate.
+/// Renders a verse card PNG buffer with real wrapped verse text and enabled metadata.
 pub fn render_verse_card_png(state: &ShareSheetState, opts: &ShareOptions) -> anyhow::Result<Vec<u8>> {
     let (w, h): (u32, u32) = match opts.shape {
         Shape::Square => (1080, 1080),
@@ -586,7 +586,7 @@ pub fn render_verse_card_png(state: &ShareSheetState, opts: &ShareOptions) -> an
     };
     let c = card_colors(opts.style);
     let mut img = RgbaImage::from_pixel(w, h, Rgba(c.rgba_bg));
-    let pad = 48u32;
+    let pad = 56u32;
 
     // Subtle inset frame border and top accent bar.
     for x in pad..(w - pad) {
@@ -605,26 +605,158 @@ pub fn render_verse_card_png(state: &ShareSheetState, opts: &ShareOptions) -> an
         }
     }
 
-    // Minimal geometric visual bars proportional to verse text lines for clean card composition.
-    let approx_lines = ((state.verse_text.len() / 42) + 1).clamp(1, 8) as u32;
-    let block_h = approx_lines * 36;
-    let start_y = (h.saturating_sub(block_h)) / 2;
-    for line in 0..approx_lines {
-        let y0 = start_y + line * 36;
-        let line_w = if line + 1 == approx_lines { (w - pad * 4) * 2 / 3 } else { w - pad * 4 };
-        let x0 = (w - line_w) / 2;
-        for x in x0..(x0 + line_w) {
-            for dy in 0..6 {
-                if y0 + dy < h - pad {
-                    img.put_pixel(x, y0 + dy, Rgba(c.rgba_accent));
-                }
-            }
-        }
+    // Wrap verse text cleanly to fit inside the card margins and draw crisp scaled glyphs.
+    let body_scale = if opts.shape == Shape::Wide { 4u32 } else { 5u32 };
+    let char_adv = 6 * body_scale;
+    let line_h = 10 * body_scale;
+    let max_cols = ((w - pad * 3) / char_adv).max(16) as usize;
+    let quote = format!("\"{}\"", state.verse_text.trim());
+    let lines = wrap_card_lines(&quote, max_cols, 12);
+
+    let meta_line = match (opts.reference, opts.translation) {
+        (true, true) => Some(format!("{} · {}", state.reference_label, state.translation_abbrev)),
+        (true, false) => Some(state.reference_label.clone()),
+        (false, true) => Some(state.translation_abbrev.clone()),
+        (false, false) => None,
+    };
+    let meta_scale = 3u32;
+    let total_h = (lines.len() as u32) * line_h + if meta_line.is_some() { 56 + 8 * meta_scale } else { 0 };
+    let mut y = (h.saturating_sub(total_h)) / 2;
+    let ink_rgba = if matches!(opts.style, CardStyle::Night | CardStyle::Ink) {
+        [0xF2, 0xEF, 0xE9, 0xFF]
+    } else {
+        [0x1E, 0x1F, 0x24, 0xFF]
+    };
+
+    for line in &lines {
+        let line_w = (line.chars().count() as u32) * char_adv;
+        let x0 = (w.saturating_sub(line_w)) / 2;
+        draw_bitmap_text(&mut img, line, x0, y, body_scale, Rgba(ink_rgba));
+        y += line_h;
+    }
+
+    if let Some(meta) = meta_line {
+        y += 32;
+        let meta_adv = 6 * meta_scale;
+        let meta_w = (meta.chars().count() as u32) * meta_adv;
+        let x0 = (w.saturating_sub(meta_w)) / 2;
+        draw_bitmap_text(&mut img, &meta, x0, y, meta_scale, Rgba(c.rgba_accent));
     }
 
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png)?;
     Ok(out.into_inner())
+}
+
+fn wrap_card_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if !cur.is_empty() && cur.chars().count() + 1 + wlen > max_cols {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() >= max_lines {
+                if let Some(last) = lines.last_mut() {
+                    last.push_str("...");
+                }
+                return lines;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn draw_bitmap_text(img: &mut RgbaImage, text: &str, x0: u32, y0: u32, scale: u32, color: Rgba<u8>) {
+    let (iw, ih) = img.dimensions();
+    let mut cx = x0;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px_x = cx + rx * scale + sx;
+                            let px_y = y0 + (ry as u32) * scale + sy;
+                            if px_x < iw && px_y < ih {
+                                img.put_pixel(px_x, px_y, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(6 * scale);
+    }
+}
+
+/// Compact 5×7 ASCII bitmap glyphs (normalized punctuation/smart-quotes for Scripture).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    let norm = match ch {
+        '“' | '”' => '"',
+        '‘' | '’' => '\'',
+        '—' | '–' => '-',
+        '·' => '.',
+        other => other.to_ascii_uppercase(),
+    };
+    match norm {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        ';' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        _ => [0x00; 7],
+    }
 }
 
 pub fn render_share_sheet(
