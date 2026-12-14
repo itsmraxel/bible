@@ -10,11 +10,11 @@ use std::time::Instant;
 
 use bible_core::books::{BookId, CHAPTER_COUNT, ChapterIdx};
 use bible_core::library::Library;
-use bible_core::study::StudyStore;
+use bible_core::study::{HighlightColor, StudyStore};
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement,
-    Platform, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*,
-    px, size,
+    AnyElement, App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    IntoElement, Platform, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    point, prelude::*, px, size,
 };
 
 use crate::app::{History, Init, Settings};
@@ -24,7 +24,7 @@ use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
 use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
-use super::reader::ReaderState;
+use super::reader::{ReaderActions, ReaderState};
 use super::text_input::{self, TextInput, TextInputEvent};
 use super::theme::{self, Palette, radius, space, text, titlebar};
 
@@ -482,18 +482,143 @@ impl BibleAppShell {
         format!("{} {}", self.active_chapter.book().info().name, self.active_chapter.chapter())
     }
 
+    fn apply_highlight(&mut self, color: Option<HighlightColor>, cx: &mut Context<Self>) {
+        let cols = self.active_columns();
+        let changed = if let Some(b) = &mut self.backend {
+            self.reader.apply_highlight(color, &mut b.study, &b.library, &cols)
+        } else {
+            false
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_bookmark(&mut self, _: &actions::ToggleBookmark, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend
+            && let Some(added) = self.reader.toggle_bookmark(&mut b.study)
+        {
+            self.status_message = Some(if added { "Bookmarked verse".into() } else { "Removed bookmark".into() });
+            cx.notify();
+        }
+    }
+
+    fn on_clear_selection(&mut self, _: &actions::ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
+        if !self.reader.selection.is_empty() {
+            self.reader.clear_selection();
+            cx.notify();
+        }
+    }
+
+    fn on_copy_selected(&mut self, with_ref: bool, cx: &mut Context<Self>) {
+        let cols = self.active_columns();
+        let text = self
+            .backend
+            .as_ref()
+            .and_then(|b| self.reader.selected_copy_text(&b.library, &cols, with_ref));
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_message = Some(if with_ref { "Copied passage".into() } else { "Copied text".into() });
+            cx.notify();
+        }
+    }
+
+    pub fn remove_parallel_column(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.backend {
+            b.settings.parallel.retain(|p| p != id);
+            if b.settings.parallel.is_empty() {
+                b.settings.parallel_on = false;
+            }
+            b.settings.save(&mut b.study);
+        }
+        self.sync_reader();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    pub fn add_next_parallel_column(&mut self, cx: &mut Context<Self>) {
+        let current = self.active_columns();
+        if let Some(b) = &mut self.backend {
+            let next = b
+                .library
+                .entries()
+                .iter()
+                .find(|e| e.is_local() && !current.contains(&e.meta.id))
+                .map(|e| e.meta.id.clone());
+            if let Some(id) = next {
+                b.settings.parallel.push(id);
+                b.settings.parallel_on = true;
+                b.settings.save(&mut b.study);
+            }
+        }
+        self.sync_reader();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn reader_actions(&self, cx: &mut Context<Self>) -> ReaderActions {
+        let weak_down = cx.entity().downgrade();
+        let weak_drag = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+        let weak_rm = cx.entity().downgrade();
+        let weak_add = cx.entity().downgrade();
+        ReaderActions {
+            on_pointer_down: std::rc::Rc::new(move |vref, ch_off, col, shift, pos, cx| {
+                let _ = weak_down.update(cx, |this, cx| {
+                    this.reader.begin_pointer_selection(vref, ch_off, col, shift, pos);
+                    cx.notify();
+                });
+            }),
+            on_pointer_drag: std::rc::Rc::new(move |vref, ch_off, col, pos, cx| {
+                let _ = weak_drag.update(cx, |this, cx| {
+                    let cols = this.active_columns();
+                    if let Some(b) = &this.backend {
+                        this.reader.update_pointer_drag(vref, ch_off, col, pos, &b.library, &cols);
+                        cx.notify();
+                    }
+                });
+            }),
+            on_pointer_up: std::rc::Rc::new(move |cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.reader.finish_pointer_selection();
+                    cx.notify();
+                });
+            }),
+            on_remove_parallel: std::rc::Rc::new(move |id, cx| {
+                let _ = weak_rm.update(cx, |this, cx| {
+                    this.remove_parallel_column(&id, cx);
+                });
+            }),
+            on_add_parallel: std::rc::Rc::new(move |cx| {
+                let _ = weak_add.update(cx, |this, cx| {
+                    this.add_next_parallel_column(cx);
+                });
+            }),
+        }
+    }
+
     fn render_reader_block(
         &mut self,
         ix: usize,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette();
         let is_dark = self.theme().is_dark();
+        let actions = self.reader_actions(cx);
         let Some(b) = &self.backend else {
             return div().into_any_element();
         };
-        self.reader.render_item(ix, &b.library, &b.study, &b.settings.typo, p, is_dark, b.settings.flash_jumps)
+        self.reader.render_item(
+            ix,
+            &b.library,
+            &b.study,
+            &b.settings.typo,
+            p,
+            is_dark,
+            b.settings.flash_jumps,
+            Some(&actions),
+        )
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -721,6 +846,31 @@ impl Render for BibleAppShell {
             .on_action(cx.listener(Self::on_nav_forward))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_check_updates))
+            .on_action(cx.listener(|this, _: &actions::HighlightYellow, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Yellow), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightGreen, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Green), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightBlue, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Blue), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightPink, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Pink), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightPurple, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Purple), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::HighlightOrange, _, cx| {
+                this.apply_highlight(Some(HighlightColor::Orange), cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ClearHighlight, _, cx| {
+                this.apply_highlight(None, cx)
+            }))
+            .on_action(cx.listener(Self::on_toggle_bookmark))
+            .on_action(cx.listener(Self::on_clear_selection))
+            .on_action(cx.listener(|this, _: &actions::CopySelected, _, cx| this.on_copy_selected(true, cx)))
+            .on_action(cx.listener(|this, _: &actions::CopySelectedText, _, cx| this.on_copy_selected(false, cx)))
             .on_action(cx.listener(|this, _: &actions::OpenReader, _, cx| this.on_open_page(Page::Reader, cx)))
             .on_action(cx.listener(|this, _: &actions::OpenTranslations, _, cx| {
                 this.on_open_page(Page::Translations, cx)
@@ -942,6 +1092,12 @@ mod tests {
         });
         assert_eq!(book_name, "Psalms");
         assert_eq!(ch, 23);
+
+        // Removing the last parallel column exits parallel mode cleanly.
+        shell.update(&mut vcx, |this, cx| {
+            this.remove_parallel_column("web", cx);
+        });
+        assert!(!shell.read_with(&vcx, |s, _| s.parallel_on()));
     }
 
     #[test]

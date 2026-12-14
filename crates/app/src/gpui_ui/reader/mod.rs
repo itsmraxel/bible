@@ -2,19 +2,22 @@
 //!
 //! Virtualizes all 1,189 chapters at paragraph/line granularity so scrolling stays at 120 FPS
 //! even through huge chapters like Psalm 119, reflows cleanly on window resize via Taffy Flexbox,
-//! overlays GPU-native top/bottom `linear_gradient` fade masks, and re-anchors smoothly when
-//! online chapters finish loading.
+//! overlays GPU-native top/bottom `linear_gradient` fade masks, supports aligned parallel columns,
+//! click / shift-click / drag word selection (`TextLayout`) without relayout, persisted study
+//! highlights, search-match highlights, and bookmark/note margin indicators.
 
 pub mod blocks;
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use bible_core::books::{ChapterIdx, VerseRef};
-use bible_core::library::Library;
-use bible_core::study::{StudyStore, TextSpan};
+use bible_core::library::{Chapter, Library};
+use bible_core::search::Query as SearchQuery;
+use bible_core::study::{HighlightColor, StudyStore, TextSpan};
 use gpui::{
-    AnyElement, Context, FontWeight, ListAlignment, ListOffset, ListState, SharedString,
-    StyledText, Window, div, list, prelude::*, px,
+    AnyElement, App, Context, FontWeight, ListAlignment, ListOffset, ListState, MouseButton,
+    Pixels, Point, SharedString, StyledText, TextLayout, Window, div, list, prelude::*, px,
 };
 
 use crate::gpui_ui::primitives::{Badge, FadeMask};
@@ -78,9 +81,37 @@ impl ReaderSelection {
         }
     }
 
+    pub fn column(&self) -> usize {
+        match *self {
+            ReaderSelection::Text { column, .. } => column,
+            _ => 0,
+        }
+    }
+
     pub fn contains_verse(&self, vref: VerseRef) -> bool {
         self.verse_range().is_some_and(|(lo, hi)| vref >= lo && vref <= hi)
     }
+}
+
+/// Active pointer-drag anchor tracked while dragging across words in a chapter.
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    anchor_verse: VerseRef,
+    anchor_char: usize,
+    column: usize,
+    start_pos: Point<Pixels>,
+    shift: bool,
+    moved: bool,
+}
+
+/// Callbacks emitted by interactive elements inside a virtualized reader block.
+#[derive(Clone)]
+pub struct ReaderActions {
+    pub on_pointer_down: Rc<dyn Fn(VerseRef, usize, usize, bool, Point<Pixels>, &mut App)>,
+    pub on_pointer_drag: Rc<dyn Fn(VerseRef, usize, usize, Point<Pixels>, &mut App)>,
+    pub on_pointer_up: Rc<dyn Fn(&mut App)>,
+    pub on_remove_parallel: Rc<dyn Fn(String, &mut App)>,
+    pub on_add_parallel: Rc<dyn Fn(&mut App)>,
 }
 
 /// State owned by the root shell to drive the virtualized GPUI Reader.
@@ -89,7 +120,9 @@ pub struct ReaderState {
     pub index: BibleIndex,
     pub selection: ReaderSelection,
     pub search_query: Option<String>,
+    pub whole_words: bool,
     pub jump_flash: Option<(VerseRef, Instant)>,
+    drag: Option<DragState>,
     online_gen_seen: u64,
     initialized: bool,
 }
@@ -110,7 +143,9 @@ impl ReaderState {
             index,
             selection: ReaderSelection::None,
             search_query: None,
+            whole_words: false,
             jump_flash: None,
+            drag: None,
             online_gen_seen: 0,
             initialized: false,
         }
@@ -163,7 +198,6 @@ impl ReaderState {
 
     /// Scrolls the reader vertically by `delta_px` (positive = scroll down, negative = scroll up).
     pub fn scroll_by(&self, delta_px: f32) {
-        // GPUI's `ListState::scroll_by` takes positive pixels to move content down (scroll up).
         self.list_state.scroll_by(px(-delta_px));
     }
 
@@ -187,6 +221,216 @@ impl ReaderState {
     /// Triggers a short jump highlight flash on `vref`.
     pub fn trigger_flash(&mut self, vref: VerseRef) {
         self.jump_flash = Some((vref, Instant::now()));
+    }
+
+    // --- Interactive selection & highlight operations (no chapter relayout!) ---
+
+    pub fn begin_pointer_selection(
+        &mut self,
+        vref: VerseRef,
+        char_offset: usize,
+        column: usize,
+        shift: bool,
+        pos: Point<Pixels>,
+    ) {
+        if shift {
+            self.select_verse_click(vref, true);
+            self.drag = None;
+            return;
+        }
+        self.drag = Some(DragState {
+            anchor_verse: vref,
+            anchor_char: char_offset,
+            column,
+            start_pos: pos,
+            shift,
+            moved: false,
+        });
+    }
+
+    pub fn update_pointer_drag(
+        &mut self,
+        vref: VerseRef,
+        char_offset: usize,
+        column: usize,
+        pos: Point<Pixels>,
+        library: &Library,
+        columns: &[String],
+    ) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        // Word drag stays within the originating chapter and parallel column.
+        if drag.column != column || drag.anchor_verse.chapter_idx() != vref.chapter_idx() {
+            return;
+        }
+        let dx = (pos.x - drag.start_pos.x).as_f32().abs();
+        let dy = (pos.y - drag.start_pos.y).as_f32().abs();
+        if !drag.moved && dx < 4.0 && dy < 4.0 && (vref == drag.anchor_verse && char_offset == drag.anchor_char) {
+            return;
+        }
+        drag.moved = true;
+
+        let col_id = columns.get(column).or_else(|| columns.first()).map(String::as_str).unwrap_or("");
+        let (a_v, a_c, h_v, h_c) = if (vref, char_offset) < (drag.anchor_verse, drag.anchor_char) {
+            (vref, char_offset, drag.anchor_verse, drag.anchor_char)
+        } else {
+            (drag.anchor_verse, drag.anchor_char, vref, char_offset)
+        };
+        let a_start = verse_text_in(library, col_id, a_v)
+            .map(|t| word_start_char(&t, a_c))
+            .unwrap_or(a_c);
+        let h_end = verse_text_in(library, col_id, h_v)
+            .map(|t| word_end_char(&t, h_c))
+            .unwrap_or(h_c);
+
+        if (vref, char_offset) < (drag.anchor_verse, drag.anchor_char) {
+            self.selection = ReaderSelection::Text {
+                anchor_verse: h_v,
+                anchor_char: h_end,
+                head_verse: a_v,
+                head_char: a_start,
+                column,
+            };
+        } else {
+            self.selection = ReaderSelection::Text {
+                anchor_verse: a_v,
+                anchor_char: a_start,
+                head_verse: h_v,
+                head_char: h_end,
+                column,
+            };
+        }
+    }
+
+    pub fn finish_pointer_selection(&mut self) {
+        if let Some(drag) = self.drag.take()
+            && !drag.moved
+        {
+            self.select_verse_click(drag.anchor_verse, drag.shift);
+        }
+    }
+
+    /// Whole-verse click or shift-click range extension.
+    pub fn select_verse_click(&mut self, vref: VerseRef, shift: bool) {
+        if shift {
+            let anchor = match self.selection {
+                ReaderSelection::Verses { anchor, .. } => anchor,
+                ReaderSelection::Text { anchor_verse, .. } => anchor_verse,
+                ReaderSelection::None => vref,
+            };
+            self.selection = ReaderSelection::Verses { anchor, head: vref };
+        } else if self.selection == (ReaderSelection::Verses { anchor: vref, head: vref }) {
+            self.selection = ReaderSelection::None;
+        } else {
+            self.selection = ReaderSelection::Verses { anchor: vref, head: vref };
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = ReaderSelection::None;
+        self.drag = None;
+    }
+
+    /// Persists a highlight (or clears it when `color` is `None`) for the active selection.
+    /// Supports both whole-verse selections and sub-verse word-drag `TextSpan`s.
+    pub fn apply_highlight(
+        &self,
+        color: Option<HighlightColor>,
+        study: &mut StudyStore,
+        library: &Library,
+        columns: &[String],
+    ) -> bool {
+        match &self.selection {
+            ReaderSelection::None => false,
+            ReaderSelection::Verses { .. } => {
+                let Some((lo, hi)) = self.selection.verse_range() else { return false };
+                let span = TextSpan::verses(lo, hi);
+                let col_id = columns.first().map(String::as_str).unwrap_or("");
+                let _ = study.highlight_span(&span, color, |v| verse_text_in(library, col_id, v));
+                true
+            }
+            ReaderSelection::Text { column, .. } => {
+                let Some(span) = self.selection.text_span() else { return false };
+                let col_id = columns.get(*column).or_else(|| columns.first()).map(String::as_str).unwrap_or("");
+                let _ = study.highlight_span(&span, color, |v| verse_text_in(library, col_id, v));
+                true
+            }
+        }
+    }
+
+    /// Toggles bookmarks on the selected verse(s), returning whether the primary verse is now bookmarked.
+    pub fn toggle_bookmark(&self, study: &mut StudyStore) -> Option<bool> {
+        let (lo, hi) = self.selection.verse_range()?;
+        let primary_on = study.toggle_bookmark(lo).ok()?;
+        let span = TextSpan::verses(lo, hi);
+        for v in span.refs().into_iter().skip(1) {
+            let _ = if primary_on {
+                study.set_bookmark(v, None)
+            } else {
+                study.toggle_bookmark(v).map(|_| ())
+            };
+        }
+        Some(primary_on)
+    }
+
+    /// Formats the active selection for copying to the clipboard.
+    pub fn selected_copy_text(
+        &self,
+        library: &Library,
+        columns: &[String],
+        with_reference: bool,
+    ) -> Option<String> {
+        let col_id = columns.get(self.selection.column()).or_else(|| columns.first()).map(String::as_str)?;
+        let abbrev = library.get(col_id).map(|e| e.meta.abbrev.clone()).unwrap_or_else(|| col_id.to_uppercase());
+        match &self.selection {
+            ReaderSelection::None => None,
+            ReaderSelection::Verses { .. } => {
+                let (lo, hi) = self.selection.verse_range()?;
+                let span = TextSpan::verses(lo, hi);
+                let parts: Vec<String> = span.refs().into_iter().filter_map(|v| verse_text_in(library, col_id, v)).collect();
+                if parts.is_empty() {
+                    return None;
+                }
+                let body = parts.join(" ");
+                if with_reference {
+                    let ref_label = if lo == hi {
+                        format!("{lo}")
+                    } else if lo.chapter_idx() == hi.chapter_idx() {
+                        format!("{} {}:{}–{}", lo.book.name(), lo.chapter, lo.verse, hi.verse)
+                    } else {
+                        format!("{lo}–{hi}")
+                    };
+                    Some(format!("{body} — {ref_label} ({abbrev})"))
+                } else {
+                    Some(body)
+                }
+            }
+            ReaderSelection::Text { .. } => {
+                let span = self.selection.text_span()?;
+                let mut parts = Vec::new();
+                for v in span.refs() {
+                    if let Some(txt) = verse_text_in(library, col_id, v) {
+                        let range = span.range_of(v);
+                        let chars: Vec<char> = txt.chars().collect();
+                        let s = range.start.min(chars.len());
+                        let e = range.end.min(chars.len());
+                        if s < e {
+                            parts.push(chars[s..e].iter().collect::<String>());
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    return None;
+                }
+                let body = parts.join(" ");
+                if with_reference {
+                    Some(format!("{body} — {} ({abbrev})", span.first))
+                } else {
+                    Some(body)
+                }
+            }
+        }
     }
 
     /// Renders the complete virtualized reader viewport with GPU-native top/bottom fade masks.
@@ -226,13 +470,13 @@ impl ReaderState {
         palette: &'static Palette,
         is_dark: bool,
         flash_enabled: bool,
+        actions: Option<&ReaderActions>,
     ) -> AnyElement {
         let Some((ch, local_ix)) = self.index.locate(ix) else {
             return div().into_any_element();
         };
         let (chapter_blocks, splice) = self.index.chapter_blocks(library, ch);
         if let Some((old_range, new_count)) = splice {
-            // Online chapter resolved mid-scroll: splice cleanly for next layout pass.
             self.list_state.splice(old_range, new_count);
         }
         let Some(block) = chapter_blocks.blocks.get(local_ix) else {
@@ -264,6 +508,13 @@ impl ReaderState {
         } else {
             None
         };
+
+        let search = self
+            .search_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| SearchQuery::parse(q, self.whole_words));
 
         let inner: AnyElement = match block {
             ReaderBlock::BookTitle { title, subtitle, .. } => div()
@@ -369,29 +620,39 @@ impl ReaderState {
                 .child(title.clone())
                 .into_any_element(),
 
-            ReaderBlock::Prose { text: body, runs, verses, indent_first_line, centered, list_level, .. } => {
-                let overlays = self.collect_overlays(body, verses, 0, study, palette, flash_alpha);
+            ReaderBlock::Prose { text: body, runs, verses, centered, list_level, .. } => {
+                let overlays = self.collect_overlays(body, verses, 0, study, palette, flash_alpha, search.as_ref());
                 let styled = render_styled_text(body.clone(), runs, &overlays, palette, typo.red_letters);
+                let layout = styled.layout().clone();
                 let left_pad = if *list_level > 0 {
                     reading::POETRY_INDENT * scale * (*list_level as f32)
                 } else {
                     0.0
                 };
-                let mut el = div()
-                    .w_full()
-                    .pb(px(reading::PARAGRAPH_GAP * scale))
+                let (has_bm, has_note) = margin_markers(verses, study);
+                let mut text_box = div()
+                    .flex_1()
+                    .min_w_0()
                     .pl(px(left_pad))
                     .font_family(theme::READING_FONT)
                     .text_size(px(body_size))
                     .line_height(px(body_lh))
                     .text_color(palette.ink);
                 if *centered {
-                    el = el.text_center();
-                } else if *indent_first_line && !verses.is_empty() {
-                    // Subtle paragraph rhythm; leading indent handled cleanly via Flexbox padding
-                    // on list items while keeping wrap margins crisp.
+                    text_box = text_box.text_center();
                 }
-                el.child(styled).into_any_element()
+                text_box = attach_text_selection(text_box, body.clone(), verses.clone(), 0, layout, actions);
+
+                div()
+                    .w_full()
+                    .pb(px(reading::PARAGRAPH_GAP * scale))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(space::S2))
+                    .child(render_margin_indicators(has_bm, has_note, palette))
+                    .child(text_box.child(styled))
+                    .into_any_element()
             }
 
             ReaderBlock::PoetryLine {
@@ -403,30 +664,59 @@ impl ReaderState {
                 stanza_break_before,
                 ..
             } => {
-                let overlays = self.collect_overlays(body, verses, 0, study, palette, flash_alpha);
+                let overlays = self.collect_overlays(body, verses, 0, study, palette, flash_alpha, search.as_ref());
                 let styled = render_styled_text(body.clone(), runs, &overlays, palette, typo.red_letters);
+                let layout = styled.layout().clone();
                 let indent = reading::POETRY_INDENT * scale * (*level as f32).min(4.0);
-                let mut el = div()
-                    .w_full()
+                let (has_bm, has_note) = margin_markers(verses, study);
+                let mut text_box = div()
+                    .flex_1()
+                    .min_w_0()
                     .pl(px(indent))
-                    .pb(px(2.0 * scale))
                     .font_family(theme::READING_FONT)
                     .text_size(px(body_size))
                     .line_height(px(body_lh))
                     .text_color(palette.ink);
-                if *stanza_break_before {
-                    el = el.pt(px(reading::STANZA_GAP * scale));
-                }
                 if *right_aligned {
-                    el = el.text_right();
+                    text_box = text_box.text_right();
                 }
-                el.child(styled).into_any_element()
+                text_box = attach_text_selection(text_box, body.clone(), verses.clone(), 0, layout, actions);
+
+                let mut row = div()
+                    .w_full()
+                    .pb(px(2.0 * scale))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(space::S2));
+                if *stanza_break_before {
+                    row = row.pt(px(reading::STANZA_GAP * scale));
+                }
+                row.child(render_margin_indicators(has_bm, has_note, palette))
+                    .child(text_box.child(styled))
+                    .into_any_element()
             }
 
             ReaderBlock::VerseLine { number_label, text: body, runs, verses, .. } => {
-                let overlays = self.collect_overlays(body, verses, 0, study, palette, flash_alpha);
+                let overlays = self.collect_overlays(body, verses, 0, study, palette, flash_alpha, search.as_ref());
                 let styled = render_styled_text(body.clone(), runs, &overlays, palette, typo.red_letters);
+                let layout = styled.layout().clone();
                 let gutter = reading::VERSE_PER_LINE_GUTTER * scale;
+                let (has_bm, has_note) = margin_markers(verses, study);
+                let text_box = attach_text_selection(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(theme::READING_FONT)
+                        .text_size(px(body_size))
+                        .line_height(px(body_lh))
+                        .text_color(palette.ink),
+                    body.clone(),
+                    verses.clone(),
+                    0,
+                    layout,
+                    actions,
+                );
                 div()
                     .w_full()
                     .pb(px(space::S2 * scale))
@@ -434,6 +724,7 @@ impl ReaderState {
                     .flex_row()
                     .items_start()
                     .gap(px(space::S2))
+                    .child(render_margin_indicators(has_bm, has_note, palette))
                     .child(
                         div()
                             .w(px(gutter))
@@ -446,46 +737,80 @@ impl ReaderState {
                             .text_color(palette.verse)
                             .child(number_label.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(theme::READING_FONT)
-                            .text_size(px(body_size))
-                            .line_height(px(body_lh))
-                            .text_color(palette.ink)
-                            .child(styled),
-                    )
+                    .child(text_box.child(styled))
                     .into_any_element()
             }
 
-            ReaderBlock::ParallelHeader { columns, .. } => div()
-                .w_full()
-                .pb(px(space::S3))
-                .mb(px(space::S2))
-                .border_b_1()
-                .border_color(palette.separator)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(space::S6))
-                .child(div().w(px(32.0)).flex_shrink_0())
-                .children(columns.iter().map(|(_, abbrev)| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .child(Badge::accent(abbrev.clone(), palette))
-                }))
-                .into_any_element(),
+            ReaderBlock::ParallelHeader { columns, .. } => {
+                let actions_add = actions.cloned();
+                div()
+                    .w_full()
+                    .pb(px(space::S3))
+                    .mb(px(space::S2))
+                    .border_b_1()
+                    .border_color(palette.separator)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(space::S6))
+                    .child(div().w(px(32.0)).flex_shrink_0())
+                    .children(columns.iter().enumerate().map(|(col_ix, (id, abbrev))| {
+                        let remove_cb = actions.cloned();
+                        let col_id = id.clone();
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(Badge::accent(abbrev.clone(), palette))
+                            .when(col_ix > 0, |this| {
+                                this.child(
+                                    div()
+                                        .id(SharedString::from(format!("rm-col-{col_ix}-{col_id}")))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(radius::XS))
+                                        .cursor_pointer()
+                                        .font_family(theme::UI_FONT)
+                                        .text_size(px(text::CAPTION.size))
+                                        .text_color(palette.ink_3)
+                                        .hover(|s| s.bg(palette.hover_wash(is_dark)).text_color(palette.ink))
+                                        .when_some(remove_cb, |el, acts| {
+                                            el.on_click(move |_, _, cx| {
+                                                (acts.on_remove_parallel)(col_id.clone(), cx);
+                                            })
+                                        })
+                                        .child("×"),
+                                )
+                            })
+                    }))
+                    .when_some(actions_add, |this, acts| {
+                        this.child(
+                            div()
+                                .id("add-parallel-col")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(radius::XS))
+                                .cursor_pointer()
+                                .font_family(theme::UI_FONT)
+                                .text_size(px(text::CAPTION.size))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.accent)
+                                .hover(|s| s.bg(palette.accent_soft))
+                                .on_click(move |_, _, cx| (acts.on_add_parallel)(cx))
+                                .child("+"),
+                        )
+                    })
+                    .into_any_element()
+            }
 
             ReaderBlock::ParallelRow { verse_number, cells, .. } => {
                 let row_selected = cells
                     .first()
                     .and_then(|c| c.verse)
-                    .is_some_and(|v| self.selection.contains_verse(v));
+                    .is_some_and(|v| matches!(self.selection, ReaderSelection::Verses { .. }) && self.selection.contains_verse(v));
                 div()
                     .w_full()
                     .py(px(space::S2))
@@ -509,7 +834,17 @@ impl ReaderState {
                             .child(verse_number.to_string()),
                     )
                     .children(cells.iter().map(|cell| {
-                        self.render_parallel_cell(cell, study, typo, palette, body_size, body_lh, flash_alpha)
+                        self.render_parallel_cell(
+                            cell,
+                            study,
+                            typo,
+                            palette,
+                            body_size,
+                            body_lh,
+                            flash_alpha,
+                            search.as_ref(),
+                            actions,
+                        )
                     }))
                     .into_any_element()
             }
@@ -527,18 +862,11 @@ impl ReaderState {
             ReaderBlock::ChapterSpacer { .. } => div().w_full().h(px(80.0)).into_any_element(),
         };
 
-        let _ = is_dark;
         div()
             .w_full()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(max_width))
-                    .px(px(space::S8))
-                    .child(inner),
-            )
+            .child(div().w_full().max_w(px(max_width)).px(px(space::S8)).child(inner))
             .into_any_element()
     }
 
@@ -552,19 +880,31 @@ impl ReaderState {
         body_size: f32,
         body_lh: f32,
         flash_alpha: Option<(VerseRef, f32)>,
+        search: Option<&SearchQuery>,
+        actions: Option<&ReaderActions>,
     ) -> impl IntoElement {
-        let overlays = self.collect_overlays(&cell.text, &cell.verses, cell.column, study, palette, flash_alpha);
+        let overlays =
+            self.collect_overlays(&cell.text, &cell.verses, cell.column, study, palette, flash_alpha, search);
         let styled = render_styled_text(cell.text.clone(), &cell.runs, &overlays, palette, typo.red_letters);
-        div()
-            .flex_1()
-            .min_w_0()
-            .font_family(theme::READING_FONT)
-            .text_size(px(body_size))
-            .line_height(px(body_lh))
-            .text_color(palette.ink)
-            .child(styled)
+        let layout = styled.layout().clone();
+        let box_el = attach_text_selection(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(theme::READING_FONT)
+                .text_size(px(body_size))
+                .line_height(px(body_lh))
+                .text_color(palette.ink),
+            cell.text.clone(),
+            cell.verses.clone(),
+            cell.column,
+            layout,
+            actions,
+        );
+        box_el.child(styled)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_overlays(
         &self,
         text: &str,
@@ -573,6 +913,7 @@ impl ReaderState {
         study: &StudyStore,
         palette: &Palette,
         flash_alpha: Option<(VerseRef, f32)>,
+        search: Option<&SearchQuery>,
     ) -> Vec<OverlaySpan> {
         let mut overlays = Vec::new();
         if verses.is_empty() {
@@ -595,7 +936,25 @@ impl ReaderState {
             }
         }
 
-        // 2. Active selection wash (whole verses or sub-verse word drag).
+        // 2. Search-match highlights.
+        if let Some(query) = search
+            && !query.is_empty()
+        {
+            for span in verses {
+                if let Some(slice) = text.get(span.bytes.clone()) {
+                    for hit in query.match_ranges(slice) {
+                        overlays.push(OverlaySpan {
+                            start: span.bytes.start + hit.start,
+                            end: span.bytes.start + hit.end,
+                            bg: Some(palette.accent_soft),
+                            underline: Some(palette.accent),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Active selection wash (whole verses or sub-verse word drag).
         match &self.selection {
             ReaderSelection::None => {}
             ReaderSelection::Verses { .. } => {
@@ -641,7 +1000,7 @@ impl ReaderState {
             ReaderSelection::Text { .. } => {}
         }
 
-        // 3. Jump flash wash.
+        // 4. Jump flash wash.
         if let Some((flash_vref, alpha)) = flash_alpha {
             for span in verses {
                 if span.verse == flash_vref {
@@ -665,6 +1024,123 @@ impl Default for ReaderState {
     }
 }
 
+fn attach_text_selection(
+    mut el: gpui::Div,
+    body: SharedString,
+    verses: Vec<VerseByteSpan>,
+    column: usize,
+    layout: TextLayout,
+    actions: Option<&ReaderActions>,
+) -> gpui::Div {
+    let Some(acts) = actions else {
+        return el;
+    };
+    if verses.is_empty() {
+        return el;
+    }
+
+    let down_body = body.clone();
+    let down_verses = verses.clone();
+    let down_layout = layout.clone();
+    let down_cb = acts.on_pointer_down.clone();
+    el = el.on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+        let byte_ix = match down_layout.index_for_position(event.position) {
+            Ok(i) | Err(i) => i,
+        };
+        if let Some((vref, ch_off)) = ReaderBlock::text_pos_at_byte(down_body.as_ref(), &down_verses, byte_ix) {
+            down_cb(vref, ch_off, column, event.modifiers.shift, event.position, cx);
+        }
+    });
+
+    let move_body = body;
+    let move_verses = verses;
+    let move_layout = layout;
+    let move_cb = acts.on_pointer_drag.clone();
+    el = el.on_mouse_move(move |event, _window, cx| {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let byte_ix = match move_layout.index_for_position(event.position) {
+            Ok(i) | Err(i) => i,
+        };
+        if let Some((vref, ch_off)) = ReaderBlock::text_pos_at_byte(move_body.as_ref(), &move_verses, byte_ix) {
+            move_cb(vref, ch_off, column, event.position, cx);
+        }
+    });
+
+    let up_cb = acts.on_pointer_up.clone();
+    el.on_mouse_up(MouseButton::Left, move |_, _, cx| up_cb(cx))
+}
+
+fn margin_markers(verses: &[VerseByteSpan], study: &StudyStore) -> (bool, bool) {
+    let mut bookmarked = false;
+    let mut noted = false;
+    for span in verses {
+        if !bookmarked && study.is_bookmarked(span.verse) {
+            bookmarked = true;
+        }
+        if !noted && study.note(span.verse).is_some() {
+            noted = true;
+        }
+        if bookmarked && noted {
+            break;
+        }
+    }
+    (bookmarked, noted)
+}
+
+fn render_margin_indicators(bookmarked: bool, noted: bool, p: &Palette) -> impl IntoElement {
+    div()
+        .w(px(14.0))
+        .flex_shrink_0()
+        .pt(px(8.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(4.0))
+        .when(bookmarked, |this| {
+            this.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.accent))
+        })
+        .when(noted, |this| {
+            this.child(div().w(px(6.0)).h(px(6.0)).rounded(px(2.0)).bg(p.ink_3))
+        })
+}
+
+fn verse_text_in(library: &Library, translation_id: &str, vref: VerseRef) -> Option<String> {
+    match library.chapter(translation_id, vref.chapter_idx()) {
+        Chapter::Ready(t) => t.find(vref).map(|v| v.text.to_string()),
+        _ => None,
+    }
+}
+
+fn word_start_char(text: &str, ch_idx: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return 0;
+    }
+    let mut i = ch_idx.min(chars.len().saturating_sub(1));
+    while i > 0 && is_word_char(chars[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+fn word_end_char(text: &str, ch_idx: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return 0;
+    }
+    let mut i = ch_idx.min(chars.len());
+    while i < chars.len() && is_word_char(chars[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '-'
+}
+
 fn render_styled_text(
     text: SharedString,
     base_runs: &[BaseRun],
@@ -681,7 +1157,7 @@ mod tests {
     use std::sync::Arc;
 
     use bible_core::books::BookId;
-    use gpui::{Render, TestAppContext, VisualTestContext};
+    use gpui::{Render, TestAppContext, VisualTestContext, point};
 
     use super::*;
     use crate::reader::layout::Mode;
@@ -701,7 +1177,16 @@ mod tests {
                 p,
                 |this, ix, _w, _cx| {
                     let p = theme::active_palette(this.theme);
-                    this.reader.render_item(ix, &this.library, &this.study, &this.typo, p, this.theme.is_dark(), true)
+                    this.reader.render_item(
+                        ix,
+                        &this.library,
+                        &this.study,
+                        &this.typo,
+                        p,
+                        this.theme.is_dark(),
+                        true,
+                        None,
+                    )
                 },
                 cx,
             ))
@@ -753,11 +1238,9 @@ mod tests {
         vcx.run_until_parked();
         let harness = window.root(&mut vcx).unwrap();
 
-        // Confirm anchored at Psalm 119.
         let anchored = harness.update(&mut vcx, |h, _| h.reader.visible_anchor(&h.library));
         assert_eq!(anchored.map(|(c, _)| c), Some(ps119));
 
-        // Switch to Verse-per-Line mode and verify re-anchor keeps Psalm 119.
         harness.update(&mut vcx, |h, cx| {
             h.typo.mode = Mode::VersePerLine;
             h.reader.sync(&h.library, &cols, &h.typo, 0, ps119, 105);
@@ -767,7 +1250,6 @@ mod tests {
         let anchored_vpl = harness.update(&mut vcx, |h, _| h.reader.visible_anchor(&h.library));
         assert_eq!(anchored_vpl.map(|(c, _)| c), Some(ps119));
 
-        // Jump to Revelation 22:21 (last chapter of 1,189).
         harness.update(&mut vcx, |h, cx| {
             h.reader.jump_to(&h.library, ChapterIdx::LAST, 21, false);
             cx.notify();
@@ -775,5 +1257,67 @@ mod tests {
         vcx.run_until_parked();
         let anchored_last = harness.update(&mut vcx, |h, _| h.reader.visible_anchor(&h.library));
         assert_eq!(anchored_last.map(|(c, _)| c), Some(ChapterIdx::LAST));
+    }
+
+    #[gpui::test]
+    async fn word_drag_shift_click_highlights_bookmarks_and_parallel_columns(cx: &mut TestAppContext) {
+        let dir = temp_dir("m22");
+        let library = Library::open(&dir, Arc::new(|| {}));
+        let mut study = StudyStore::open(&dir.join("study.sqlite")).unwrap();
+        let cols = vec!["kjv".to_string(), "web".to_string()];
+        let typo = Typography::default();
+        let john3 = ChapterIdx::new(BookId(42), 3).unwrap();
+        let v16 = VerseRef::new(BookId(42), 3, 16);
+        let v17 = VerseRef::new(BookId(42), 3, 17);
+
+        let mut reader = ReaderState::new();
+        reader.sync(&library, &cols, &typo, 0, john3, 16);
+
+        // 1. Click verse 16, then shift-click verse 17 -> range 16..=17.
+        reader.select_verse_click(v16, false);
+        assert_eq!(reader.selection.verse_range(), Some((v16, v16)));
+        reader.select_verse_click(v17, true);
+        assert_eq!(reader.selection.verse_range(), Some((v16, v17)));
+
+        // Highlight whole verse range yellow, verify persistence in StudyStore.
+        assert!(reader.apply_highlight(Some(HighlightColor::Yellow), &mut study, &library, &cols));
+        assert_eq!(study.highlight(v16), Some(HighlightColor::Yellow));
+        assert_eq!(study.highlight(v17), Some(HighlightColor::Yellow));
+
+        // 2. Drag across words inside verse 16 -> sub-verse TextSpan highlight (Blue).
+        reader.begin_pointer_selection(v16, 4, 0, false, point(px(10.0), px(10.0)));
+        reader.update_pointer_drag(v16, 12, 0, point(px(80.0), px(10.0)), &library, &cols);
+        reader.finish_pointer_selection();
+        let span = reader.selection.text_span().expect("word drag creates TextSpan");
+        assert_eq!(span.first, v16);
+        assert!(span.end > span.start);
+        assert!(reader.apply_highlight(Some(HighlightColor::Blue), &mut study, &library, &cols));
+        assert!(study.highlight_parts(v16).iter().any(|h| h.color == HighlightColor::Blue));
+
+        // 3. Toggle bookmark on selected verse.
+        assert_eq!(reader.toggle_bookmark(&mut study), Some(true));
+        assert!(study.is_bookmarked(v16));
+
+        // 4. Parallel columns render cleanly in TestAppContext window.
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|_| ReaderTestHarness {
+                        library,
+                        study,
+                        typo,
+                        theme: theme::Theme::Sepia,
+                        reader,
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let harness = window.root(&mut vcx).unwrap();
+        let total = harness.read_with(&vcx, |h, _| h.reader.index.total_items());
+        assert!(total > 31_000, "parallel mode should align every verse row across 1,189 chapters, got {total}");
     }
 }
