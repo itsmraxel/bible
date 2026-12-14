@@ -69,14 +69,15 @@ fn macos_audio_tap() {
     println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
-/// The Windows executable's icon, version information and manifest, from `packaging/windows`.
+/// The Windows executable's icon and version information, from `packaging/windows`.
+/// (`gpui_platform` already embeds GPUI's `RT_MANIFEST` resource with PerMonitorV2 DPI
+/// awareness, `asInvoker`, Windows 10/11 compatibility, and Common Controls v6.)
 fn windows_resources() {
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest_dir.join("../..");
     let packaging = root.join("packaging/windows");
-    let (icon, manifest, license) =
-        (packaging.join("bible-rs.ico"), packaging.join("bible-rs.exe.manifest"), root.join("LICENSE"));
-    for f in [&icon, &manifest, &license] {
+    let (icon, license) = (packaging.join("bible-rs.ico"), root.join("LICENSE"));
+    for f in [&icon, &license] {
         println!("cargo:rerun-if-changed={}", f.display());
     }
     let copyright = std::fs::read_to_string(&license)
@@ -93,7 +94,6 @@ fn windows_resources() {
     let path = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
     let rc = format!(
         r#"1 ICON "{icon}"
-1 24 "{manifest}"
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
 PRODUCTVERSION {major},{minor},{patch},0
@@ -124,7 +124,6 @@ BEGIN
 END
 "#,
         icon = path(&icon),
-        manifest = path(&manifest),
         copyright = copyright.replace('"', "'"),
     );
     let rc_file = std::path::Path::new(&env("OUT_DIR")).join("bible-rs.rc");
