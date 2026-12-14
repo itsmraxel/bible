@@ -1,0 +1,23 @@
+README.md
+  s_4e0e4590b813a5::t_0e658f6e5cd443 311
+crates/app/src/gpui_ui/shell.rs
+  s_4e0e4590b813a5::t_09fae7cb469904 1950-1952,1956-1965,2142-2146
+scripts/bench-startup.sh
+  s_4e0e4590b813a5::t_84523183d5c513 42-43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a2304eeda99a82df3bbe80378a8d2324461e3a85",
+  "prompts": {},
+  "sessions": {
+    "s_4e0e4590b813a5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2752a-e743-7993-8e3b-27ce25fab00a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
