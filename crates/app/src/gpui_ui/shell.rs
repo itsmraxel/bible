@@ -9,11 +9,12 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use bible_core::books::{BookId, CHAPTER_COUNT, ChapterIdx};
-use bible_core::library::{Chapter, Library};
+use bible_core::library::Library;
 use bible_core::study::StudyStore;
 use gpui::{
-    App, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, Platform,
-    Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+    AnyElement, App, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement,
+    Platform, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*,
+    px, size,
 };
 
 use crate::app::{History, Init, Settings};
@@ -22,7 +23,8 @@ use crate::reader::layout::Mode;
 use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
-use super::primitives::{Badge, Button, ButtonKind, ButtonSize, Capsule, Divider, FadeMask};
+use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
+use super::reader::ReaderState;
 use super::text_input::{self, TextInput, TextInputEvent};
 use super::theme::{self, Palette, radius, space, text, titlebar};
 
@@ -90,6 +92,7 @@ pub struct BibleAppShell {
     active_verse: u8,
     active_page: Page,
     sidebar_open: bool,
+    reader: ReaderState,
     search_input: Entity<TextInput>,
     online_gen: Arc<AtomicU64>,
     status_message: Option<String>,
@@ -113,12 +116,19 @@ impl BibleAppShell {
             active_verse: 1,
             active_page: Page::Reader,
             sidebar_open: false,
+            reader: ReaderState::new(),
             search_input,
             online_gen,
             status_message: None,
             init_elapsed_ms: None,
             _subscriptions: vec![sub],
         };
+        let shell_weak = cx.entity().downgrade();
+        shell.reader.list_state.set_scroll_handler(move |_ev, _window, cx| {
+            let _ = shell_weak.update(cx, |this, cx| {
+                this.sync_scroll_position(cx);
+            });
+        });
         if let Some(init) = init {
             shell.apply_init(init, cx);
         }
@@ -139,10 +149,47 @@ impl BibleAppShell {
             library: init.library,
             settings: init.settings,
         });
+        self.sync_reader();
         self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.drain_deep_links(cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn active_columns(&self) -> Vec<String> {
+        let Some(b) = &self.backend else {
+            return vec![bible_core::bundled::DEFAULT_ID.into()];
+        };
+        let mut cols = vec![b.settings.translation.clone()];
+        if b.settings.parallel_on {
+            for id in &b.settings.parallel {
+                if !cols.contains(id) && b.library.contains(id) {
+                    cols.push(id.clone());
+                }
+            }
+        }
+        cols
+    }
+
+    fn sync_reader(&mut self) {
+        let cols = self.active_columns();
+        let online_gen = self.online_gen.load(Ordering::Relaxed);
+        let anchor_ch = self.active_chapter;
+        let anchor_v = self.active_verse;
+        if let Some(b) = &self.backend {
+            self.reader.sync(&b.library, &cols, &b.settings.typo, online_gen, anchor_ch, anchor_v);
+        }
+    }
+
+    fn sync_scroll_position(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        if let Some((ch, v)) = self.reader.visible_anchor(&b.library)
+            && (ch != self.active_chapter || v != self.active_verse)
+        {
+            self.active_chapter = ch;
+            self.active_verse = v;
+            cx.notify();
+        }
     }
 
     fn settings(&self) -> Option<&Settings> {
@@ -214,6 +261,9 @@ impl BibleAppShell {
         self.active_chapter = clamped;
         self.active_verse = verse;
         self.active_page = Page::Reader;
+        if let Some(b) = &self.backend {
+            self.reader.jump_to(&b.library, clamped, verse, false);
+        }
         self.save_settings();
         self.sync_menus(cx);
         cx.notify();
@@ -241,6 +291,7 @@ impl BibleAppShell {
         match event {
             WakeEvent::OnlineUpdated => {
                 self.online_gen.fetch_add(1, Ordering::Relaxed);
+                self.sync_reader();
                 cx.notify();
             }
             WakeEvent::DeepLink => {
@@ -323,6 +374,7 @@ impl BibleAppShell {
             b.settings.parallel_on = !b.settings.parallel_on;
             b.settings.save(&mut b.study);
         }
+        self.sync_reader();
         self.sync_menus(cx);
         cx.notify();
     }
@@ -335,6 +387,7 @@ impl BibleAppShell {
             };
             b.settings.save(&mut b.study);
         }
+        self.sync_reader();
         self.sync_menus(cx);
         cx.notify();
     }
@@ -429,23 +482,18 @@ impl BibleAppShell {
         format!("{} {}", self.active_chapter.book().info().name, self.active_chapter.chapter())
     }
 
-    /// Loads a lightweight preview of the current chapter for the M1 shell (replaced by the
-    /// full 1,189-chapter virtualized `ListState` reader in M2).
-    fn preview_verses(&self) -> Vec<(u8, String)> {
+    fn render_reader_block(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let is_dark = self.theme().is_dark();
         let Some(b) = &self.backend else {
-            return Vec::new();
+            return div().into_any_element();
         };
-        let chapter = b.library.chapter(&b.settings.translation, self.active_chapter);
-        match chapter {
-            Chapter::Ready(translation) => {
-                let mut out = Vec::new();
-                for v in translation.verses_in(self.active_chapter).take(12) {
-                    out.push((v.number, v.text.to_string()));
-                }
-                out
-            }
-            _ => Vec::new(),
-        }
+        self.reader.render_item(ix, &b.library, &b.study, &b.settings.typo, p, is_dark, b.settings.flash_jumps)
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -596,13 +644,8 @@ impl BibleAppShell {
             )
     }
 
-    fn render_content(&self) -> impl IntoElement {
+    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let font_size = self.settings().map_or(theme::reading::SIZE_DEFAULT, |s| s.typo.size);
-        let line_height = font_size * self.settings().map_or(theme::reading::LINE_HEIGHT_RATIO, |s| s.typo.line_height);
-        let verses = self.preview_verses();
-        let chapter_title = self.active_chapter_label();
-        let trans_abbrev = self.active_translation_abbrev();
 
         div()
             .relative()
@@ -644,87 +687,7 @@ impl BibleAppShell {
                         ),
                 )
             })
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(theme::reading::MEASURE + space::S8 * 2.0))
-                            .px(px(space::S8))
-                            .py(px(space::S8))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S4))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .font_family(theme::READING_FONT)
-                                            .text_size(px(text::HEADING.size))
-                                            .line_height(px(text::HEADING.line_height))
-                                            .text_color(p.ink)
-                                            .child(chapter_title),
-                                    )
-                                    .child(Badge::accent(trans_abbrev, p)),
-                            )
-                            .when_some(self.status_message.as_ref(), |this, msg| {
-                                this.child(
-                                    div()
-                                        .px(px(space::S3))
-                                        .py(px(space::S2))
-                                        .rounded(px(radius::SM))
-                                        .bg(p.accent_soft)
-                                        .text_color(p.accent)
-                                        .font_family(theme::UI_FONT)
-                                        .text_size(px(text::SMALL.size))
-                                        .child(msg.clone()),
-                                )
-                            })
-                            .children(verses.into_iter().map(|(num, body)| {
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(space::S2))
-                                    .child(
-                                        div()
-                                            .w(px(28.0))
-                                            .flex_shrink_0()
-                                            .text_right()
-                                            .font_family(theme::UI_FONT)
-                                            .text_size(px(theme::verse_number::SIZE))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.verse)
-                                            .pt(px(4.0))
-                                            .child(num.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family(theme::READING_FONT)
-                                            .text_size(px(font_size))
-                                            .line_height(px(line_height))
-                                            .text_color(p.ink)
-                                            .child(body),
-                                    )
-                            })),
-                    )
-                    // GPU-native top and bottom linear-gradient fade masks.
-                    .child(FadeMask::top(p.paper, 24.0))
-                    .child(FadeMask::bottom(p.paper, 40.0)),
-            )
+            .child(self.reader.render_viewport(p, Self::render_reader_block, cx))
     }
 }
 
@@ -777,7 +740,7 @@ impl Render for BibleAppShell {
             .bg(p.paper)
             .text_color(p.ink)
             .child(self.render_titlebar(cx))
-            .child(self.render_content())
+            .child(self.render_content(cx))
     }
 }
 
