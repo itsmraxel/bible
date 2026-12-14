@@ -48,6 +48,7 @@ pub enum PopoverEvent {
     OpenCompare(VerseRef),
     CopyWithRef,
     CopyTextOnly,
+    ShareVerse(VerseRef),
     PresentVerse(VerseRef),
 }
 
@@ -400,6 +401,16 @@ pub fn render_verse_action_bar(
                         .on_click({
                             let cb = cb.clone();
                             move |_, _, cx| cb(PopoverEvent::CopyWithRef, cx)
+                        }),
+                )
+                .child(
+                    Button::new("vm-share", "Share", theme)
+                        .palette(palette, is_dark)
+                        .kind(ButtonKind::Ghost)
+                        .size(ButtonSize::Compact)
+                        .on_click({
+                            let cb = cb.clone();
+                            move |_, _, cx| cb(PopoverEvent::ShareVerse(primary_verse), cx)
                         }),
                 )
                 .child(

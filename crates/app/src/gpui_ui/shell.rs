@@ -23,6 +23,11 @@ use crate::reader::layout::Mode;
 use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
+use super::overlays::{
+    OnboardingState, OverlayEvent, ShareSheetState, ToastQueue, render_onboarding,
+    render_share_sheet, render_shortcuts_overlay, render_toast_stack, render_update_sheet,
+    render_verse_card_png,
+};
 use super::pages::{PageEvent, SermonLiveStatus, StudyPagesState};
 use super::palette::{PaletteAction, PaletteState};
 use super::popovers::{
@@ -37,6 +42,7 @@ use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
 use super::reader::format_popover::{FormatChange, apply_format_change, render_text_format_popover};
 use super::reader::scrollbar::BibleScrollbarState;
 use super::reader::{ReaderActions, ReaderState};
+use super::settings::{SettingsEvent, SettingsState};
 use super::sidebar::{SidebarEvent, SidebarState};
 use super::text_input::{self, TextInput, TextInputEvent};
 use super::theme::{self, Palette, space, titlebar};
@@ -109,6 +115,12 @@ pub struct BibleAppShell {
     active_popover: ActivePopover,
     palette: PaletteState,
     pages: StudyPagesState,
+    settings_ui: SettingsState,
+    onboarding: OnboardingState,
+    share_sheet: ShareSheetState,
+    shortcuts_open: bool,
+    toasts: ToastQueue,
+    toast_timer_active: bool,
     presenter_model: Entity<PresenterModel>,
     presenter_jump_input: Entity<TextInput>,
     presenter_search_input: Entity<TextInput>,
@@ -139,6 +151,7 @@ impl BibleAppShell {
         let note_popover_input = cx.new(|cx| TextInput::new("Write a study note…", initial_theme, cx).multiline(true));
         let palette = PaletteState::new(initial_theme, cx);
         let pages = StudyPagesState::new(initial_theme, cx);
+        let settings_ui = SettingsState::new(initial_theme, cx);
         let presenter_model = cx.new(|_| PresenterModel::new(initial_theme));
         let presenter_jump_input =
             cx.new(|cx| TextInput::new("Quick jump (e.g. John 3:16 or keyword)…", initial_theme, cx));
@@ -171,6 +184,7 @@ impl BibleAppShell {
             }),
             cx.observe(&presenter_model, |_, _, cx| cx.notify()),
         ];
+        subscriptions.extend(settings_ui.subscribe_inputs(cx));
         subscriptions.extend(sidebar.subscribe(
             cx,
             |this, ev, cx| {
@@ -193,6 +207,12 @@ impl BibleAppShell {
             active_popover: ActivePopover::None,
             palette,
             pages,
+            settings_ui,
+            onboarding: OnboardingState::default(),
+            share_sheet: ShareSheetState::default(),
+            shortcuts_open: false,
+            toasts: ToastQueue::default(),
+            toast_timer_active: false,
             presenter_model,
             presenter_jump_input,
             presenter_search_input,
@@ -238,10 +258,14 @@ impl BibleAppShell {
         self.sidebar.set_theme(theme, cx);
         self.palette.set_theme(theme, cx);
         self.pages.set_theme(theme, cx);
+        self.settings_ui.set_theme(theme, cx);
         self.presenter_jump_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.presenter_search_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        if !init.settings.onboarded && !cfg!(test) {
+            self.onboarding.open_first_launch();
+        }
         self.presenter_model.update(cx, |m, _| {
             m.presenter = crate::presenter::Presenter::from_settings(&init.settings);
             m.app_theme = theme;
@@ -488,6 +512,7 @@ impl BibleAppShell {
         self.sidebar.set_theme(theme, cx);
         self.palette.set_theme(theme, cx);
         self.pages.set_theme(theme, cx);
+        self.settings_ui.set_theme(theme, cx);
         self.presenter_jump_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.presenter_search_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
@@ -592,7 +617,14 @@ impl BibleAppShell {
                 self.toggle_presenter(vref, false, cx);
             }
             PaletteAction::OpenPage(page) => {
+                self.settings_ui.close();
                 self.on_open_page(page, cx);
+            }
+            PaletteAction::OpenSettings => {
+                self.open_settings(crate::actions::SettingsTab::Reading, cx);
+            }
+            PaletteAction::ShowShortcuts => {
+                self.shortcuts_open = true;
             }
             PaletteAction::CheckForUpdates => {
                 crate::updater::check_for_updates(true);
@@ -698,6 +730,9 @@ impl BibleAppShell {
             }
             PopoverEvent::CopyWithRef => self.on_copy_selected(true, cx),
             PopoverEvent::CopyTextOnly => self.on_copy_selected(false, cx),
+            PopoverEvent::ShareVerse(v) => {
+                self.open_share_sheet_for(v, cx);
+            }
             PopoverEvent::PresentVerse(v) => {
                 self.enter_presenter(v, false, cx);
             }
@@ -1015,8 +1050,7 @@ impl BibleAppShell {
                 cx.notify();
             }
             PageEvent::OpenTranslationSettings => {
-                self.status_message = Some("Translation API settings land in M5".into());
-                cx.notify();
+                self.open_settings(crate::actions::SettingsTab::Translations, cx);
             }
             PageEvent::RemoveBookmark(vref) => {
                 if let Some(b) = &mut self.backend {
@@ -1771,6 +1805,21 @@ impl BibleAppShell {
     }
 
     fn on_clear_selection(&mut self, _: &actions::ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            cx.notify();
+            return;
+        }
+        if self.share_sheet.open {
+            self.share_sheet.close();
+            cx.notify();
+            return;
+        }
+        if self.settings_ui.open {
+            self.settings_ui.close();
+            cx.notify();
+            return;
+        }
         if self.palette.open {
             self.palette.close();
             cx.notify();
@@ -1785,6 +1834,729 @@ impl BibleAppShell {
             self.reader.clear_selection();
             cx.notify();
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // M5: Settings (7 tabs), Onboarding, Share Verse Card, Shortcuts & Toasts
+    // -------------------------------------------------------------------------
+
+    pub fn push_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let text = msg.into();
+        self.status_message = Some(text.clone());
+        self.toasts.push(text, Instant::now());
+        if !self.toast_timer_active {
+            self.toast_timer_active = true;
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    let keep = weak
+                        .update(cx, |shell, cx| {
+                            if shell.toasts.prune(Instant::now()) {
+                                cx.notify();
+                            }
+                            let any = !shell.toasts.is_empty();
+                            if !any {
+                                shell.toast_timer_active = false;
+                            }
+                            any
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn open_settings(&mut self, tab: crate::actions::SettingsTab, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::None;
+        self.palette.close();
+        if let Some(b) = &self.backend {
+            self.settings_ui.open_tab(tab, &b.settings, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_open_settings(&mut self, _: &actions::OpenSettings, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_ui.open {
+            self.settings_ui.close();
+            cx.notify();
+        } else {
+            self.open_settings(crate::actions::SettingsTab::Reading, cx);
+        }
+    }
+
+    fn on_show_shortcuts(&mut self, _: &actions::ShowShortcuts, _w: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts_open = !self.shortcuts_open;
+        cx.notify();
+    }
+
+    pub fn open_share_sheet_for(&mut self, verse: bible_core::VerseRef, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let range = self.reader.selection.verse_range().unwrap_or((verse, verse));
+        let (lo, hi) = range;
+        let trans = b
+            .library
+            .load(&b.settings.translation)
+            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID))
+            .ok();
+        let (abbrev, label, text) = if let Some(t) = trans {
+            let mut verses = Vec::new();
+            let mut texts = Vec::new();
+            if lo.chapter_idx() == hi.chapter_idx() {
+                for v in lo.verse..=hi.verse {
+                    let vr = bible_core::VerseRef::new(lo.book, lo.chapter, v);
+                    if let Some(found) = t.find(vr) {
+                        verses.push(vr);
+                        texts.push(found.plain_text());
+                    }
+                }
+            } else if let Some(found) = t.find(lo) {
+                verses.push(lo);
+                texts.push(found.plain_text());
+            }
+            let lbl = if lo == hi {
+                format!("{} {}:{}", t.meta.ref_name(lo.book), lo.chapter, lo.verse)
+            } else if lo.chapter_idx() == hi.chapter_idx() {
+                format!("{} {}:{}–{}", t.meta.ref_name(lo.book), lo.chapter, lo.verse, hi.verse)
+            } else {
+                format!("{lo}–{hi}")
+            };
+            (t.meta.abbrev.clone(), lbl, texts.join(" "))
+        } else {
+            (b.settings.translation.to_uppercase(), format!("{lo}"), String::new())
+        };
+        self.active_popover = ActivePopover::None;
+        self.share_sheet.open_for(vec![lo], label, abbrev, text);
+        cx.notify();
+    }
+
+    pub fn handle_settings_event(&mut self, event: SettingsEvent, cx: &mut Context<Self>) {
+        match event {
+            SettingsEvent::Close => {
+                self.settings_ui.close();
+                cx.notify();
+                return;
+            }
+            SettingsEvent::SelectTab(tab) => {
+                self.settings_ui.tab = tab;
+                self.settings_ui.capturing_shortcut = None;
+                self.settings_ui.confirm_erase = false;
+                cx.notify();
+                return;
+            }
+            SettingsEvent::SetFontSize(sz) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.size = sz.clamp(14.0, 32.0);
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+            }
+            SettingsEvent::SetLineHeight(lh) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.line_height = lh.clamp(1.3, 2.2);
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+            }
+            SettingsEvent::SetMeasure(m) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.measure = m.clamp(24.0, 44.0);
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+            }
+            SettingsEvent::SetMode(mode) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.mode = mode;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+                self.sync_menus(cx);
+            }
+            SettingsEvent::ToggleRedLetters => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.red_letters = !b.settings.typo.red_letters;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_presenter_snapshot(cx);
+                self.sync_menus(cx);
+            }
+            SettingsEvent::ToggleHeadings => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.headings = !b.settings.typo.headings;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+            }
+            SettingsEvent::ToggleVerseNumbers => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo.verse_numbers = !b.settings.typo.verse_numbers;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+            }
+            SettingsEvent::ResetReading => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.typo = crate::reader::layout::Typography::default();
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+                self.push_toast("Reset reading typography to defaults", cx);
+            }
+            SettingsEvent::SetTheme(t) => {
+                self.set_theme(t, cx);
+                return;
+            }
+            SettingsEvent::ToggleSystemTheme => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.theme_system = !b.settings.theme_system;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::SetAccent(acc) => {
+                crate::theme::set_accent(acc);
+                if let Some(b) = &mut self.backend {
+                    b.settings.accent = acc;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::SaveHighlightNames(names) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.highlight_names = names.to_vec();
+                    b.settings.save(&mut b.study);
+                }
+                self.push_toast("Saved highlight labels", cx);
+            }
+            SettingsEvent::ResetHighlightNames => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.highlight_names.clear();
+                    b.settings.save(&mut b.study);
+                    for (i, c) in HighlightColor::ALL.iter().enumerate() {
+                        let name = b.settings.highlight_name(*c);
+                        if let Some(inp) = self.settings_ui.highlight_inputs.get(i) {
+                            inp.update(cx, |input, cx| input.set_value(name, cx));
+                        }
+                    }
+                }
+                self.push_toast("Reset highlight labels to defaults", cx);
+            }
+            SettingsEvent::ToggleSidebarAttached => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.sidebar_attached = !b.settings.sidebar_attached;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ToggleToolbarTranslation => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.toolbar_translation = !b.settings.toolbar_translation;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ToggleReduceMotion => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.reduce_motion = !b.settings.reduce_motion;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_presenter_snapshot(cx);
+            }
+            SettingsEvent::ToggleFlashJumps => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.flash_jumps = !b.settings.flash_jumps;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ActivateTranslation(id) => {
+                self.handle_page_event(PageEvent::ActivateTranslation(id), cx);
+                return;
+            }
+            SettingsEvent::ToggleParallelTranslation(id) => {
+                self.handle_page_event(PageEvent::ToggleParallelTranslation(id), cx);
+                return;
+            }
+            SettingsEvent::RemoveTranslation(id) => {
+                self.handle_page_event(PageEvent::RemoveTranslation(id), cx);
+                return;
+            }
+            SettingsEvent::ImportTranslationFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import Bible Translation (.bbl, USFM, OSIS, Zefania, SWORD)")
+                    .add_filter("Bible files", &["bbl", "usfm", "sfm", "xml", "osis", "zip"])
+                    .pick_file()
+                    && let Some(b) = &self.backend
+                {
+                    let dst_dir = b.library.data_dir().join("translations");
+                    let _ = std::fs::create_dir_all(&dst_dir);
+                    if path.extension().is_some_and(|e| e == "bbl") {
+                        let name = path.file_name().unwrap_or_default();
+                        match std::fs::copy(&path, dst_dir.join(name)) {
+                            Ok(_) => self.push_toast("Imported .bbl file — restart to load", cx),
+                            Err(e) => self.push_toast(format!("Import failed: {e}"), cx),
+                        }
+                    } else {
+                        self.push_toast(
+                            format!("Selected {} — use CLI `import` to compile into .bbl", path.display()),
+                            cx,
+                        );
+                    }
+                }
+            }
+            SettingsEvent::AddNetBible => {
+                let msg = if let Some(b) = &mut self.backend {
+                    let cfg = bible_core::online::OnlineConfig {
+                        id: "yv-net".into(),
+                        abbrev: "NET".into(),
+                        name: "New English Translation".into(),
+                        provider: bible_core::online::ProviderKind::YouVersion { bible_id: 107 },
+                        copyright: "NET Bible (YouVersion Platform)".into(),
+                    };
+                    match b.library.add_online(cfg) {
+                        Ok(_) => "Added NET Bible (YouVersion online)".to_string(),
+                        Err(e) => format!("{e}"),
+                    }
+                } else {
+                    String::new()
+                };
+                if !msg.is_empty() {
+                    self.push_toast(msg, cx);
+                }
+            }
+            SettingsEvent::SaveApiKey(key_name, value) => {
+                let msg = if let Some(b) = &self.backend {
+                    match b.library.set_api_key(key_name, &value) {
+                        Ok(()) => format!("Saved {key_name} in OS keychain"),
+                        Err(e) => format!("Could not save key: {e}"),
+                    }
+                } else {
+                    String::new()
+                };
+                if let Some((_, inp)) = self.settings_ui.api_key_inputs.iter().find(|(k, _)| *k == key_name) {
+                    inp.update(cx, |i, cx| i.set_value("", cx));
+                }
+                if !msg.is_empty() {
+                    self.push_toast(msg, cx);
+                }
+            }
+            SettingsEvent::ClearApiKey(key_name) => {
+                let msg = if let Some(b) = &self.backend {
+                    match b.library.set_api_key(key_name, "") {
+                        Ok(()) => format!("Cleared {key_name}"),
+                        Err(e) => format!("Could not clear key: {e}"),
+                    }
+                } else {
+                    String::new()
+                };
+                if !msg.is_empty() {
+                    self.push_toast(msg, cx);
+                }
+            }
+            SettingsEvent::RestoreBuiltinApiKey(key_name) => {
+                let msg = if let Some(b) = &self.backend {
+                    match b.library.restore_builtin_api_key(key_name) {
+                        Ok(()) => "Restored built-in YouVersion App Key".to_string(),
+                        Err(e) => format!("Restore failed: {e}"),
+                    }
+                } else {
+                    String::new()
+                };
+                if !msg.is_empty() {
+                    self.push_toast(msg, cx);
+                }
+            }
+            SettingsEvent::SetPresenterProjectorMode(dual) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.presenter_projector_mode = dual;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::SetPresenterStageTheme(st) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.presenter_stage_theme = st;
+                    b.settings.save(&mut b.study);
+                }
+                self.presenter_model.update(cx, |m, _| m.presenter.stage_theme = st);
+                self.sync_presenter_snapshot(cx);
+            }
+            SettingsEvent::TogglePresenterNextPreview => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.presenter_show_next_preview = !b.settings.presenter_show_next_preview;
+                    let on = b.settings.presenter_show_next_preview;
+                    b.settings.save(&mut b.study);
+                    self.presenter_model.update(cx, |m, _| m.presenter.show_next_preview = on);
+                }
+                self.sync_presenter_snapshot(cx);
+            }
+            SettingsEvent::SelectSttModel(m) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_model = m;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::DownloadSttModel(m) => {
+                if let Some(b) = &self.backend {
+                    let wake = self.stt_wake_callback();
+                    self.stt.start_download(b.library.data_dir().to_path_buf(), m, move || wake());
+                    self.ensure_presenter_poll_loop(cx);
+                    self.push_toast(format!("Downloading {}…", m.tier_label()), cx);
+                }
+            }
+            SettingsEvent::RemoveSttModel(m) => {
+                let msg = if let Some(b) = &self.backend {
+                    match crate::stt::models::remove_model(b.library.data_dir(), m) {
+                        Ok(()) => format!("Removed {}", m.tier_label()),
+                        Err(e) => format!("Could not remove model: {e}"),
+                    }
+                } else {
+                    String::new()
+                };
+                if !msg.is_empty() {
+                    self.push_toast(msg, cx);
+                }
+            }
+            SettingsEvent::SetAudioSourceMode(mode) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_source_mode = mode;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::SetAudioDevice(dev) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_device = dev;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::RefreshAudioDevices => {
+                self.stt.refresh_devices();
+            }
+            SettingsEvent::ToggleSttAutoJump => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_auto_jump = !b.settings.stt_auto_jump;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ToggleSttAutoAdvance => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_auto_advance = !b.settings.stt_auto_advance;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::SetParaphraseMode(pm) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.stt_paraphrase_mode = pm;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ToggleSermonAutoClean => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.sermon_auto_clean_transcribe = !b.settings.sermon_auto_clean_transcribe;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::BeginCaptureShortcut(id) => {
+                self.settings_ui.capturing_shortcut = Some(id);
+            }
+            SettingsEvent::CancelCaptureShortcut => {
+                self.settings_ui.capturing_shortcut = None;
+            }
+            SettingsEvent::AssignShortcut(id, spec) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.shortcuts.insert(id.to_string(), spec.clone());
+                    b.settings.save(&mut b.study);
+                }
+                self.settings_ui.capturing_shortcut = None;
+                self.push_toast(format!("Updated shortcut ({spec})"), cx);
+            }
+            SettingsEvent::ResetShortcut(id) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.shortcuts.remove(id);
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ResetAllShortcuts => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.shortcuts.clear();
+                    b.settings.save(&mut b.study);
+                }
+                self.push_toast("Reset all shortcuts to defaults", cx);
+            }
+            SettingsEvent::ToggleExportInclude(idx) => {
+                if let Some(b) = &mut self.backend
+                    && let Some(slot) = b.settings.export_include.get_mut(idx)
+                {
+                    *slot = !*slot;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::ExportStudy(kind) => {
+                let (ext, label) = match kind {
+                    crate::actions::ExportKind::Json => ("json", "JSON"),
+                    crate::actions::ExportKind::Markdown => ("md", "Markdown"),
+                };
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title(format!("Export study data as {label}"))
+                    .set_file_name(format!("hephzibah-study.{ext}"))
+                    .save_file()
+                {
+                    let msg = if let Some(b) = &self.backend {
+                        let [highlights, notes, bookmarks, history] = b.settings.export_include;
+                        let include = bible_core::study::Include { highlights, notes, bookmarks, history };
+                        let trans = b
+                            .library
+                            .load(&b.settings.translation)
+                            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
+                        match trans {
+                            Ok(t) => {
+                                let text = |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
+                                let abbrev = t.meta.abbrev.clone();
+                                let res = match kind {
+                                    crate::actions::ExportKind::Json => {
+                                        b.study.export_json_with(&abbrev, text, include)
+                                    }
+                                    crate::actions::ExportKind::Markdown => {
+                                        Ok(b.study.export_markdown_with(&abbrev, text, include))
+                                    }
+                                };
+                                match res.and_then(|body| Ok(std::fs::write(&path, body)?)) {
+                                    Ok(()) => format!("Exported to {}", path.display()),
+                                    Err(e) => format!("Export failed: {e}"),
+                                }
+                            }
+                            Err(e) => format!("Export failed: {e}"),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    if !msg.is_empty() {
+                        self.push_toast(msg, cx);
+                    }
+                }
+            }
+            SettingsEvent::ImportStudy => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Study Backup", &["json"])
+                    .pick_file()
+                {
+                    let msg = if let Some(b) = &mut self.backend {
+                        match std::fs::read_to_string(&path)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|s| b.study.import_json(&s))
+                        {
+                            Ok((h, n, bm)) => format!("Imported {h} highlights, {n} notes, {bm} bookmarks"),
+                            Err(e) => format!("Import failed: {e}"),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    if !msg.is_empty() {
+                        self.push_toast(msg, cx);
+                    }
+                }
+            }
+            SettingsEvent::ToggleBackupAuto => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.backup_auto = !b.settings.backup_auto;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::SetBackupWeekly(weekly) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.backup_weekly = weekly;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            SettingsEvent::BackupNow => {
+                let msg = self.write_study_backup();
+                self.push_toast(msg, cx);
+            }
+            SettingsEvent::RevealDataDir => {
+                if let Some(b) = &self.backend {
+                    crate::app::reveal(b.library.data_dir());
+                }
+            }
+            SettingsEvent::RequestEraseStudy => {
+                self.settings_ui.confirm_erase = true;
+            }
+            SettingsEvent::CancelEraseStudy => {
+                self.settings_ui.confirm_erase = false;
+            }
+            SettingsEvent::ConfirmEraseStudy => {
+                let _ = self.write_study_backup();
+                if let Some(b) = &mut self.backend {
+                    let _ = b.study.erase_all();
+                    b.settings.save(&mut b.study);
+                }
+                self.settings_ui.confirm_erase = false;
+                self.push_toast("Erased study data (backup saved first)", cx);
+            }
+            SettingsEvent::OpenReleaseNotes => {
+                crate::app::open_url(crate::updater::RELEASES);
+            }
+            SettingsEvent::CheckForUpdates => {
+                crate::updater::check_for_updates(true);
+                self.push_toast("Checking for updates…", cx);
+            }
+            SettingsEvent::InstallUpdate => {
+                crate::updater::update();
+            }
+            SettingsEvent::RetryUpdate => {
+                crate::updater::retry();
+            }
+        }
+        cx.notify();
+    }
+
+    fn write_study_backup(&self) -> String {
+        let Some(b) = &self.backend else {
+            return "No study database loaded".into();
+        };
+        let dir = b.library.data_dir().join("backups");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return format!("Backup failed: {e}");
+        }
+        let stamp = bible_core::study::rfc3339(bible_core::study::now()).replace(':', "-");
+        let path = dir.join(format!("study-{stamp}.json"));
+        let trans = b
+            .library
+            .load(&b.settings.translation)
+            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
+        match trans {
+            Ok(t) => {
+                let text = |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
+                match b
+                    .study
+                    .export_json(&t.meta.abbrev, text)
+                    .and_then(|json| Ok(std::fs::write(&path, json)?))
+                {
+                    Ok(()) => format!("Backup saved to {}", path.display()),
+                    Err(e) => format!("Backup failed: {e}"),
+                }
+            }
+            Err(e) => format!("Backup failed: {e}"),
+        }
+    }
+
+    pub fn handle_overlay_event(&mut self, event: OverlayEvent, cx: &mut Context<Self>) {
+        match event {
+            OverlayEvent::OnboardingStep(step) => {
+                self.onboarding.step = step.min(2);
+            }
+            OverlayEvent::OnboardingSetTheme(t) => {
+                self.set_theme(t, cx);
+                return;
+            }
+            OverlayEvent::OnboardingSetAccent(acc) => {
+                crate::theme::set_accent(acc);
+                if let Some(b) = &mut self.backend {
+                    b.settings.accent = acc;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::OnboardingSetTranslation(id) => {
+                if let Some(b) = &mut self.backend
+                    && b.library.contains(&id)
+                {
+                    b.settings.translation = id;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+            }
+            OverlayEvent::OnboardingFinish => {
+                self.onboarding.finish();
+                if let Some(b) = &mut self.backend {
+                    b.settings.onboarded = true;
+                    b.settings.save(&mut b.study);
+                }
+                self.push_toast("Welcome to Hephzibah Bible", cx);
+                return;
+            }
+            OverlayEvent::ShareClose => {
+                self.share_sheet.close();
+            }
+            OverlayEvent::ShareSetStyle(st) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.share.style = st;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::ShareSetShape(sh) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.share.shape = sh;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::ShareToggleReference => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.share.reference = !b.settings.share.reference;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::ShareToggleTranslation => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.share.translation = !b.settings.share.translation;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::ShareToggleRedLetters => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.share.red_letters = !b.settings.share.red_letters;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::ShareSetCopyFormat(fmt) => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.share.copy = fmt;
+                    b.settings.save(&mut b.study);
+                }
+            }
+            OverlayEvent::ShareCopyText => {
+                let opts = self.settings().map(|s| s.share.clone()).unwrap_or_default();
+                let formatted = self.share_sheet.formatted_copy_text(&opts);
+                cx.write_to_clipboard(ClipboardItem::new_string(formatted));
+                self.push_toast("Copied formatted verse to clipboard", cx);
+                return;
+            }
+            OverlayEvent::ShareSavePng => {
+                let opts = self.settings().map(|s| s.share.clone()).unwrap_or_default();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save Verse Card Image")
+                    .set_file_name("verse-card.png")
+                    .save_file()
+                {
+                    match render_verse_card_png(&self.share_sheet, &opts)
+                        .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
+                    {
+                        Ok(()) => self.push_toast(format!("Saved PNG to {}", path.display()), cx),
+                        Err(e) => self.push_toast(format!("PNG export failed: {e}"), cx),
+                    }
+                    return;
+                }
+            }
+            OverlayEvent::ShortcutsClose => {
+                self.shortcuts_open = false;
+            }
+            OverlayEvent::ShortcutsOpenSettings => {
+                self.shortcuts_open = false;
+                self.open_settings(crate::actions::SettingsTab::Shortcuts, cx);
+                return;
+            }
+            OverlayEvent::UpdateDismiss => {
+                crate::updater::dismiss();
+            }
+            OverlayEvent::UpdateInstall => {
+                crate::updater::update();
+            }
+            OverlayEvent::UpdateRetry => {
+                crate::updater::retry();
+            }
+            OverlayEvent::DismissToast(id) => {
+                self.toasts.dismiss(id);
+            }
+        }
+        cx.notify();
     }
 
     fn on_toggle_text_format(&mut self, _: &actions::ToggleTextFormat, _w: &mut Window, cx: &mut Context<Self>) {
@@ -2074,24 +2846,29 @@ impl BibleAppShell {
                     .items_center()
                     .gap(px(titlebar::GROUP_GAP))
                     .min_w_0()
-                    .child(
-                        Capsule::new("tb-translation", p, is_dark)
-                            .active(self.active_popover == ActivePopover::TranslationPicker)
-                            .child(self.active_translation_abbrev())
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, _, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.active_popover = if this.active_popover == ActivePopover::TranslationPicker {
-                                            ActivePopover::None
-                                        } else {
-                                            ActivePopover::TranslationPicker
-                                        };
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
+                    .overflow_hidden()
+                    .when(self.settings().is_none_or(|s| s.toolbar_translation), |this| {
+                        this.child(
+                            Capsule::new("tb-translation", p, is_dark)
+                                .active(self.active_popover == ActivePopover::TranslationPicker)
+                                .child(self.active_translation_abbrev())
+                                .on_click({
+                                    let entity = entity.clone();
+                                    move |_, _, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.active_popover = if this.active_popover
+                                                == ActivePopover::TranslationPicker
+                                            {
+                                                ActivePopover::None
+                                            } else {
+                                                ActivePopover::TranslationPicker
+                                            };
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("tb-parallel", "Parallel", theme)
                             .palette(p, is_dark)
@@ -2110,7 +2887,7 @@ impl BibleAppShell {
                     .child(
                         div()
                             .w(px(titlebar::SEARCH_FIELD_WIDTH))
-                            .min_w(px(titlebar::SEARCH_FIELD_WIDTH_COMPACT))
+                            .min_w(px(88.0))
                             .flex_shrink(1.0)
                             .child(self.search_input.clone()),
                     )
@@ -2142,6 +2919,20 @@ impl BibleAppShell {
                             }),
                     )
                     .child(
+                        Button::new("tb-settings", "⚙", theme)
+                            .palette(p, is_dark)
+                            .kind(ButtonKind::Secondary)
+                            .selected(self.settings_ui.open)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_open_settings(&actions::OpenSettings, window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
                         Button::new("tb-theme", theme.label(), theme)
                             .palette(p, is_dark)
                             .kind(ButtonKind::Secondary)
@@ -2157,9 +2948,22 @@ impl BibleAppShell {
             )
     }
 
-    fn render_content(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let entity_sb = cx.entity().clone();
+        let settings_open = self.settings_ui.open;
+        let settings_el = if settings_open {
+            self.backend.as_ref().map(|b| {
+                let entity_set = cx.entity().clone();
+                self.settings_ui
+                    .render(cx, &b.library, &b.settings, &mut self.stt, p, move |ev, cx| {
+                        entity_set.update(cx, |shell, cx| shell.handle_settings_event(ev, cx));
+                    })
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
 
         div()
             .relative()
@@ -2169,7 +2973,7 @@ impl BibleAppShell {
             .w_full()
             .min_h_0()
             .bg(p.paper)
-            .when(self.sidebar_open, |this| {
+            .when(self.sidebar_open && !settings_open, |this| {
                 this.when_some(self.backend.as_ref(), |this, b| {
                     let sermon_count =
                         crate::sermon::list_recent_sermons(b.library.data_dir(), 200).len();
@@ -2197,7 +3001,8 @@ impl BibleAppShell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .when(self.active_page != Page::Reader, |this| {
+                    .when_some(settings_el, |this, el| this.child(el))
+                    .when(!settings_open && self.active_page != Page::Reader, |this| {
                         this.when_some(self.backend.as_ref(), |this, b| {
                             let query = self.search_input.read(cx).value().to_string();
                             let live = self.sermon_live_status();
@@ -2217,7 +3022,7 @@ impl BibleAppShell {
                             ))
                         })
                     })
-                    .when(self.active_page == Page::Reader, |this| {
+                    .when(!settings_open && self.active_page == Page::Reader, |this| {
                         this.child(self.reader.render_viewport(p, Self::render_reader_block, cx))
                             .when_some(self.backend.as_ref(), |this, b| {
                                 let entity_scrub = cx.entity().clone();
@@ -2349,6 +3154,48 @@ impl BibleAppShell {
                                 move |act, cx| entity.update(cx, |shell, cx| shell.handle_palette_action(act, cx)),
                             ))
                         })
+                    })
+                    // M5.2 Overlays: Share Verse Card, Shortcuts, Onboarding, Update Sheet & Toasts.
+                    .when(self.share_sheet.open, |this| {
+                        let entity = cx.entity().clone();
+                        let opts = self.settings().map(|s| s.share.clone()).unwrap_or_default();
+                        this.child(render_share_sheet(&self.share_sheet, &opts, self.theme(), p, move |ev, cx| {
+                            entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
+                        }))
+                    })
+                    .when(self.shortcuts_open, |this| {
+                        let entity = cx.entity().clone();
+                        this.when_some(self.backend.as_ref(), |this, b| {
+                            this.child(render_shortcuts_overlay(&b.settings, p, move |ev, cx| {
+                                entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
+                            }))
+                        })
+                    })
+                    .when(self.onboarding.open, |this| {
+                        let entity = cx.entity().clone();
+                        this.when_some(self.backend.as_ref(), |this, b| {
+                            this.child(render_onboarding(
+                                &self.onboarding,
+                                &b.library,
+                                &b.settings,
+                                p,
+                                move |ev, cx| {
+                                    entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
+                                },
+                            ))
+                        })
+                    })
+                    .when(crate::updater::sheet_open(), |this| {
+                        let entity = cx.entity().clone();
+                        this.child(render_update_sheet(self.theme(), p, move |ev, cx| {
+                            entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
+                        }))
+                    })
+                    .when(!self.toasts.is_empty(), |this| {
+                        let entity = cx.entity().clone();
+                        this.child(render_toast_stack(&self.toasts, p, move |ev, cx| {
+                            entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
+                        }))
                     }),
             )
     }
@@ -2369,6 +3216,8 @@ impl Render for BibleAppShell {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_presenter))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_show_shortcuts))
             .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_cycle_theme))
             .on_action(cx.listener(Self::on_set_theme_light))
@@ -3077,6 +3926,173 @@ mod tests {
             this.handle_page_event(PageEvent::DeleteSermon(sermon_dir.clone()), cx);
         });
         assert!(!sermon_dir.exists());
+    }
+
+    #[gpui::test]
+    async fn settings_all_seven_tabs_persist_and_update_app_live(cx: &mut TestAppContext) {
+        let init = test_init();
+        let online_gen = crate::app::online_counter();
+
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(Default::default(), |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+
+        // Open Settings and render all 7 tabs cleanly.
+        for &(tab, _) in &crate::gpui_ui::settings::SETTINGS_TABS {
+            shell.update(&mut vcx, |this, cx| {
+                this.open_settings(tab, cx);
+            });
+            vcx.run_until_parked();
+            assert!(shell.read_with(&vcx, |s, _| s.settings_ui.open));
+            assert_eq!(shell.read_with(&vcx, |s, _| s.settings_ui.tab), tab);
+        }
+
+        // Exercise Reading, Appearance, Presentation, Shortcuts, and Data mutations.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_settings_event(SettingsEvent::SetFontSize(22.0), cx);
+            this.handle_settings_event(SettingsEvent::SetMeasure(38.0), cx);
+            this.handle_settings_event(SettingsEvent::SetAccent(crate::theme::Accent::Forest), cx);
+            this.handle_settings_event(SettingsEvent::ToggleSidebarAttached, cx);
+            this.handle_settings_event(SettingsEvent::ToggleReduceMotion, cx);
+            this.handle_settings_event(
+                SettingsEvent::SetPresenterStageTheme(crate::presenter::StageTheme::Dark),
+                cx,
+            );
+            this.handle_settings_event(
+                SettingsEvent::AssignShortcut("jump", "shift+cmd+J".into()),
+                cx,
+            );
+            this.handle_settings_event(SettingsEvent::ToggleExportInclude(3), cx);
+            this.handle_settings_event(SettingsEvent::BackupNow, cx);
+            this.handle_settings_event(SettingsEvent::Close, cx);
+        });
+        vcx.run_until_parked();
+
+        assert!(!shell.read_with(&vcx, |s, _| s.settings_ui.open));
+        assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().typo.size), 22.0);
+        assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().typo.measure), 38.0);
+        assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().accent), crate::theme::Accent::Forest);
+        assert!(shell.read_with(&vcx, |s, _| s.settings().unwrap().sidebar_attached));
+        assert!(shell.read_with(&vcx, |s, _| s.settings().unwrap().reduce_motion));
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.settings().unwrap().shortcuts.get("jump").cloned()),
+            Some("shift+cmd+J".to_string())
+        );
+        assert!(shell.read_with(&vcx, |s, _| s.settings().unwrap().export_include[3]));
+    }
+
+    #[gpui::test]
+    async fn onboarding_share_shortcuts_toasts_and_compact_620x420_layout(cx: &mut TestAppContext) {
+        let init = test_init();
+        let online_gen = crate::app::online_counter();
+
+        // Compact minimum window size (620x420) audit across views & overlays.
+        let compact_opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(620.0), px(420.0)),
+            ))),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(compact_opts, |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+
+        // 1. Onboarding 3-step completion sets `onboarded = true`.
+        shell.update(&mut vcx, |this, cx| {
+            this.onboarding.open_first_launch();
+            this.handle_overlay_event(OverlayEvent::OnboardingStep(1), cx);
+            this.handle_overlay_event(OverlayEvent::OnboardingSetTheme(Theme::Sepia), cx);
+            this.handle_overlay_event(OverlayEvent::OnboardingStep(2), cx);
+            this.handle_overlay_event(OverlayEvent::OnboardingSetTranslation("web".into()), cx);
+        });
+        vcx.run_until_parked();
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_overlay_event(OverlayEvent::OnboardingFinish, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!shell.read_with(&vcx, |s, _| s.onboarding.open));
+        assert!(shell.read_with(&vcx, |s, _| s.settings().unwrap().onboarded));
+        assert_eq!(shell.read_with(&vcx, |s, _| s.theme()), Theme::Sepia);
+
+        // 2. Share Verse Image sheet renders & updates style/shape/copy format.
+        let ps_23_1 = bible_core::VerseRef::new(BookId::PSALMS, 23, 1);
+        shell.update(&mut vcx, |this, cx| {
+            this.open_share_sheet_for(ps_23_1, cx);
+            this.handle_overlay_event(OverlayEvent::ShareSetStyle(crate::share_sheet::CardStyle::Night), cx);
+            this.handle_overlay_event(OverlayEvent::ShareSetShape(crate::share_sheet::Shape::Square), cx);
+            this.handle_overlay_event(OverlayEvent::ShareCopyText, cx);
+        });
+        vcx.run_until_parked();
+        assert!(shell.read_with(&vcx, |s, _| s.share_sheet.open));
+        assert!(!shell.read_with(&vcx, |s, _| s.toasts.is_empty()));
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_overlay_event(OverlayEvent::ShareClose, cx);
+        });
+
+        // 3. Shortcuts overlay opens & transitions cleanly into Settings › Shortcuts.
+        shell.update_in(&mut vcx, |this, window, cx| {
+            this.on_show_shortcuts(&actions::ShowShortcuts, window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(shell.read_with(&vcx, |s, _| s.shortcuts_open));
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_overlay_event(OverlayEvent::ShortcutsOpenSettings, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!shell.read_with(&vcx, |s, _| s.shortcuts_open));
+        assert!(shell.read_with(&vcx, |s, _| s.settings_ui.open));
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.settings_ui.tab),
+            crate::actions::SettingsTab::Shortcuts
+        );
+
+        // 4. Compact 620x420 layout smoke audit across Sidebar, Study pages & Operator Desk.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_settings_event(SettingsEvent::Close, cx);
+            this.sidebar_open = true;
+            this.on_open_page(Page::Translations, cx);
+        });
+        vcx.run_until_parked();
+        shell.update(&mut vcx, |this, cx| {
+            this.enter_presenter(ps_23_1, true, cx);
+        });
+        vcx.run_until_parked();
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_presenter_event(PresenterEvent::ConfirmExit, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!shell.read_with(&vcx, |s, cx| s.is_presenter_active(cx)));
     }
 
     #[test]
