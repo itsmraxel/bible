@@ -181,6 +181,20 @@ impl Default for StudyStore {
 }
 
 impl StudyStore {
+    /// Detached copy for background exports and rollback of staged imports.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            #[cfg(feature = "native")]
+            conn: None,
+            highlights: self.highlights.clone(),
+            notes: self.notes.clone(),
+            bookmarks: self.bookmarks.clone(),
+            reading: self.reading.clone(),
+            settings: self.settings.clone(),
+            generation: self.generation,
+        }
+    }
+
     /// An empty in-memory store with no SQLite backing.
     pub fn new() -> Self {
         Self {
@@ -430,10 +444,17 @@ impl StudyStore {
                 Some((v, next))
             })
             .collect();
-        for (v, parts) in edits {
-            self.put_highlights(v, parts)?;
+        if edits.len() == 1 {
+            let (v, parts) = edits.into_iter().next().unwrap();
+            return self.put_highlights(v, parts);
         }
-        Ok(())
+        let apply = |s: &mut Self| {
+            for (v, parts) in edits {
+                s.put_highlights(v, parts)?;
+            }
+            Ok(())
+        };
+        self.atomic(apply)
     }
 
     pub fn remove_highlight(&mut self, v: VerseRef, start: u32) -> Result<()> {
@@ -451,6 +472,8 @@ impl StudyStore {
         #[cfg(feature = "native")]
         if let Some(conn) = &self.conn {
             let code = v.book.info().code;
+            // Bulk imports already own a transaction.
+            let tx = conn.is_autocommit().then(|| conn.unchecked_transaction()).transpose()?;
             conn.execute(
                 "DELETE FROM highlights WHERE book = ?1 AND chapter = ?2 AND verse = ?3",
                 params![code, v.chapter as i64, v.verse as i64],
@@ -471,6 +494,9 @@ impl StudyStore {
                         h.edited,
                     ],
                 )?;
+            }
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
         }
         if parts.is_empty() {
@@ -534,7 +560,10 @@ impl StudyStore {
     }
 
     pub fn set_bookmark(&mut self, v: VerseRef, label: Option<&str>) -> Result<()> {
-        let t = now();
+        self.store_bookmark(v, label, now())
+    }
+
+    fn store_bookmark(&mut self, v: VerseRef, label: Option<&str>, t: i64) -> Result<()> {
         let bm = label.map(|l| {
             let created = self.bookmarks.get(&v.key()).map_or(t, |b| b.created);
             Bookmark { label: l.to_string(), created }
@@ -610,6 +639,14 @@ impl StudyStore {
 
     pub fn bookmarks(&self) -> Vec<(VerseRef, &Bookmark)> {
         self.bookmarks.iter().filter_map(|(&k, b)| Some((VerseRef::from_key(k)?, b))).collect()
+    }
+
+    /// Recovery exports cover user study content, independent of application preferences.
+    pub fn same_study_data(&self, other: &Self) -> bool {
+        self.highlights == other.highlights
+            && self.notes == other.notes
+            && self.bookmarks == other.bookmarks
+            && self.reading == other.reading
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -847,10 +884,48 @@ impl StudyStore {
         if doc.app != "bible-rs" && doc.app != "hephzibah-bible" {
             bail!("not a study export");
         }
+        if doc.format > EXPORT_FORMAT {
+            bail!("unsupported study export version");
+        }
+        self.atomic(|s| s.apply_import(doc))
+    }
+
+    /// Multi-row changes stage all cache updates until SQLite commits.
+    pub fn atomic<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        // Stage all cache changes privately until the entire document commits.
+        let mut staged = self.snapshot();
+        #[cfg(feature = "native")]
+        if let Some(conn) = &self.conn {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            staged.conn = self.conn.take();
+        }
+        let result = edit(&mut staged);
+        #[cfg(feature = "native")]
+        if let Some(conn) = staged.conn.take() {
+            self.conn = Some(conn);
+            let conn = self.conn.as_ref().unwrap();
+            if result.is_err() {
+                conn.execute_batch("ROLLBACK")?;
+            } else if let Err(e) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e.into());
+            } else {
+                staged.conn = self.conn.take();
+            }
+        }
+        let counts = result?;
+        *self = staged;
+        Ok(counts)
+    }
+
+    fn apply_import(&mut self, doc: ExportDoc) -> Result<(usize, usize, usize)> {
         let t = now();
         let date = |s: &str| parse_rfc3339(s).unwrap_or(t);
         let verse = |e: &ExportVerse| -> Result<VerseRef> {
             let book = BookId::from_code(&e.book).with_context(|| format!("unknown book {}", e.book))?;
+            if ChapterIdx::new(book, e.chapter).is_none() || e.verse == 0 {
+                bail!("invalid study reference");
+            }
             Ok(VerseRef::new(book, e.chapter, e.verse))
         };
 
@@ -881,10 +956,13 @@ impl StudyStore {
         }
         for b in &doc.bookmarks {
             let v = verse(&b.verse)?;
-            self.set_bookmark(v, Some(&b.label))?;
+            self.store_bookmark(v, Some(&b.label), date(&b.created))?;
         }
         for r in &doc.history {
-            let Some(book) = BookId::from_code(&r.book) else { continue };
+            let book = BookId::from_code(&r.book).context("unknown reading history book")?;
+            if ChapterIdx::new(book, r.chapter).is_none() {
+                bail!("invalid reading history chapter");
+            }
             self.record_reading(&ReadingSession {
                 started: date(&r.started),
                 book,
@@ -901,9 +979,11 @@ impl StudyStore {
     pub fn erase_all(&mut self) -> Result<()> {
         #[cfg(feature = "native")]
         if let Some(conn) = &self.conn {
-            conn.execute_batch(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
                 "DELETE FROM highlights; DELETE FROM notes; DELETE FROM bookmarks; DELETE FROM reading;",
             )?;
+            tx.commit()?;
         }
         self.highlights.clear();
         self.notes.clear();
@@ -1055,6 +1135,36 @@ mod tests {
 
     fn jn316() -> VerseRef {
         VerseRef::new(BookId(42), 3, 16)
+    }
+
+    #[test]
+    fn failed_mutations_preserve_sqlite_and_cache() {
+        let mut s = StudyStore::open_in_memory().unwrap();
+        let v = jn316();
+        s.set_highlight(v, Some(HighlightColor::Green)).unwrap();
+        s.set_note(v, "before").unwrap();
+        s.conn
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "
+            CREATE TRIGGER no_insert BEFORE INSERT ON highlights BEGIN SELECT RAISE(ABORT,'full'); END;
+            CREATE TRIGGER no_delete BEFORE DELETE ON notes BEGIN SELECT RAISE(ABORT,'full'); END;
+            CREATE TRIGGER no_bookmark BEFORE INSERT ON bookmarks BEGIN SELECT RAISE(ABORT,'full'); END;
+        ",
+            )
+            .unwrap();
+        assert!(s.set_highlight(v, Some(HighlightColor::Green)).is_err());
+        assert!(s.erase_all().is_err());
+        let mut src = StudyStore::new();
+        src.set_note(v, "after").unwrap();
+        src.set_bookmark(v, Some("test")).unwrap();
+        assert!(s.import_json(&src.export_json("test", |_| None).unwrap()).is_err());
+        assert_eq!(s.note(v).unwrap().body, "before");
+        assert_eq!(s.highlight(v), Some(HighlightColor::Green));
+        let reopened = StudyStore::with_connection(s.conn.take().unwrap()).unwrap();
+        assert_eq!(reopened.note(v).unwrap().body, "before");
+        assert_eq!(reopened.highlight(v), Some(HighlightColor::Green));
     }
 
     #[test]

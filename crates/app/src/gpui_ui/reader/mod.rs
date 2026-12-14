@@ -180,7 +180,7 @@ impl ReaderState {
         }
         if online_gen != self.online_gen_seen {
             self.online_gen_seen = online_gen;
-            self.index.invalidate_provisional();
+
             // Re-materialize the visible chapter and smoothly re-anchor if its block count changed.
             let (_, splice) = self.index.chapter_blocks(library, anchor_chapter);
             if let Some((old_range, new_count)) = splice {
@@ -381,36 +381,41 @@ impl ReaderState {
         study: &mut StudyStore,
         library: &Library,
         columns: &[String],
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         match &self.selection {
-            ReaderSelection::None => false,
+            ReaderSelection::None => Ok(false),
             ReaderSelection::Verses { .. } => {
-                let Some((lo, hi)) = self.selection.verse_range() else { return false };
+                let Some((lo, hi)) = self.selection.verse_range() else { return Ok(false) };
                 let span = TextSpan::verses(lo, hi);
                 let col_id = columns.first().map(String::as_str).unwrap_or("");
-                let _ = study.highlight_span(&span, color, |v| verse_text_in(library, col_id, v));
-                true
+                study.highlight_span(&span, color, |v| verse_text_in(library, col_id, v))?;
+                Ok(true)
             }
             ReaderSelection::Text { column, .. } => {
-                let Some(span) = self.selection.text_span() else { return false };
+                let Some(span) = self.selection.text_span() else { return Ok(false) };
                 let col_id =
                     columns.get(*column).or_else(|| columns.first()).map(String::as_str).unwrap_or("");
-                let _ = study.highlight_span(&span, color, |v| verse_text_in(library, col_id, v));
-                true
+                study.highlight_span(&span, color, |v| verse_text_in(library, col_id, v))?;
+                Ok(true)
             }
         }
     }
 
     /// Toggles bookmarks on the selected verse(s), returning whether the primary verse is now bookmarked.
-    pub fn toggle_bookmark(&self, study: &mut StudyStore) -> Option<bool> {
-        let (lo, hi) = self.selection.verse_range()?;
-        let primary_on = study.toggle_bookmark(lo).ok()?;
-        let span = TextSpan::verses(lo, hi);
-        for v in span.refs().into_iter().skip(1) {
-            let _ =
-                if primary_on { study.set_bookmark(v, None) } else { study.toggle_bookmark(v).map(|_| ()) };
+    pub fn toggle_bookmark(&self, study: &mut StudyStore) -> anyhow::Result<Option<bool>> {
+        let Some((lo, hi)) = self.selection.verse_range() else { return Ok(None) };
+        if lo == hi {
+            return study.toggle_bookmark(lo).map(Some);
         }
-        Some(primary_on)
+        study.atomic(|s| {
+            let add = !s.is_bookmarked(lo);
+            for v in TextSpan::verses(lo, hi).refs() {
+                if s.is_bookmarked(v) != add {
+                    s.toggle_bookmark(v)?;
+                }
+            }
+            Ok(Some(add))
+        })
     }
 
     /// Formats the active selection for copying to the clipboard.
@@ -1279,6 +1284,24 @@ mod tests {
         vcx.run_until_parked();
         let anchored_last = harness.update(&mut vcx, |h, _| h.reader.visible_anchor(&h.library));
         assert_eq!(anchored_last.map(|(c, _)| c), Some(ChapterIdx::LAST));
+
+        // A real pointer event must move the viewport back up from Revelation 22.
+        let list = harness.update(&mut vcx, |h, _| h.reader.list_state.clone());
+        let before = list.logical_scroll_top();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: list.viewport_bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(360.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        vcx.run_until_parked();
+        let after = list.logical_scroll_top();
+        assert!(
+            after.item_ix < before.item_ix
+                || (after.item_ix == before.item_ix && after.offset_in_item < before.offset_in_item),
+            "{before:?} -> {after:?}"
+        );
     }
 
     #[gpui::test]
@@ -1302,7 +1325,7 @@ mod tests {
         assert_eq!(reader.selection.verse_range(), Some((v16, v17)));
 
         // Highlight whole verse range yellow, verify persistence in StudyStore.
-        assert!(reader.apply_highlight(Some(HighlightColor::Yellow), &mut study, &library, &cols));
+        assert!(reader.apply_highlight(Some(HighlightColor::Yellow), &mut study, &library, &cols).unwrap());
         assert_eq!(study.highlight(v16), Some(HighlightColor::Yellow));
         assert_eq!(study.highlight(v17), Some(HighlightColor::Yellow));
 
@@ -1313,11 +1336,11 @@ mod tests {
         let span = reader.selection.text_span().expect("word drag creates TextSpan");
         assert_eq!(span.first, v16);
         assert!(span.end > span.start);
-        assert!(reader.apply_highlight(Some(HighlightColor::Blue), &mut study, &library, &cols));
+        assert!(reader.apply_highlight(Some(HighlightColor::Blue), &mut study, &library, &cols).unwrap());
         assert!(study.highlight_parts(v16).iter().any(|h| h.color == HighlightColor::Blue));
 
         // 3. Toggle bookmark on selected verse.
-        assert_eq!(reader.toggle_bookmark(&mut study), Some(true));
+        assert_eq!(reader.toggle_bookmark(&mut study).unwrap(), Some(true));
         assert!(study.is_bookmarked(v16));
 
         // 4. Parallel columns render cleanly in TestAppContext window.

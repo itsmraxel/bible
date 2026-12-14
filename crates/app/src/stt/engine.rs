@@ -140,6 +140,9 @@ pub fn configure_accelerator() -> bool {
 
 /// Loads the requested ONNX model from `<data_dir>/models/<model-dir>`.
 pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result<Box<dyn LocalTranscriber>> {
+    if !super::hardware::fits(model, super::hardware::available_mib()) {
+        anyhow::bail!(super::hardware::LOW_MEMORY);
+    }
     let use_buckets = configure_accelerator();
     let dir = models::model_dir(data_dir, model);
     if !models::is_installed(data_dir, model) {
@@ -148,7 +151,7 @@ pub fn load_transcriber(data_dir: &std::path::Path, model: SttModelId) -> Result
             model.label()
         );
     }
-    let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 6)).unwrap_or(4);
+    let threads = super::hardware::current_profile().logical_cores.saturating_sub(1).clamp(1, 6);
     let speech: Box<dyn SpeechModel> = match model {
         SttModelId::ParakeetV3Int8 => {
             let m = ParakeetModel::load(&dir, &Quantization::Int8)
@@ -295,8 +298,10 @@ struct InferenceQueue {
 impl InferenceQueue {
     fn push(&mut self, samples: Vec<f32>, is_final: bool) {
         if is_final {
-            if self.finals.len() >= MAX_PENDING_FINALS {
-                self.finals.pop_front();
+            if self.finals.len() >= MAX_PENDING_FINALS
+                && let Some(lost) = self.finals.pop_front()
+            {
+                super::audio::SPEECH_LOSS.fetch_add(lost.len() as u64, Ordering::Relaxed);
             }
             self.finals.push_back(samples);
             // Any earlier interim snapshot is superseded by this finalized utterance.
@@ -357,7 +362,9 @@ pub fn spawn_worker(
                     let mut last_vad_silence_bucket = 0u32;
                     let enqueue = |samples: &[f32], is_final: bool| {
                         let (lock, cvar) = &*queue_ingest;
-                        if let Ok(mut q) = lock.lock() {
+                        if let Ok(mut q) = lock.lock()
+                            && (is_final || q.finals.is_empty())
+                        {
                             q.push(samples.to_vec(), is_final);
                             cvar.notify_one();
                         }
@@ -445,12 +452,24 @@ pub fn spawn_worker(
                 if stop_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Ok(text) = transcriber.transcribe_16k(&samples) {
-                    let cleaned = bible_core::speech_match::normalize_bible_transcript(text.trim());
-                    if !cleaned.is_empty() {
-                        let _ = event_tx.send(SttEvent::Transcript { text: cleaned, is_final });
-                        wake();
+                match transcriber.transcribe_16k(&samples) {
+                    Ok(text) => {
+                        let cleaned = bible_core::speech_match::normalize_bible_transcript(text.trim());
+                        if !cleaned.is_empty() {
+                            let _ = event_tx.send(SttEvent::Transcript { text: cleaned, is_final });
+                            wake();
+                        }
                     }
+                    Err(e) if is_final => {
+                        stop_flag.store(true, Ordering::Relaxed);
+                        let _ = ingest_handle.join();
+                        let _ = event_tx.send(SttEvent::Status(SttStatus::Error(format!(
+                            "Offline transcription failed: {e}"
+                        ))));
+                        wake();
+                        return;
+                    }
+                    Err(_) => {}
                 }
             }
 

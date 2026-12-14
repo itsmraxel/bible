@@ -930,6 +930,20 @@ impl SettingsState {
     ) -> impl IntoElement {
         let theme = settings.theme;
         let hw = hardware::recommendation();
+        let available = hardware::recent_available_mib();
+        let recommended = if hardware::fits(hw.model, available) {
+            Some(hw.model)
+        } else {
+            SttModelId::ALL.into_iter().rev().find(|&m| hardware::fits(m, available))
+        };
+        let guidance = match recommended {
+            Some(m) => format!(
+                "{} · Recommended for offline transcription · {}. If memory is low at startup, the app tries a smaller installed model.",
+                hw.computer_summary,
+                m.short_label()
+            ),
+            None => hardware::LOW_MEMORY.to_owned(),
+        };
         let devices = stt.input_devices().to_vec();
         let cb_dual = cb.clone();
         let cb_single = cb.clone();
@@ -1012,11 +1026,7 @@ impl SettingsState {
             ))
             .child(settings_card(
                 "Local Voice Recognition (ONNX STT)",
-                format!(
-                    "Runs 100% offline. Recommended for your {}: {}.",
-                    hw.computer_summary,
-                    hw.model.tier_label()
-                ),
+                guidance,
                 palette,
                 div()
                     .flex()
@@ -1034,7 +1044,8 @@ impl SettingsState {
                                 .child(format!("Downloading {}: {}", dl.model.tier_label(), dl.summary())),
                         )
                     })
-                    .children(SttModelId::ALL.into_iter().map(|m| {
+                    .children(SttModelId::ALL.into_iter().rev().map(|m| {
+                        let fits = hardware::fits(m, available);
                         let installed = models::is_installed(library.data_dir(), m);
                         let selected = settings.stt_model == m;
                         let downloading = stt.is_downloading(m);
@@ -1065,9 +1076,9 @@ impl SettingsState {
                                                     .text_size(px(text::UI_STRONG.size))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(palette.ink)
-                                                    .child(m.tier_label()),
+                                                    .child(m.short_label()),
                                             )
-                                            .when(m == hw.model, |this| {
+                                            .when(Some(m) == recommended, |this| {
                                                 this.child(Badge::accent("Recommended", palette))
                                             })
                                             .when(installed, |this| {
@@ -1079,7 +1090,8 @@ impl SettingsState {
                                             .font_family(theme::UI_FONT)
                                             .text_size(px(text::SMALL.size))
                                             .text_color(palette.ink_2)
-                                            .child(format!("{} · ~{} MB", m.description(), m.approx_size_mb())),
+                                            .child(m.description())
+                                            .when(!fits, |row| row.child(format!(" · Needs {} MiB available to start", hardware::budget_mib(m)))),
                                     ),
                             )
                             .child(
@@ -1092,11 +1104,12 @@ impl SettingsState {
                                         this.child(
                                             Button::new(
                                                 SharedString::from(format!("stt-use-{m:?}")),
-                                                if selected { "✓ Active" } else { "Select" },
+                                                if selected { "Preferred" } else { "Select" },
                                                 theme,
                                             )
                                             .kind(ButtonKind::Ghost)
                                             .selected(selected)
+                                            .disabled(!fits)
                                             .size(ButtonSize::Compact)
                                             .on_click(move |_, _, cx| {
                                                 cb_sel(SettingsEvent::SelectSttModel(m), cx)
