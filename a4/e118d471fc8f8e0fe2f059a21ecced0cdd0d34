@@ -1,0 +1,26 @@
+crates/app/src/gpui_ui/reader/mod.rs
+  s_b68b49b2222f75::t_f3414e260e23ce 1287-1304
+scripts/bench-startup.sh
+  s_b68b49b2222f75::t_13d7612dd2b830 36-45
+  s_b68b49b2222f75::t_27eb4bc087d6f6 50-51
+crates/app/src/gpui_ui/shell.rs
+  s_b68b49b2222f75::t_91e0cb27d1dc54 258-262,1964,2151
+crates/app/src/probe.rs
+  s_b68b49b2222f75::t_6c7361c5571eb3 81,96,112,117-122,130,133,137,264,269-270,272-281
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a4e118d471fc8f8e0fe2f059a21ecced0cdd0d34",
+  "prompts": {},
+  "sessions": {
+    "s_b68b49b2222f75": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27566-0485-7f50-929f-ad3de77fa16e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
