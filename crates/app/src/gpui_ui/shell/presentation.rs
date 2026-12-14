@@ -42,10 +42,7 @@ impl BibleAppShell {
         if let Some(b) = &self.backend {
             let stt = &mut self.stt;
             self.presenter_model.update(cx, |m, cx| {
-                m.sync_snapshot(&b.library, &b.settings, stt, online_gen);
-                if stage_changed {
-                    cx.notify();
-                }
+                m.refresh(&b.library, &b.settings, stt, online_gen, stage_changed, cx);
             });
         }
     }

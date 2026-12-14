@@ -299,6 +299,8 @@ Measured with `cargo bench -p hephzibah-bible --bench layout` on Apple Silicon:
 Build the release binary before measuring startup, scrolling or sidebar toggles. Keep the window visible during each run.
 
 ```sh
+cargo test -p bible-core memory_budget -- --nocapture  # local and online buffer sizes
+cargo test -p hephzibah-bible --lib sustained_recording -- --ignored  # 173 MB temporary WAV
 cargo bench -p bible-core                # search, decoding, references, SQLite
 cargo bench -p hephzibah-bible           # GPUI 1,189-chapter BibleIndex & Psalm 119 block build
 cargo build --release --locked -p hephzibah-bible
@@ -307,6 +309,8 @@ PROFILE=populated RUNS=3 scripts/bench-startup.sh  # 10,000 notes and 200 synthe
 scripts/bench-sidebar.sh                 # sidebar open/close frame pacing probe
 hephzibah-bible search "love one another"
 ```
+
+Changing reader columns releases the library’s inactive local translations and their search indexes. Existing readers can finish using their copies. Inactive online chapters leave RAM and can reload from the provider’s disk cache while valid. The memory tests count translation buffer capacities and search payloads. They exclude metadata, allocator overhead, and GPUI. The online tests use synthetic passages and a local HTTP server.
 
 The startup report separates background database and translation work from elapsed time to the next GPUI frame callback. The callback approximates when the frame is visible. The scroll report measures shell construction, intervals between render starts and process peak resident memory. Layout and painting happen after shell construction. Set `FRAMES=60` for a short smoke test. The default run advances one reader block per frame after layout and counts chapters observed at the top of the viewport. This synthetic workload differs from wheel scrolling. A redraw retry after a 250 ms stall increments `redraw_retries` and leaves the delay in the interval data. It does not traverse the entire Bible.
 
