@@ -39,6 +39,8 @@ rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 report["peak_rss_mib"] = round(rss / (1024**2 if sys.platform == "darwin" else 1024), 1)
 if name == "SCROLL":
     assert report["frames"] == int(count) and report["frame_interval_ms"]["p95"] > 0, report
+    if int(count) >= 900:
+        assert report["chapters_crossed"] > 2, report
 print(json.dumps(report))
 PYTHON
 }

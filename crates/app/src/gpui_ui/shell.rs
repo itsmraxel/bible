@@ -1947,11 +1947,22 @@ impl Render for BibleAppShell {
                 });
             });
         }
+        // Count the anchor GPUI laid out on the previous frame. Moving one block
+        // at a time avoids pixel seeks through rows whose heights are unknown.
+        let mut displayed_chapter = None;
         let mut sidebar_delay = None;
         if self.backend.is_some() {
             if self.scroll_probe.is_some() {
-                self.reader.scroll_by(24.0);
-                self.sync_scroll_position(cx);
+                let list = &self.reader.list_state;
+                if list.viewport_bounds().size.height > px(0.) {
+                    let top = list.logical_scroll_top().item_ix;
+                    displayed_chapter = self.reader.index.locate(top).map(|(ch, _)| ch.0);
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: (top + 1).min(list.item_count().saturating_sub(1)),
+                        offset_in_item: px(0.),
+                    });
+                    self.sync_scroll_position(cx);
+                }
             } else if let Some(probe) = &mut self.sidebar_probe {
                 let (toggle, delay) = probe.begin(frame_start);
                 if toggle {
@@ -2128,8 +2139,11 @@ impl Render for BibleAppShell {
                 });
             }
         } else if self.scroll_probe.is_some() && self.backend.is_some() {
-            let ch = self.active_chapter.0;
-            let done = self.scroll_probe.as_mut().and_then(|p| p.record_frame(frame_start, ch));
+            let done = self
+                .scroll_probe
+                .as_mut()
+                .zip(displayed_chapter)
+                .and_then(|(probe, ch)| probe.record_frame(frame_start, ch));
             if let Some(json) = done {
                 println!("{json}");
                 self.scroll_probe = None;

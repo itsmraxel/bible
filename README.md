@@ -308,7 +308,7 @@ scripts/bench-sidebar.sh                 # sidebar open/close frame pacing probe
 hephzibah-bible search "love one another"
 ```
 
-The startup report separates background database and translation work from elapsed time to the next GPUI frame callback. The callback approximates when the frame is visible. The scroll report measures shell construction, intervals between render starts and process peak resident memory. Layout and painting happen after shell construction. Set `FRAMES=60` for a short smoke test. The default run samples consecutive chapters starting at the saved position. It does not traverse the entire Bible.
+The startup report separates background database and translation work from elapsed time to the next GPUI frame callback. The callback approximates when the frame is visible. The scroll report measures shell construction, intervals between render starts and process peak resident memory. Layout and painting happen after shell construction. Set `FRAMES=60` for a short smoke test. The default run advances one reader block per frame after layout and counts chapters observed at the top of the viewport. This synthetic workload differs from wheel scrolling. A redraw retry after a 250 ms stall increments `redraw_retries` and leaves the delay in the interval data. It does not traverse the entire Bible.
 
 ## Study recovery
 
