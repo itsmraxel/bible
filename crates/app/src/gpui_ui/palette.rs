@@ -32,6 +32,8 @@ pub enum PaletteAction {
     ToggleRedLetters,
     TogglePresenter,
     OpenPage(Page),
+    OpenSettings,
+    ShowShortcuts,
     CheckForUpdates,
     MoveUp,
     MoveDown,
@@ -124,7 +126,7 @@ impl PaletteState {
         }
 
         // 3. Built-in commands filtered by query substring.
-        let commands: [(&str, &str, PaletteAction); 15] = [
+        let commands: [(&str, &str, PaletteAction); 17] = [
             ("Toggle Sidebar", "Show or hide navigation panel", PaletteAction::ToggleSidebar),
             ("Toggle Parallel Translations", "Compare translations side by side", PaletteAction::ToggleParallel),
             ("Text & Layout", "Adjust font size, spacing, and reading mode", PaletteAction::ToggleTextFormat),
@@ -134,6 +136,8 @@ impl PaletteState {
             ("Theme: Sepia", "Switch to warm Sepia paper theme", PaletteAction::SetTheme(Theme::Sepia)),
             ("Theme: Dark", "Switch to Dark reading theme", PaletteAction::SetTheme(Theme::Dark)),
             ("Presentation Mode", "Launch distraction-free projection stage", PaletteAction::TogglePresenter),
+            ("Open Settings", "Configure reading, appearance, translations, STT & backups", PaletteAction::OpenSettings),
+            ("Keyboard Shortcuts", "View and customize keyboard shortcuts", PaletteAction::ShowShortcuts),
             ("Translations Library", "Manage bundled, imported, and online editions", PaletteAction::OpenPage(Page::Translations)),
             ("Bookmarks", "Browse saved verse bookmarks", PaletteAction::OpenPage(Page::Bookmarks)),
             ("Highlights", "Browse highlighted passages by colour", PaletteAction::OpenPage(Page::Highlights)),

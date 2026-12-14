@@ -5,12 +5,14 @@
 //! layouts — reusing `bible-core` and the app's non-UI engines untouched.
 
 pub mod actions;
+pub mod overlays;
 pub mod pages;
 pub mod palette;
 pub mod popovers;
 pub mod presenter;
 pub mod primitives;
 pub mod reader;
+pub mod settings;
 pub mod shell;
 pub mod sidebar;
 pub mod text_input;
