@@ -1,0 +1,22 @@
+.github/workflows/ci.yml
+  h_f2e9db15305491 123,143-171
+crates/app/src/gpui_ui/actions.rs
+  h_f2e9db15305491 77,89,166
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 92,189,461-464,481,1436-1456,1992-2000,3169,3433-3443,3445,3472-3473,3586-3587,3647-3652
+crates/app/src/stt/hardware.rs
+  h_f2e9db15305491 32,219,222-231
+scripts/bundle-macos.sh
+  h_f2e9db15305491 58-69,152-155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e55c399da2788b2b541f4b3f712c10c02f7e8dc1",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
