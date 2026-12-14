@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bible_core::books::{
     BIBLE_SECTIONS, BOOK_COUNT, BibleSection, BookId, ChapterIdx, FIRST_NT_BOOK, VerseRef,
@@ -25,12 +26,26 @@ static TESTAMENTS: [BibleSection; 2] = [
     BibleSection { name: "New Testament", first: FIRST_NT_BOOK, last: BookId::REVELATION },
 ];
 
-/// One search match rendered in the Sidebar Search tab.
-#[derive(Debug, Clone)]
-pub struct SearchHit {
-    pub vref: VerseRef,
-    pub label: SharedString,
-    pub snippet: SharedString,
+#[derive(Default, Clone)]
+pub struct Matches {
+    translation: Option<Arc<bible_core::Translation>>,
+    indices: Arc<[u32]>,
+    elapsed_ms: f32,
+}
+
+impl Matches {
+    pub fn run(trans: Arc<bible_core::Translation>, q: &str, scope: Scope, whole: bool) -> Self {
+        let result = search::run(&trans, q.trim(), scope, whole);
+        Self {
+            translation: Some(trans),
+            indices: result.verses.into(),
+            elapsed_ms: result.elapsed.as_secs_f32() * 1000.,
+        }
+    }
+    pub fn verse(&self, i: usize) -> Option<VerseRef> {
+        let v = self.translation.as_ref()?.verse_view(*self.indices.get(i)?)?;
+        Some(VerseRef::new(v.chapter.book(), v.chapter.chapter(), v.number))
+    }
 }
 
 type SidebarCallback = Rc<dyn Fn(SidebarEvent, &mut App)>;
@@ -59,7 +74,8 @@ pub struct SidebarState {
     pub expanded_book: Option<BookId>,
     pub collapsed_groups: HashSet<&'static str>,
     pub search_scope: Scope,
-    pub search_hits: Vec<SearchHit>,
+    pub search_hits: Matches,
+    pub searching: bool,
     pub search_total: usize,
     pub search_active_hit: Option<usize>,
     pub search_elapsed_ms: f32,
@@ -76,7 +92,8 @@ impl SidebarState {
             expanded_book: Some(BookId(42)), // John expanded initially
             collapsed_groups: HashSet::new(),
             search_scope: Scope::All,
-            search_hits: Vec::new(),
+            search_hits: Matches::default(),
+            searching: false,
             search_total: 0,
             search_active_hit: None,
             search_elapsed_ms: 0.0,
@@ -88,40 +105,20 @@ impl SidebarState {
         self.search_input.update(cx, |i, cx| i.set_theme(theme, cx));
     }
 
-    /// Runs live `bible-core` SIMD search for the active translation and updates cached hits.
-    pub fn run_search(&mut self, query: &str, library: &Library, settings: &Settings) {
-        let trimmed = query.trim();
-        self.search_hits.clear();
-        self.search_total = 0;
+    pub fn set_matches(&mut self, hits: Matches) {
+        self.search_total = hits.indices.len();
+        self.search_elapsed_ms = hits.elapsed_ms;
+        self.search_hits = hits;
         self.search_active_hit = None;
-        self.search_elapsed_ms = 0.0;
-        if trimmed.is_empty() {
-            return;
-        }
-        let Ok(trans) =
-            library.load(&settings.translation).or_else(|_| library.load(bible_core::bundled::DEFAULT_ID))
-        else {
-            return;
-        };
-        let outcome = search::run(&trans, trimmed, self.search_scope, settings.whole_words);
-        self.search_total = outcome.verses.len();
-        self.search_elapsed_ms = outcome.elapsed.as_secs_f32() * 1000.0;
-        for &idx in outcome.verses.iter().take(200) {
-            if let Some(vv) = trans.verse_view(idx) {
-                let vref = VerseRef::new(vv.chapter.book(), vv.chapter.chapter(), vv.number);
-                let label = format!("{} {}:{}", trans.meta.ref_name(vref.book), vref.chapter, vref.verse);
-                let snippet: String = vv.text.chars().take(120).collect();
-                self.search_hits.push(SearchHit { vref, label: label.into(), snippet: snippet.into() });
-            }
-        }
+        self.searching = false;
     }
 
     /// Steps through search results (`delta = 1` next, `-1` prev) and returns the target verse.
     pub fn step_search(&mut self, delta: i32) -> Option<VerseRef> {
-        if self.search_hits.is_empty() {
+        if self.search_total == 0 {
             return None;
         }
-        let len = self.search_hits.len() as i32;
+        let len = self.search_total as i32;
         let next = match self.search_active_hit {
             None => {
                 if delta >= 0 {
@@ -133,7 +130,7 @@ impl SidebarState {
             Some(cur) => (cur as i32 + delta).rem_euclid(len),
         } as usize;
         self.search_active_hit = Some(next);
-        self.search_hits.get(next).map(|h| h.vref)
+        self.search_hits.verse(next)
     }
 
     /// Subscribes to filter/search `TextInputEvent`s on the parent entity.
@@ -511,6 +508,9 @@ impl SidebarState {
         is_dark: bool,
         cb: SidebarCallback,
     ) -> impl IntoElement {
+        let hits = self.search_hits.clone();
+        let current = self.search_active_hit;
+
         let cur_book = active_chapter.book();
         let scopes = [
             (Scope::All, "All"),
@@ -595,7 +595,6 @@ impl SidebarState {
                     .id("sb-search-results")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .p(px(space::S2))
                     .flex()
                     .flex_col()
@@ -610,47 +609,91 @@ impl SidebarState {
                                 .child("Type a word, phrase, or reference to search the active translation."),
                         )
                     })
-                    .when(!query.is_empty() && self.search_hits.is_empty(), |this| {
+                    .when(!query.is_empty() && self.search_total == 0, |this| {
                         this.child(
                             div()
                                 .p(px(space::S3))
                                 .font_family(theme::UI_FONT)
                                 .text_size(px(text::SMALL.size))
                                 .text_color(palette.ink_2)
-                                .child("No matching verses in this scope."),
+                                .child(if self.searching {
+                                    "Searching…"
+                                } else {
+                                    "No matching verses in this scope."
+                                }),
                         )
                     })
-                    .children(self.search_hits.iter().enumerate().map(|(i, hit)| {
-                        let cb_hit = cb.clone();
-                        let active = self.search_active_hit == Some(i);
-                        div()
-                            .id(SharedString::from(format!("sb-hit-{i}")))
-                            .p(px(space::S2))
-                            .rounded(px(radius::SM))
-                            .cursor_pointer()
-                            .bg(if active { palette.accent_soft } else { gpui::transparent_black() })
-                            .hover(move |s| if active { s } else { s.bg(palette.hover_wash(is_dark)) })
-                            .on_click(move |_, _, cx| cb_hit(SidebarEvent::SelectSearchHit(i), cx))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .font_family(theme::UI_FONT)
-                                    .text_size(px(text::SMALL.size))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { palette.accent } else { palette.ink })
-                                    .child(hit.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(theme::READING_FONT)
-                                    .text_size(px(text::SNIPPET_SM.size))
-                                    .line_height(px(text::SNIPPET_SM.line_height))
-                                    .text_color(palette.ink_2)
-                                    .child(hit.snippet.clone()),
-                            )
-                    })),
+                    .when(self.search_total > 0, |this| {
+                        this.child(
+                            gpui::uniform_list("search-rows", self.search_total, move |range, _, _| {
+                                range
+                                    .filter_map(|i| {
+                                        let trans = hits.translation.as_ref()?;
+                                        let v = hits.verse(i)?;
+                                        let label = format!(
+                                            "{} {}:{}",
+                                            trans.meta.ref_name(v.book),
+                                            v.chapter,
+                                            v.verse
+                                        );
+                                        let snippet: String = trans
+                                            .verse_view(hits.indices[i])?
+                                            .text
+                                            .chars()
+                                            .take(120)
+                                            .collect();
+                                        let cb_hit = cb.clone();
+                                        let active = current == Some(i);
+                                        Some(
+                                            div()
+                                                .h(px(76.))
+                                                .overflow_hidden()
+                                                .id(SharedString::from(format!("sb-hit-{i}")))
+                                                .p(px(space::S2))
+                                                .rounded(px(radius::SM))
+                                                .cursor_pointer()
+                                                .bg(if active {
+                                                    palette.accent_soft
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(move |s| {
+                                                    if active { s } else { s.bg(palette.hover_wash(is_dark)) }
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    cb_hit(SidebarEvent::SelectSearchHit(i), cx)
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::UI_FONT)
+                                                        .text_size(px(text::SMALL.size))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if active {
+                                                            palette.accent
+                                                        } else {
+                                                            palette.ink
+                                                        })
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(theme::READING_FONT)
+                                                        .text_size(px(text::SNIPPET_SM.size))
+                                                        .line_height(px(text::SNIPPET_SM.line_height))
+                                                        .text_color(palette.ink_2)
+                                                        .child(snippet),
+                                                ),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .flex_1()
+                            .min_h_0(),
+                        )
+                    }),
             )
     }
 
@@ -736,7 +779,12 @@ mod tests {
         let settings = Settings::default();
 
         let mut sb = cx.update(|cx| SidebarState::new(Theme::Light, cx));
-        sb.run_search("shepherd", &library, &settings);
+        sb.set_matches(Matches::run(
+            library.load(&settings.translation).unwrap(),
+            "shepherd",
+            sb.search_scope,
+            settings.whole_words,
+        ));
         assert!(sb.search_total > 10, "expected matches for 'shepherd' in bundled KJV");
         let first = sb.step_search(1).expect("first hit");
         let second = sb.step_search(1).expect("second hit");

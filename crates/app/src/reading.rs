@@ -1,8 +1,6 @@
 //! Reading history: how long each chapter was read and how far, saved as the reader moves on.
 //!
-//! Time counts while the window has focus, between frames up to a couple of minutes apart (egui
-//! only draws when something changes, and reading a screenful changes nothing). A session shorter
-//! than a few seconds — paging past a chapter — isn't kept.
+//! Count focused reader time between navigation, focus and periodic checkpoint events.
 
 use bible_core::books::ChapterIdx;
 use bible_core::library::Library;
@@ -21,6 +19,7 @@ pub struct Tracker {
     seconds: f64,
     last: Option<f64>,
     saved_at: f64,
+    pub save_error: Option<String>,
 }
 
 impl Tracker {
@@ -36,12 +35,14 @@ impl Tracker {
         library: &Library,
         study: &mut StudyStore,
     ) {
+        self.advance(time, focused);
         let same = self
             .session
             .as_ref()
             .is_some_and(|s| s.chapter_idx() == Some(chapter) && s.translation == translation);
         if !same {
             self.finish(study);
+            self.last = Some(time);
             let verses = library
                 .load(translation)
                 .ok()
@@ -59,6 +60,17 @@ impl Tracker {
             self.seconds = 0.0;
             self.saved_at = time;
         }
+        if let Some(s) = &mut self.session {
+            s.furthest = s.furthest.max(furthest);
+            s.seconds = self.seconds as u32;
+        }
+        if time - self.saved_at >= SAVE_EVERY {
+            self.save(study);
+            self.saved_at = time;
+        }
+    }
+
+    fn advance(&mut self, time: f64, focused: bool) {
         if let Some(last) = self.last
             && focused
         {
@@ -69,20 +81,21 @@ impl Tracker {
         }
         self.last = Some(time);
         if let Some(s) = &mut self.session {
-            s.furthest = s.furthest.max(furthest);
             s.seconds = self.seconds as u32;
-        }
-        if time - self.saved_at > SAVE_EVERY {
-            self.save(study);
-            self.saved_at = time;
         }
     }
 
-    fn save(&self, study: &mut StudyStore) {
+    pub fn finish_at(&mut self, time: f64, study: &mut StudyStore) {
+        self.advance(time, true);
+        self.finish(study);
+    }
+
+    fn save(&mut self, study: &mut StudyStore) {
         if let Some(s) = &self.session
             && self.seconds >= MIN_SECONDS
         {
-            let _ = study.record_reading(s);
+            self.save_error =
+                study.record_reading(s).err().map(|e| format!("Could not save reading history. {e}"));
         }
     }
 
@@ -90,5 +103,26 @@ impl Tracker {
     pub fn finish(&mut self, study: &mut StudyStore) {
         self.save(study);
         self.session = None;
+        self.last = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn time_stays_with_previous_chapter_and_blur_ends_session() {
+        let mut study = StudyStore::new();
+        let dir = std::env::temp_dir().join(format!("heph-reading-{}", std::process::id()));
+        let lib = Library::open(&dir, std::sync::Arc::new(|| {}));
+        let mut tracker = Tracker::default();
+        tracker.tick(0., true, ChapterIdx(0), 1, "kjv", &lib, &mut study);
+        tracker.tick(12., true, ChapterIdx(1), 2, "kjv", &lib, &mut study);
+        tracker.finish_at(15., &mut study);
+        tracker.tick(90., true, ChapterIdx(1), 3, "kjv", &lib, &mut study);
+        tracker.finish_at(91., &mut study);
+        let rows = study.reading_since(0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].chapter, rows[0].seconds), (1, 12));
     }
 }

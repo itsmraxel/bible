@@ -251,8 +251,8 @@ pub struct ChapterBlocks {
     pub blocks: Vec<ReaderBlock>,
     /// Sorted `(verse_number, local_block_idx)` for instant verse jumps.
     pub verse_to_block: Vec<(u8, usize)>,
-    /// Whether this chapter's primary translation was still loading (provisional placeholder).
-    pub provisional: bool,
+    /// Only revisit columns still loading when this block was built.
+    pending_columns: Vec<usize>,
 }
 
 impl ChapterBlocks {
@@ -386,16 +386,16 @@ impl BibleIndex {
         library: &Library,
         ch: ChapterIdx,
     ) -> (Arc<ChapterBlocks>, Option<(Range<usize>, usize)>) {
-        let needs_rebuild = match self.cache.get(&ch) {
-            Some(cached) if !cached.provisional => false,
-            Some(_) => {
-                // Re-check once every configured column is no longer pending.
-                self.config.columns.iter().all(|id| !matches!(library.chapter(id, ch), Chapter::Pending))
+        if let Some(hit) = self.cache.get(&ch)
+            && hit
+                .pending_columns
+                .iter()
+                .all(|&idx| matches!(library.chapter(&self.config.columns[idx], ch), Chapter::Pending))
+        {
+            if self.lru.back() != Some(&ch) {
+                self.lru.retain(|&c| c != ch);
+                self.lru.push_back(ch);
             }
-            None => true,
-        };
-
-        if !needs_rebuild && let Some(hit) = self.cache.get(&ch) {
             return (hit.clone(), None);
         }
 
@@ -422,12 +422,6 @@ impl BibleIndex {
             }
         }
         (built, splice)
-    }
-
-    /// Invalidates all cached provisional chapters (called when `online_generation` bumps).
-    pub fn invalidate_provisional(&mut self) {
-        self.cache.retain(|_, v| !v.provisional);
-        self.lru.retain(|c| self.cache.contains_key(c));
     }
 
     /// Finds the exact global `ListState` item index for `(ch, verse)`.
@@ -588,7 +582,6 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
 
     // Parallel multi-column layout.
     if config.columns.len() > 1 {
-        let mut provisional = false;
         let col_headers: Vec<(String, String)> = config
             .columns
             .iter()
@@ -600,11 +593,11 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
         blocks.push(ReaderBlock::ParallelHeader { chapter: ch, columns: col_headers });
 
         let col_chapters: Vec<Chapter> = config.columns.iter().map(|id| library.chapter(id, ch)).collect();
-        for c in &col_chapters {
-            if matches!(c, Chapter::Pending) {
-                provisional = true;
-            }
-        }
+        let pending_columns = col_chapters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| matches!(c, Chapter::Pending).then_some(i))
+            .collect();
         let max_verse = col_chapters
             .iter()
             .filter_map(|c| match c {
@@ -699,17 +692,17 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
         }
 
         blocks.push(ReaderBlock::ChapterSpacer { chapter: ch });
-        return ChapterBlocks { chapter: ch, blocks, verse_to_block, provisional };
+        return ChapterBlocks { chapter: ch, blocks, verse_to_block, pending_columns };
     }
 
     // Single-column layout.
     let chapter_state = library.chapter(primary_id, ch);
-    let (trans, provisional) = match chapter_state {
-        Chapter::Ready(t) => (t, false),
+    let (trans, pending_columns) = match chapter_state {
+        Chapter::Ready(t) => (t, vec![]),
         Chapter::Pending => {
             blocks.push(ReaderBlock::StatusMessage { chapter: ch, message: "Loading chapter…".into() });
             blocks.push(ReaderBlock::ChapterSpacer { chapter: ch });
-            return ChapterBlocks { chapter: ch, blocks, verse_to_block, provisional: true };
+            return ChapterBlocks { chapter: ch, blocks, verse_to_block, pending_columns: vec![0] };
         }
         Chapter::NoKey => {
             blocks.push(ReaderBlock::StatusMessage {
@@ -717,12 +710,12 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
                 message: "Add an API key in Settings › Translations to read this edition.".into(),
             });
             blocks.push(ReaderBlock::ChapterSpacer { chapter: ch });
-            return ChapterBlocks { chapter: ch, blocks, verse_to_block, provisional: false };
+            return ChapterBlocks { chapter: ch, blocks, verse_to_block, pending_columns: vec![] };
         }
         Chapter::Failed(err) => {
             blocks.push(ReaderBlock::StatusMessage { chapter: ch, message: err.into() });
             blocks.push(ReaderBlock::ChapterSpacer { chapter: ch });
-            return ChapterBlocks { chapter: ch, blocks, verse_to_block, provisional: false };
+            return ChapterBlocks { chapter: ch, blocks, verse_to_block, pending_columns: vec![] };
         }
         Chapter::Missing => {
             blocks.push(ReaderBlock::StatusMessage {
@@ -730,7 +723,7 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
                 message: "This chapter is not included in the selected translation.".into(),
             });
             blocks.push(ReaderBlock::ChapterSpacer { chapter: ch });
-            return ChapterBlocks { chapter: ch, blocks, verse_to_block, provisional: false };
+            return ChapterBlocks { chapter: ch, blocks, verse_to_block, pending_columns: vec![] };
         }
     };
 
@@ -741,7 +734,7 @@ pub fn build_chapter_blocks(library: &Library, ch: ChapterIdx, config: &BlockCon
     }
 
     blocks.push(ReaderBlock::ChapterSpacer { chapter: ch });
-    ChapterBlocks { chapter: ch, blocks, verse_to_block, provisional }
+    ChapterBlocks { chapter: ch, blocks, verse_to_block, pending_columns }
 }
 
 fn build_verse_per_line_blocks(
@@ -1265,6 +1258,20 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         Library::open(&dir, Arc::new(|| {}))
+    }
+
+    #[test]
+    fn repeated_access_protects_a_chapter_from_eviction() {
+        let lib = test_library();
+        let mut index =
+            BibleIndex::build(&lib, BlockConfig::from_settings(&["kjv".into()], &Default::default()));
+        index.max_cached = 2;
+        let first = index.chapter_blocks(&lib, ChapterIdx(0)).0;
+        index.chapter_blocks(&lib, ChapterIdx(1));
+        index.chapter_blocks(&lib, ChapterIdx(0));
+        index.chapter_blocks(&lib, ChapterIdx(2));
+        assert!(Arc::ptr_eq(&first, &index.chapter_blocks(&lib, ChapterIdx(0)).0));
+        assert!(!index.cache.contains_key(&ChapterIdx(1)));
     }
 
     #[test]

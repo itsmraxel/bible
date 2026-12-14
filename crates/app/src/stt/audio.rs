@@ -12,7 +12,7 @@
 //! 2. **48 kHz mono `f32`** → optional live 6-hour-capable crash-safe Sermon WAV recorder (hot-attachable)
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -33,6 +33,29 @@ pub const RECORDING_SAMPLE_RATE: u32 = 48_000;
 
 /// Hot-attachable 48 kHz conditioned recording sink (shared between `AudioCapture` and `SermonRecorder`).
 pub type RecorderSink = Arc<Mutex<Option<SyncSender<Vec<f32>>>>>;
+
+// The desktop process owns one capture controller. Producers never wait on a full queue.
+static RECORDING_LOSS: AtomicU64 = AtomicU64::new(0);
+static SPEECH_LOSS: AtomicU64 = AtomicU64::new(0);
+
+fn offer(tx: &SyncSender<Vec<f32>>, samples: Vec<f32>, loss: &AtomicU64) {
+    if let Err(std::sync::mpsc::TrySendError::Full(chunk)) = tx.try_send(samples) {
+        loss.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_losses() -> (u64, u64) {
+    (RECORDING_LOSS.swap(0, Ordering::Relaxed), SPEECH_LOSS.swap(0, Ordering::Relaxed))
+}
+
+#[test]
+fn saturation_counts_samples_without_blocking() {
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    let lost = AtomicU64::new(0);
+    offer(&tx, vec![0.; 3], &lost);
+    offer(&tx, vec![0.; 7], &lost);
+    assert_eq!(lost.load(Ordering::Relaxed), 7);
+}
 
 /// Which audio source(s) to capture for live speech tracking and sermon recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -499,12 +522,12 @@ impl AudioCapture {
                             if let Ok(guard) = recorder_sink.try_lock()
                                 && let Some(rec_tx) = guard.as_ref()
                             {
-                                let _ = rec_tx.try_send(mixed.clone());
+                                offer(rec_tx, mixed.clone(), &RECORDING_LOSS);
                             }
                             if let Some(tx) = &stt_tx {
                                 let at16 = to_16k.process(&mixed);
                                 if !at16.is_empty() {
-                                    let _ = tx.try_send(at16);
+                                    offer(tx, at16, &SPEECH_LOSS);
                                 }
                             }
                         }
@@ -655,7 +678,7 @@ impl SingleSourcePipeline {
         {
             let at48 = self.to_48k.process(&self.scratch);
             if !at48.is_empty() {
-                let _ = rec_tx.try_send(at48);
+                offer(rec_tx, at48, &RECORDING_LOSS);
             }
         }
 
@@ -663,7 +686,7 @@ impl SingleSourcePipeline {
         if let Some(tx) = &self.stt_tx {
             let at16 = self.to_16k.process(&self.scratch);
             if !at16.is_empty() {
-                let _ = tx.try_send(at16);
+                offer(tx, at16, &SPEECH_LOSS);
             }
         }
     }

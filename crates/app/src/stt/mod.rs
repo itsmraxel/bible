@@ -226,18 +226,6 @@ impl SttController {
         self.devices_cache = Some(audio::list_input_devices());
     }
 
-    pub fn recent_sermons(&mut self, data_dir: &Path) -> &[SermonSummary] {
-        self.session_recorder.recent_sermons(data_dir)
-    }
-
-    pub fn sermon_count(&mut self, data_dir: &Path) -> usize {
-        self.session_recorder.recent_sermons(data_dir).len()
-    }
-
-    pub fn refresh_sermons(&mut self) {
-        self.session_recorder.refresh_sermons();
-    }
-
     pub fn is_downloading(&self, model: SttModelId) -> bool {
         self.download.as_ref().is_some_and(|d| d.model == model)
     }

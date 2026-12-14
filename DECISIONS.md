@@ -10,14 +10,14 @@ The desktop app originally prototyped on `egui`/`eframe` before cutting over cle
 
 | Option | Typography | Layout & Speed | Why chosen / not chosen |
 |---|---|---|---|
-| **GPUI 0.3** ✔ | Native Core Text (macOS) / DirectWrite (Windows) / cosmic-text (Linux) via `StyledText` + `HighlightStyle` + `TextLayout` | Taffy Flexbox, GPU-accelerated Metal/DX12/Vulkan, variable-height `ListState` virtualization, native `cx.set_menus` / `TitlebarOptions` / `cx.open_window` | Selected: delivers 120 FPS smooth scroll, GPU-native `linear_gradient` fade masks, crisp responsive layouts down to 620 × 420, and true native multi-window projection without FFI hacks. |
+| **GPUI 0.3** ✔ | Native Core Text (macOS) / DirectWrite (Windows) / cosmic-text (Linux) via `StyledText` + `HighlightStyle` + `TextLayout` | Taffy Flexbox, GPU-accelerated Metal/DX12/Vulkan, variable-height `ListState` virtualization, native `cx.set_menus` / `TitlebarOptions` / `cx.open_window` | Selected: targets smooth scrolling at 120 Hz, GPU-native `linear_gradient` fade masks, crisp responsive layouts down to 620 × 420, and true native multi-window projection without FFI hacks. |
 | egui (eframe) *(retired)* | HarfRust + skrifa CPU rasterization | Immediate-mode layout without real Flexbox; needed `muda`, `NSToolbar`/`NoDragView` AppKit workarounds, and secondary viewport shims | Replaced in the GPUI transition to simplify windowing/menus, eliminate manual pixel layout hacks, and unlock GPU-native fade masks and smooth 120 Hz rendering. |
 | iced | Good (`cosmic-text`) | Retained Elm tree | Virtualized 31,102-verse rich-text selection and custom multi-window live stage projection are much cleaner in GPUI's entity/view architecture. |
 | Tauri / Electron | Browser-grade | WebView start-up & memory | 100+ MB footprint and slow first paint contradict the instant-startup goal. |
 
 Key GPUI architectural choices:
 
-- **Block-level `ListState` virtualization across all 1,189 chapters.** `BibleIndex` builds an O(log 1,189) prefix-sum index across all 1,189 chapters in < 1 ms and caches materialized `ChapterBlocks` in a bounded LRU. Huge chapters like Psalm 119 split into granular paragraph/poetry/verse blocks so scrolling stays at 120 FPS and window resizes reflow smoothly via Taffy Flexbox without losing reading position.
+- **Block-level `ListState` virtualization across all 1,189 chapters.** `BibleIndex` builds an O(log 1,189) prefix-sum index across all 1,189 chapters in < 1 ms and caches materialized `ChapterBlocks` in a bounded LRU. Huge chapters like Psalm 119 split into granular paragraph/poetry/verse blocks to target 120 Hz scrolling and window resizes reflow smoothly via Taffy Flexbox without losing reading position.
 - **Allocation-light rich text & selection.** Each block caches base runs (verse numbers, red letters, italics, small-caps `LORD`) and merges dynamic study highlight/selection/search overlays at render time via GPUI `StyledText` + `HighlightStyle` + `TextLayout` hit-testing.
 - **GPU-native fade masks.** Both the scrolling Scripture reader and the Presenter vertical verse wheel composite `linear_gradient` top and bottom edge masks directly on the GPU so text dissolves cleanly at the viewport edges.
 - **Single reusable `TextInput` + design-token codegen.** `crates/app/build.rs` compiles `crates/app/assets/design-tokens.json` directly into GPUI `Rgba`/`Hsla` palettes, `BoxShadow` elevations, and metric constants (`gpui_tokens.rs`). All UI surfaces compose a small set of `RenderOnce` primitives and one IME-ready `EntityInputHandler` `TextInput` entity without third-party UI kits.
@@ -286,3 +286,16 @@ guide.
 - SWORD modules in versifications other than KJV(A)/NRSV(A) (e.g. Vulgate, Synodal) aren't supported yet;
   deuterocanonical books are skipped everywhere to keep the 66-book grid.
 - Search covers locally available text; online translations are searched via their own sites.
+
+## Post-migration reliability and performance
+
+The [hardening tracker](https://linear.app/ruchs/issue/RUC-272/harden-hephzibah-after-the-gpui-migration) records the implementation and verification work.
+
+- The shell owns navigation, window composition and actions. Modules under `gpui_ui/shell/` handle application lifecycle, backup and recovery, study events, preferences, search, recordings and presentation. The reader and projector retain their native GPUI rendering paths.
+- Multi-row changes run in SQLite transactions. A staged copy isolates the in-memory cache during imports and multi-verse edits. This trades temporary memory for rollback safety. Single-verse operations avoid copying the entire store.
+- Recovery uses a detached study snapshot. Serialization, file sync and a full restore comparison run on the background executor. A generation check prevents erasing newer changes. The generation belongs to this process, so avoid concurrent external writers.
+- Reading time accrues while the reader is active. Scrolling replaces a pending 500 ms position save. Focus loss and shutdown flush position, and session checkpoints run every 20 seconds.
+- Replacing a GPUI task cancels delivery of outdated search, catalog and transcript results. Search keeps indices and builds visible snippets lazily. Study lists virtualize rows from 16 items upward. Filtering and preparing row data can still scale with collection size.
+- The reader cache revisits pending columns on demand and updates recency on hits. The online generation advances once per notification. A wakeup can still refresh the shell.
+- The stage advances transitions on GPUI frame callbacks. Background polling continues for active speech, recording and download work. Telemetry alone does not explicitly notify the projector. Full capture queues count missing samples separately for speech and recording so the UI can report loss.
+- Performance reports distinguish shell construction from frame intervals. Sidebar counters measure reader block renders. Qualify 120 Hz independently on a suitable display, with a second screen for projector latency, a real microphone for recording reliability and an extended run for memory stability.

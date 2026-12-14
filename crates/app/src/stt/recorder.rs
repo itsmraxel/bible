@@ -16,7 +16,6 @@ pub struct SessionRecorder {
     pub sink: RecorderSink,
     recorder: Option<SermonRecorder>,
     batch: Option<BatchTranscriber>,
-    recent_cache: Option<Vec<SermonSummary>>,
     pub last_notice: Option<String>,
     pub last_recorded_dir: Option<PathBuf>,
     pub pending_clean_prompt: Option<PathBuf>,
@@ -28,7 +27,6 @@ impl Default for SessionRecorder {
             sink: Arc::new(Mutex::new(None)),
             recorder: None,
             batch: None,
-            recent_cache: None,
             last_notice: None,
             last_recorded_dir: None,
             pending_clean_prompt: None,
@@ -67,14 +65,6 @@ impl SessionRecorder {
         }
     }
 
-    pub fn recent_sermons(&mut self, data_dir: &Path) -> &[SermonSummary] {
-        self.recent_cache.get_or_insert_with(|| sermon::list_recent_sermons(data_dir, 50))
-    }
-
-    pub fn refresh_sermons(&mut self) {
-        self.recent_cache = None;
-    }
-
     pub fn start_session(&mut self, data_dir: &Path) -> Result<(), String> {
         if self.recorder.is_some() {
             return Ok(());
@@ -97,7 +87,6 @@ impl SessionRecorder {
     pub fn stop_session(&mut self) -> Option<SermonSummary> {
         let rec = self.recorder.take()?;
         let res = rec.stop(&self.sink);
-        self.recent_cache = None;
         match res {
             Ok(summary) => {
                 self.last_recorded_dir = Some(summary.dir.clone());
@@ -160,7 +149,6 @@ impl SessionRecorder {
             && let Some((dir, result)) = job.poll()
         {
             self.batch = None;
-            self.recent_cache = None;
             match result {
                 Ok(chunks) => {
                     let name = sermon::load_title(&dir);

@@ -2742,6 +2742,7 @@ name = "hephzibah-bible"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "bible-core",
  "cc",
  "cpal",
