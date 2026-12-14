@@ -10,6 +10,7 @@ pub mod book_picker;
 pub mod cli;
 pub mod compare_popover;
 pub mod deep_link;
+pub mod gpui_ui;
 pub mod icons;
 pub mod keymap;
 #[cfg(target_os = "macos")]
@@ -258,7 +259,8 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| {
             trace(t0, "window + GPU context ready");
             let _ = ctx_cell.set(cc.egui_ctx.clone());
-            deep_link::set_context(&cc.egui_ctx);
+            let wakeup_ctx = cc.egui_ctx.clone();
+            deep_link::set_wakeup(Arc::new(move || wakeup_ctx.request_repaint()));
             cc.egui_ctx.set_fonts(theme::font_definitions());
             let init = init.join().map_err(|_| "initialization panicked")??;
             trace(t0, "init joined (study db, library, translation decoded)");

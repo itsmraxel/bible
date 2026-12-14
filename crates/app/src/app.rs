@@ -2396,7 +2396,8 @@ impl BibleApp {
             );
             self.library.warm(&ids);
             if !crate::offscreen() && !crate::probing() {
-                crate::updater::start(ctx);
+                let repaint_ctx = ctx.clone();
+                crate::updater::start(Arc::new(move || repaint_ctx.request_repaint()));
             }
             if self.startup.probe {
                 let presented = self.startup.t0.elapsed();

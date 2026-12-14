@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use eframe::egui;
+type Wakeup = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(any(windows, test))]
 mod download;
@@ -96,8 +96,8 @@ struct Shared {
     /// Bumped whenever the status is replaced, so the answer of a check or download the user has
     /// left is dropped.
     run: u64,
-    /// For repainting when a background answer arrives.
-    ctx: Option<egui::Context>,
+    /// For waking the UI when a background answer arrives.
+    wakeup: Option<Wakeup>,
     /// The update on offer, for Update and Retry.
     #[cfg(any(windows, test))]
     update: Option<Arc<release::Update>>,
@@ -109,12 +109,12 @@ fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Asks for a repaint, so an answer from a background thread shows.
+/// Wakes the UI so an answer from a background thread shows.
 #[cfg(windows)]
 fn repaint() {
-    let ctx = shared().ctx.clone();
-    if let Some(ctx) = ctx {
-        ctx.request_repaint();
+    let wakeup = shared().wakeup.clone();
+    if let Some(wakeup) = wakeup {
+        wakeup();
     }
 }
 
@@ -125,7 +125,7 @@ impl Shared {
             sheet: false,
             quit: false,
             run: 0,
-            ctx: None,
+            wakeup: None,
             #[cfg(any(windows, test))]
             update: None,
         }
@@ -192,8 +192,8 @@ impl Shared {
 /// first (`SUEnableAutomaticChecks`), and moves a copy of the app left under its old name to the
 /// Trash. Windows: a check of GitHub if the last one was a day ago or more. Main thread; later
 /// calls do nothing.
-pub fn start(ctx: &egui::Context) {
-    shared().ctx = Some(ctx.clone());
+pub fn start(wakeup: Wakeup) {
+    shared().wakeup = Some(wakeup);
     #[cfg(target_os = "macos")]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();

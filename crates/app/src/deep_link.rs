@@ -6,28 +6,30 @@
 //! that arrives before the first frame, or while the first-launch screens show, opens once the
 //! reader is up.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use bible_core::VerseRef;
 use bible_core::link::DeepLink;
-use eframe::egui;
+
+type Wakeup = Arc<dyn Fn() + Send + Sync>;
 
 static PENDING: Mutex<Vec<DeepLink>> = Mutex::new(Vec::new());
-static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
+static WAKEUP: Mutex<Option<Wakeup>> = Mutex::new(None);
 
 /// Queues a link and wakes the app. Returns `false` when `url` isn't a passage.
 pub fn open(url: &str) -> bool {
     let Some(link) = bible_core::link::parse(url) else { return false };
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(link);
-    if let Some(ctx) = CONTEXT.get() {
-        ctx.request_repaint();
+    let wakeup = WAKEUP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(wakeup) = wakeup {
+        wakeup();
     }
     true
 }
 
-/// Lets links that arrive later wake the event loop.
-pub fn set_context(ctx: &egui::Context) {
-    let _ = CONTEXT.set(ctx.clone());
+/// Registers the UI wakeup hook called whenever a deep link arrives while running.
+pub fn set_wakeup(wakeup: Wakeup) {
+    *WAKEUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(wakeup);
 }
 
 /// The links that arrived since the last call, oldest first.
@@ -113,6 +115,8 @@ mod macos {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn sel(url: &str) -> Option<(String, String)> {
         selection(&bible_core::link::parse(url).unwrap()).map(|(a, b)| (a.to_string(), b.to_string()))
     }
@@ -127,11 +131,28 @@ mod tests {
 
     #[test]
     fn queue_takes_only_passages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take();
         assert!(open("bible://psa.23.1-3"));
         assert!(!open("bible://nowhere"));
         let links = take();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].reference.display(), "Psalm 23:1–3");
         assert!(take().is_empty());
+    }
+
+    #[test]
+    fn wakeup_callback_fires_when_link_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        set_wakeup(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(open("bible://jhn.3.16"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = take();
     }
 }
