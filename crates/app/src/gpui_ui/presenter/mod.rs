@@ -126,6 +126,22 @@ impl PresenterModel {
         self.started_at.elapsed().as_secs_f64()
     }
 
+    /// Desk telemetry changes independently of the projected stage.
+    pub(crate) fn refresh(
+        &mut self,
+        library: &Library,
+        settings: &Settings,
+        stt: &mut SttController,
+        online_gen: u64,
+        stage_changed: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.sync_snapshot(library, settings, stt, online_gen);
+        if stage_changed {
+            cx.notify();
+        }
+    }
+
     /// Refreshes the resolved stage snapshot, animation progress, and STT/recording telemetry.
     pub fn sync_snapshot(
         &mut self,
@@ -225,8 +241,19 @@ mod tests {
             .await
             .unwrap();
 
+        let projector = proj_win.root(cx).unwrap();
+        let notifications = Rc::new(std::cell::Cell::new(0));
+        let count = notifications.clone();
+        let _subscription = cx.update(|cx| cx.observe(&projector, move |_, _| count.set(count.get() + 1)));
         let mut vcx = VisualTestContext::from_window(proj_win.into(), cx);
         vcx.run_until_parked();
+
+        notifications.set(0);
+        for _ in 0..10 {
+            model.update(&mut vcx, |m, cx| m.refresh(&lib, &settings, &mut stt, 0, false, cx));
+        }
+        vcx.run_until_parked();
+        assert_eq!(notifications.get(), 0);
 
         // Step next, toggle blackout, switch stage theme, and set a PendingJump voice banner.
         model.update(&mut vcx, |m, cx| {
@@ -241,11 +268,11 @@ mod tests {
                 heard: "Psalm 23 verse 1".into(),
                 translation: None,
             });
-            m.sync_snapshot(&lib, &settings, &mut stt, 0);
-            cx.notify();
+            m.refresh(&lib, &settings, &mut stt, 0, true, cx);
         });
         vcx.run_until_parked();
 
+        assert_eq!(notifications.get(), 1);
         assert_eq!(model.read_with(&vcx, |m, _| m.presenter.verse), VerseRef::new(BookId(42), 3, 17));
         assert!(model.read_with(&vcx, |m, _| m.presenter.blackout));
         assert_eq!(model.read_with(&vcx, |m, _| m.presenter.stage_theme), StageTheme::Sepia);

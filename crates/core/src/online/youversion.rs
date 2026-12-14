@@ -205,10 +205,8 @@ impl Source for YouVersion {
 
 /// Minimal fallback parser for plain-text responses using `[n]` or `[c:n]` verse markers.
 fn parse_plain_text(c: ChapterIdx, raw: &str) -> crate::model::Translation {
-    use crate::model::{TranslationBuilder, TranslationMeta};
-    let mut b = TranslationBuilder::new(TranslationMeta::default());
-    b.begin_book(c.book());
-    b.begin_chapter(c.chapter() as u32);
+    use crate::model::TranslationBuilder;
+    let mut b = TranslationBuilder::for_chapter(c);
     let mut pos = 0usize;
     let mut in_verse = false;
     while let Some((start, end, verse)) = find_bracket_verse(raw, pos) {
@@ -344,6 +342,34 @@ fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_memory_budget() {
+        let c = ChapterIdx(0);
+        let html = crate::youversion_html::parse_html(c, r#"<span class="yv-v" v="1">Sample text</span>"#);
+        let plain = parse_plain_text(c, "[1] Sample text");
+        let cached = crate::format::decode(&crate::format::encode(&html, 1).unwrap()).unwrap();
+        let sizes = [&html, &plain, &cached].map(|t| t.buffer_bytes());
+        eprintln!("HTML, plain, disk buffers (bytes) {sizes:?}");
+        for t in [&html, &plain, &cached] {
+            assert_eq!(t.verse_count(), 1);
+            assert_eq!(t.text, "Sample text");
+        }
+        assert!(sizes.into_iter().all(|n| n <= 16 * 1024));
+    }
+
+    #[test]
+    fn online_working_set_memory_budget() {
+        // Hold 480 verses together, just below the provider's 499-verse limit.
+        let text = "Sample text ".repeat(12);
+        let html: String = (1..=30).map(|v| format!(r#"<span class="yv-v" v="{v}">{text}</span>"#)).collect();
+        let chapters: Vec<_> =
+            (0..16).map(|i| crate::youversion_html::parse_html(ChapterIdx(i), &html)).collect();
+        assert!(chapters.iter().all(|t| t.verse_count() == 30));
+        let total: usize = chapters.iter().map(|t| t.buffer_bytes()).sum();
+        eprintln!("16 online chapters, model buffers {total} bytes");
+        assert!(total <= 256 * 1024);
+    }
 
     #[test]
     fn attribution_combines_copyright_and_promo_without_duplication() {

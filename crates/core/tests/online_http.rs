@@ -159,6 +159,16 @@ fn youversion_lists_bibles_fetches_chapters_and_handles_errors() {
     assert!(passage_req.headers.contains(&("x-yvp-app-key".into(), "YVP_SECRET".into())));
     assert!(passage_req.path.contains("format=html"));
 
+    // Switching versions releases RAM. Reopening uses disk without another HTTP request.
+    let requests = log.lock().unwrap().len();
+    let weak = Arc::downgrade(&t);
+    drop(t);
+    lib.retain_columns(&["kjv".into()]);
+    assert!(weak.upgrade().is_none());
+    let Chapter::Ready(restored) = wait_ready(&lib, "yv-1", jn3, &rx) else { panic!("not restored") };
+    assert_eq!(restored.verse_count(), 2);
+    assert_eq!(log.lock().unwrap().len(), requests);
+
     // Plain-text 429 rate limit surfaces cleanly without a JSON parse panic.
     let limited_cfg = OnlineConfig {
         id: "yv-999".into(),

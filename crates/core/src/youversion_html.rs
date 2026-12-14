@@ -12,15 +12,13 @@
 //! * Footnote elements (`yv-n`, `note`, `f`, `x`, `[data-verse-footnote]`) are dropped.
 
 use crate::books::ChapterIdx;
-use crate::model::{MarkKind, Style, Translation, TranslationBuilder, TranslationMeta};
+use crate::model::{MarkKind, Style, Translation, TranslationBuilder};
 use crate::usfm::{Para, char_style, para_kind, verse_range};
 use crate::xml::{self, Tok};
 
 /// Parses one YouVersion HTML passage into a single-chapter [`Translation`].
 pub fn parse_html(c: ChapterIdx, html: &str) -> Translation {
-    let mut b = TranslationBuilder::new(TranslationMeta::default());
-    b.begin_book(c.book());
-    b.begin_chapter(c.chapter() as u32);
+    let mut b = TranslationBuilder::for_chapter(c);
     parse_into(&mut b, html);
     b.finish()
 }
