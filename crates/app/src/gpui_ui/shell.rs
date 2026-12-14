@@ -2251,6 +2251,26 @@ pub fn run_gpui() -> anyhow::Result<()> {
                     s.startup_probe = Some(sp);
                 }
                 s.scroll_probe = crate::probe::ScrollProbe::from_env();
+                if s.scroll_probe.is_some() {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                            if !this
+                                .update(cx, |s, cx| {
+                                    let Some(p) = &mut s.scroll_probe else { return false };
+                                    if p.retry_if_stalled() {
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
                 s.sidebar_probe = crate::probe::SidebarProbe::from_env();
                 s
             });

@@ -74,6 +74,7 @@ impl StartupProbe {
 
 /// Measures continuous scrolling across consecutive chapters (`BIBLE_RS_SCROLL_PROBE`).
 pub struct ScrollProbe {
+    redraw_retries: u32,
     target_frames: u32,
     frames_done: u32,
     last_frame: Option<Instant>,
@@ -87,6 +88,7 @@ impl ScrollProbe {
         let raw = std::env::var("BIBLE_RS_SCROLL_PROBE").ok()?;
         let target_frames = raw.parse::<u32>().ok().filter(|&n| n >= 10).unwrap_or(900);
         Some(Self {
+            redraw_retries: 0,
             target_frames,
             frames_done: 0,
             last_frame: None,
@@ -94,6 +96,15 @@ impl ScrollProbe {
             intervals_ms: Vec::with_capacity(target_frames as usize),
             chapters: HashSet::new(),
         })
+    }
+
+    /// A missed platform callback can otherwise strand the probe. Keep the gap in the report.
+    pub fn retry_if_stalled(&mut self) -> bool {
+        let stalled = self.last_frame.is_some_and(|t| t.elapsed() >= Duration::from_millis(250));
+        if stalled {
+            self.redraw_retries += 1;
+        }
+        stalled
     }
 
     pub fn record_frame(&mut self, frame_start: Instant, chapter_idx: u16) -> Option<String> {
@@ -115,8 +126,9 @@ impl ScrollProbe {
         let (mean, p50, p95, p99, max) = stats(&mut self.shell_build_ms);
         let (imean, ip50, ip95, _, imax) = stats(&mut self.intervals_ms);
         format!(
-            "{{\"engine\":\"gpui\",\"frames\":{},\"chapters_crossed\":{},\"shell_build_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}}}}",
+            "{{\"engine\":\"gpui\",\"frames\":{},\"redraw_retries\":{},\"chapters_crossed\":{},\"shell_build_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}}}}",
             self.frames_done,
+            self.redraw_retries,
             self.chapters.len(),
         )
     }
@@ -218,6 +230,7 @@ pub fn stats(v: &mut [f64]) -> (f64, f64, f64, f64, f64) {
 #[test]
 fn scroll_report_is_emitted_once() {
     let mut probe = ScrollProbe {
+        redraw_retries: 0,
         target_frames: 2,
         frames_done: 0,
         last_frame: None,
