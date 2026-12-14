@@ -23,6 +23,7 @@ use crate::reader::layout::Mode;
 use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
+use super::pages::{PageEvent, StudyPagesState};
 use super::palette::{PaletteAction, PaletteState};
 use super::popovers::{
     ActivePopover, PopoverEvent, persist_note_edit, render_book_picker, render_compare_popover,
@@ -102,6 +103,7 @@ pub struct BibleAppShell {
     sidebar_open: bool,
     active_popover: ActivePopover,
     palette: PaletteState,
+    pages: StudyPagesState,
     book_picker_input: Entity<TextInput>,
     note_popover_input: Entity<TextInput>,
     sidebar: SidebarState,
@@ -125,6 +127,7 @@ impl BibleAppShell {
         let book_picker_input = cx.new(|cx| TextInput::new("Filter books…", initial_theme, cx));
         let note_popover_input = cx.new(|cx| TextInput::new("Write a study note…", initial_theme, cx).multiline(true));
         let palette = PaletteState::new(initial_theme, cx);
+        let pages = StudyPagesState::new(initial_theme, cx);
         let sidebar = SidebarState::new(initial_theme, cx);
         let mut subscriptions = vec![
             cx.subscribe(&search_input, Self::on_search_event),
@@ -139,6 +142,11 @@ impl BibleAppShell {
                 TextInputEvent::Submit(_) => {}
             }),
             palette.subscribe(cx, Self::on_palette_input),
+            pages.subscribe_note_editor(cx, |_, ev, cx| {
+                if matches!(ev, TextInputEvent::Changed(_)) {
+                    cx.notify();
+                }
+            }),
         ];
         subscriptions.extend(sidebar.subscribe(
             cx,
@@ -161,6 +169,7 @@ impl BibleAppShell {
             sidebar_open: false,
             active_popover: ActivePopover::None,
             palette,
+            pages,
             book_picker_input,
             note_popover_input,
             sidebar,
@@ -199,6 +208,7 @@ impl BibleAppShell {
         self.sidebar.expanded_book = Some(chapter_idx.book());
         self.sidebar.set_theme(theme, cx);
         self.palette.set_theme(theme, cx);
+        self.pages.set_theme(theme, cx);
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.backend = Some(Backend {
@@ -332,7 +342,13 @@ impl BibleAppShell {
         }
         self.active_chapter = clamped;
         self.active_verse = verse;
-        self.active_page = Page::Reader;
+        if self.active_page != Page::Reader {
+            self.active_page = Page::Reader;
+            self.search_input.update(cx, |i, cx| {
+                i.set_placeholder(Page::Reader.placeholder(), cx);
+                i.set_value("", cx);
+            });
+        }
         if let Some(b) = &self.backend {
             self.reader.jump_to(&b.library, clamped, verse, false);
         }
@@ -384,6 +400,10 @@ impl BibleAppShell {
     ) {
         match event {
             TextInputEvent::Submit(query) => {
+                if self.active_page != Page::Reader {
+                    cx.notify();
+                    return;
+                }
                 let trimmed = query.trim();
                 if let Some(r) = bible_core::reference::parse(trimmed)
                     && let Some(ch) = ChapterIdx::new(r.book, r.chapter)
@@ -392,7 +412,16 @@ impl BibleAppShell {
                     self.jump_to(ch, verse, true, cx);
                     self.status_message = Some(format!("Jumped to {}", r.display()));
                 } else if !trimmed.is_empty() {
-                    self.status_message = Some(format!("Search \"{trimmed}\" (Sidebar Search lands in M3)"));
+                    self.sidebar_open = true;
+                    self.sidebar.tab = crate::actions::SidebarTab::Search;
+                    self.sidebar.search_input.update(cx, |i, cx| i.set_value(trimmed.to_string(), cx));
+                    if let Some(b) = &self.backend {
+                        self.sidebar.run_search(trimmed, &b.library, &b.settings);
+                        self.reader.search_query = Some(trimmed.to_string());
+                        self.reader.whole_words = b.settings.whole_words;
+                    }
+                    self.save_settings();
+                    self.sync_menus(cx);
                     cx.notify();
                 }
             }
@@ -400,7 +429,11 @@ impl BibleAppShell {
                 self.status_message = None;
                 cx.notify();
             }
-            TextInputEvent::Changed(_) => {}
+            TextInputEvent::Changed(_) => {
+                if self.active_page != Page::Reader {
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -413,6 +446,7 @@ impl BibleAppShell {
         self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.sidebar.set_theme(theme, cx);
         self.palette.set_theme(theme, cx);
+        self.pages.set_theme(theme, cx);
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.sync_menus(cx);
@@ -842,9 +876,167 @@ impl BibleAppShell {
     }
 
     fn on_open_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.active_page = page;
+        if self.active_page != page {
+            self.active_page = page;
+            self.active_popover = ActivePopover::None;
+            self.search_input.update(cx, |i, cx| {
+                i.set_placeholder(page.placeholder(), cx);
+                i.set_value("", cx);
+            });
+            if page == Page::Notes
+                && let Some(b) = &self.backend
+            {
+                self.pages.ensure_note_selected(&b.study, cx);
+            }
+        }
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    pub fn handle_page_event(&mut self, event: PageEvent, cx: &mut Context<Self>) {
+        match event {
+            PageEvent::BackToReader => self.on_open_page(Page::Reader, cx),
+            PageEvent::Jump(ch, v) => {
+                self.jump_to(ch, v, true, cx);
+                self.reader.trigger_flash(bible_core::VerseRef::new(ch.book(), ch.chapter(), v));
+            }
+            PageEvent::SetTranslationFilter(f) => {
+                self.pages.translation_filter = f;
+                cx.notify();
+            }
+            PageEvent::ToggleTranslationSort => {
+                self.pages.translation_sort = match self.pages.translation_sort {
+                    super::pages::TranslationSort::Kind => super::pages::TranslationSort::Name,
+                    super::pages::TranslationSort::Name => super::pages::TranslationSort::Kind,
+                };
+                cx.notify();
+            }
+            PageEvent::SelectTranslation(id) => {
+                self.pages.selected_translation = Some(id);
+                cx.notify();
+            }
+            PageEvent::ActivateTranslation(id) => {
+                if let Some(b) = &mut self.backend
+                    && b.library.contains(&id)
+                {
+                    b.settings.translation = id;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+                self.sync_menus(cx);
+                cx.notify();
+            }
+            PageEvent::ToggleParallelTranslation(id) => {
+                if let Some(b) = &mut self.backend {
+                    if b.settings.parallel.contains(&id) {
+                        b.settings.parallel.retain(|p| p != &id);
+                        if b.settings.parallel.is_empty() {
+                            b.settings.parallel_on = false;
+                        }
+                    } else {
+                        b.settings.parallel.push(id);
+                        b.settings.parallel_on = true;
+                    }
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+                self.sync_menus(cx);
+                cx.notify();
+            }
+            PageEvent::RemoveTranslation(id) => {
+                if let Some(b) = &mut self.backend {
+                    match b.library.remove(&id) {
+                        Ok(()) => {
+                            if b.settings.translation == id {
+                                b.settings.translation = bible_core::bundled::DEFAULT_ID.into();
+                            }
+                            b.settings.parallel.retain(|p| p != &id);
+                            if b.settings.parallel.is_empty() {
+                                b.settings.parallel_on = false;
+                            }
+                            b.settings.save(&mut b.study);
+                            self.status_message = Some(format!("Removed translation {id}"));
+                        }
+                        Err(e) => {
+                            self.status_message = Some(format!("Could not remove translation: {e}"));
+                        }
+                    }
+                }
+                self.sync_reader();
+                self.sync_menus(cx);
+                cx.notify();
+            }
+            PageEvent::OpenTranslationSettings => {
+                self.status_message = Some("Translation API settings land in M5".into());
+                cx.notify();
+            }
+            PageEvent::RemoveBookmark(vref) => {
+                if let Some(b) = &mut self.backend {
+                    let _ = b.study.set_bookmark(vref, None);
+                }
+                cx.notify();
+            }
+            PageEvent::SetHighlightFilter(color) => {
+                self.pages.highlight_filter = color;
+                cx.notify();
+            }
+            PageEvent::RemoveHighlight(vref, start) => {
+                if let Some(b) = &mut self.backend {
+                    let _ = b.study.remove_highlight(vref, start);
+                }
+                cx.notify();
+            }
+            PageEvent::SelectNote(vref) => {
+                if let Some(b) = &self.backend {
+                    self.pages.select_note(vref, &b.study, cx);
+                }
+                cx.notify();
+            }
+            PageEvent::SaveNote(vref, body) => {
+                if let Some(b) = &mut self.backend {
+                    let base = self.pages.note_saved_base.clone();
+                    match persist_note_edit(&mut b.study, vref, &body, &base) {
+                        Ok(()) => {
+                            self.pages.note_saved_base = body;
+                            self.pages.note_error = None;
+                            self.status_message = Some(format!("Saved note on {vref}"));
+                        }
+                        Err(err) => {
+                            self.pages.note_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            PageEvent::DeleteNote(vref) => {
+                if let Some(b) = &mut self.backend {
+                    let _ = b.study.set_note(vref, "");
+                    self.pages.ensure_note_selected(&b.study, cx);
+                }
+                cx.notify();
+            }
+            PageEvent::SetHistoryRange(range) => {
+                self.pages.history_range = range;
+                cx.notify();
+            }
+            PageEvent::ClearHistory(since) => {
+                if let Some(b) = &mut self.backend {
+                    let _ = b.study.clear_reading(since);
+                }
+                cx.notify();
+            }
+            PageEvent::SelectSermon(dir) => {
+                self.pages.selected_sermon = Some(dir);
+                cx.notify();
+            }
+            PageEvent::DeleteSermon(dir) => {
+                let _ = crate::sermon::delete_sermon(&dir);
+                if self.pages.selected_sermon.as_ref() == Some(&dir) {
+                    self.pages.selected_sermon = None;
+                }
+                cx.notify();
+            }
+        }
     }
 
     fn on_check_updates(&mut self, _: &actions::CheckForUpdates, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1278,6 +1470,8 @@ impl BibleAppShell {
             .bg(p.paper)
             .when(self.sidebar_open, |this| {
                 this.when_some(self.backend.as_ref(), |this, b| {
+                    let sermon_count =
+                        crate::sermon::list_recent_sermons(b.library.data_dir(), 200).len();
                     this.child(self.sidebar.render(
                         window,
                         cx,
@@ -1286,7 +1480,7 @@ impl BibleAppShell {
                         &b.settings,
                         &b.library,
                         &b.study,
-                        0,
+                        sermon_count,
                         p,
                         move |ev, cx| {
                             entity_sb.update(cx, |shell, cx| shell.handle_sidebar_event(ev, cx));
@@ -1302,58 +1496,86 @@ impl BibleAppShell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.reader.render_viewport(p, Self::render_reader_block, cx))
-                    .when_some(self.backend.as_ref(), |this, b| {
-                        let entity_scrub = cx.entity().clone();
-                        let entity_hover = cx.entity().clone();
-                        let intra = self.reader.intra_chapter_fraction(self.active_chapter);
-                        this.child(self.scrollbar.render(
-                            self.active_chapter,
-                            intra,
-                            &b.settings.translation,
-                            &b.library,
-                            p,
-                            move |ch, cx| {
-                                entity_scrub.update(cx, |shell, cx| {
-                                    shell.jump_to(ch, 1, false, cx);
-                                });
-                            },
-                            move |hover_frac, dragging, cx| {
-                                entity_hover.update(cx, |shell, cx| {
-                                    shell.scrollbar.hover_frac = hover_frac;
-                                    shell.scrollbar.dragging = dragging;
-                                    cx.notify();
-                                });
-                            },
-                        ))
-                    })
-                    // Floating Verse Selection Action Bar whenever verse(s) or words are selected.
-                    .when_some(
-                        self.reader.selection.verse_range().zip(self.backend.as_ref()),
-                        |this, ((lo, hi), b)| {
-                            let label = if lo == hi {
-                                format!("{lo}")
-                            } else if lo.chapter_idx() == hi.chapter_idx() {
-                                format!("{} {}:{}–{}", lo.book.info().name, lo.chapter, lo.verse, hi.verse)
-                            } else {
-                                format!("{lo}–{hi}")
-                            };
-                            let bookmarked = b.study.is_bookmarked(lo);
-                            let has_note = b.study.note(lo).is_some();
-                            let entity = cx.entity().clone();
-                            this.child(render_verse_action_bar(
-                                lo,
-                                label,
-                                bookmarked,
-                                has_note,
-                                b.settings.theme,
+                    .when(self.active_page != Page::Reader, |this| {
+                        this.when_some(self.backend.as_ref(), |this, b| {
+                            let query = self.search_input.read(cx).value().to_string();
+                            let entity_pg = cx.entity().clone();
+                            this.child(self.pages.render(
+                                self.active_page,
+                                &query,
+                                cx,
+                                &b.library,
+                                &b.study,
+                                &b.settings,
                                 p,
                                 move |ev, cx| {
-                                    entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx));
+                                    entity_pg.update(cx, |shell, cx| shell.handle_page_event(ev, cx));
                                 },
                             ))
-                        },
-                    )
+                        })
+                    })
+                    .when(self.active_page == Page::Reader, |this| {
+                        this.child(self.reader.render_viewport(p, Self::render_reader_block, cx))
+                            .when_some(self.backend.as_ref(), |this, b| {
+                                let entity_scrub = cx.entity().clone();
+                                let entity_hover = cx.entity().clone();
+                                let intra = self.reader.intra_chapter_fraction(self.active_chapter);
+                                this.child(self.scrollbar.render(
+                                    self.active_chapter,
+                                    intra,
+                                    &b.settings.translation,
+                                    &b.library,
+                                    p,
+                                    move |ch, cx| {
+                                        entity_scrub.update(cx, |shell, cx| {
+                                            shell.jump_to(ch, 1, false, cx);
+                                        });
+                                    },
+                                    move |hover_frac, dragging, cx| {
+                                        entity_hover.update(cx, |shell, cx| {
+                                            shell.scrollbar.hover_frac = hover_frac;
+                                            shell.scrollbar.dragging = dragging;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            })
+                            // Floating Verse Selection Action Bar whenever verse(s) or words are selected.
+                            .when_some(
+                                self.reader.selection.verse_range().zip(self.backend.as_ref()),
+                                |this, ((lo, hi), b)| {
+                                    let label = if lo == hi {
+                                        format!("{lo}")
+                                    } else if lo.chapter_idx() == hi.chapter_idx() {
+                                        format!(
+                                            "{} {}:{}–{}",
+                                            lo.book.info().name,
+                                            lo.chapter,
+                                            lo.verse,
+                                            hi.verse
+                                        )
+                                    } else {
+                                        format!("{lo}–{hi}")
+                                    };
+                                    let bookmarked = b.study.is_bookmarked(lo);
+                                    let has_note = b.study.note(lo).is_some();
+                                    let entity = cx.entity().clone();
+                                    this.child(render_verse_action_bar(
+                                        lo,
+                                        label,
+                                        bookmarked,
+                                        has_note,
+                                        b.settings.theme,
+                                        p,
+                                        move |ev, cx| {
+                                            entity.update(cx, |shell, cx| {
+                                                shell.handle_popover_event(ev, cx)
+                                            });
+                                        },
+                                    ))
+                                },
+                            )
+                    })
                     // Active toolbar or verse popover.
                     .when(self.active_popover != ActivePopover::None, |this| {
                         let entity = cx.entity().clone();
@@ -1807,6 +2029,98 @@ mod tests {
             this.handle_popover_event(PopoverEvent::DeleteNote(vref), cx);
         });
         assert!(shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.note(vref).is_none()));
+    }
+
+    #[gpui::test]
+    async fn study_pages_switching_filtering_and_crud(cx: &mut TestAppContext) {
+        let init = test_init();
+        let online_gen = crate::app::online_counter();
+
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(Default::default(), |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+
+        // Render empty states for every study page cleanly without panicking.
+        for page in [
+            Page::Translations,
+            Page::Bookmarks,
+            Page::Highlights,
+            Page::Notes,
+            Page::History,
+            Page::Sermons,
+        ] {
+            shell.update(&mut vcx, |this, cx| this.on_open_page(page, cx));
+            vcx.run_until_parked();
+            assert_eq!(shell.read_with(&vcx, |s, _| s.active_page), page);
+        }
+
+        // Seed bookmark, highlight, note, and reading session; exercise page CRUD + filters.
+        let vref = bible_core::VerseRef::new(BookId::PSALMS, 23, 1);
+        shell.update(&mut vcx, |this, cx| {
+            let b = this.backend.as_mut().unwrap();
+            b.study.set_bookmark(vref, Some("Shepherd")).unwrap();
+            b.study.set_highlight(vref, Some(HighlightColor::Green)).unwrap();
+            b.study.set_note(vref, "Initial Psalm 23 note").unwrap();
+            b.study
+                .record_reading(&bible_core::study::ReadingSession {
+                    started: bible_core::study::now(),
+                    book: BookId::PSALMS,
+                    chapter: 23,
+                    translation: "kjv".into(),
+                    seconds: 120,
+                    furthest: 6,
+                    verses: 6,
+                })
+                .unwrap();
+            this.on_open_page(Page::Notes, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(shell.read_with(&vcx, |s, _| s.pages.selected_note), Some(vref));
+
+        // Save edited note via PageEvent::SaveNote and verify persistence.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_page_event(PageEvent::SaveNote(vref, "Updated Psalm 23 reflection".into()), cx);
+        });
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.note(vref).map(|n| n.body.clone())),
+            Some("Updated Psalm 23 reflection".to_string())
+        );
+
+        // Live toolbar filter triggers re-render on active Study page.
+        let search = shell.read_with(&vcx, |s, _| s.search_input.clone());
+        search.update_in(&mut vcx, |input, window, cx| {
+            input.replace_text_in_range(None, "reflection", window, cx);
+        });
+        vcx.run_until_parked();
+
+        // Remove bookmark, highlight, note, and clear history via PageEvent.
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_page_event(PageEvent::RemoveBookmark(vref), cx);
+            this.handle_page_event(PageEvent::RemoveHighlight(vref, 0), cx);
+            this.handle_page_event(PageEvent::DeleteNote(vref), cx);
+            this.handle_page_event(PageEvent::ClearHistory(0), cx);
+            this.handle_page_event(PageEvent::BackToReader, cx);
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_page), Page::Reader);
+        assert_eq!(shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.counts()), (0, 0, 0));
+        assert!(shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.reading_since(0).is_empty()));
     }
 
     #[test]
