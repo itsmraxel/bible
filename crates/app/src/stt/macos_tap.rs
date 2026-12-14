@@ -27,8 +27,10 @@ unsafe extern "C" {
     fn bible_macos_tap_stop(tap: *mut BibleMacOsTap);
 }
 
+type AudioTapHandler = Box<dyn FnMut(&[f32], u32) + Send>;
+
 struct TapContext {
-    handler: Box<dyn FnMut(&[f32], u32) + Send>,
+    handler: AudioTapHandler,
 }
 
 extern "C" fn trampoline(user_data: *mut c_void, samples: *const f32, count: u32, sample_rate: u32) {

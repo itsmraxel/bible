@@ -7,13 +7,11 @@ use bible_core::books::BookId;
 use bible_core::library::{Entry, EntryKind, Library};
 use bible_core::model::Translation;
 use bible_core::speech_match::{self, ReadingTracker, SpokenIntent, TrackerEvent};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Action;
 use crate::app::Settings;
 use crate::semantic::{self, SemanticController};
-use crate::stt::SttController;
 
 use super::Presenter;
 use super::stage::{ResolvedVerse, StageContent, format_vref, truncate_utf8};
@@ -207,11 +205,8 @@ impl Presenter {
         if let Some(code) = translation {
             if let Some(entry) = find_installed_translation(library, &code) {
                 let id = entry.meta.id.clone();
-                let abbrev = if !entry.meta.abbrev.is_empty() {
-                    entry.meta.abbrev.clone()
-                } else {
-                    id.to_uppercase()
-                };
+                let abbrev =
+                    if !entry.meta.abbrev.is_empty() { entry.meta.abbrev.clone() } else { id.to_uppercase() };
                 if settings.translation != id {
                     settings.translation = id.clone();
                     actions.push(Action::SetTranslation(id));
@@ -314,59 +309,6 @@ impl Presenter {
         }
     }
 
-    /// Toggles local Speech-to-Text listening on or off.
-    pub fn toggle_listening(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        if stt.is_active() {
-            stt.stop();
-            self.live_status = None;
-        } else {
-            let wake_ctx = ctx.clone();
-            stt.start(
-                library.data_dir(),
-                settings.stt_model,
-                settings.stt_source_mode,
-                settings.stt_device.as_deref(),
-                move || wake_ctx.request_repaint(),
-            );
-        }
-    }
-
-    /// Toggles crash-safe multi-part Sermon WAV recording & live transcript/verse logging.
-    pub fn toggle_recording(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        if stt.is_recording() {
-            let wake_ctx = ctx.clone();
-            let _ = stt.stop_recording_with_handoff(
-                library.data_dir(),
-                settings.stt_model,
-                settings.sermon_auto_clean_transcribe,
-                move || wake_ctx.request_repaint(),
-            );
-            self.last_logged_verse = None;
-        } else {
-            let wake_ctx = ctx.clone();
-            self.last_logged_verse = None;
-            stt.start_recording(
-                library.data_dir(),
-                settings.stt_model,
-                settings.stt_source_mode,
-                settings.stt_device.as_deref(),
-                move || wake_ctx.request_repaint(),
-            );
-        }
-    }
-
     /// Evaluates real-time VAD speech/silence state for anticipatory end-of-verse page turns in
     /// single-verse mode (when the faded next-verse wheel is hidden).
     pub fn poll_vad_breath(
@@ -381,12 +323,8 @@ impl Presenter {
         self.sync_tracker(&stage);
         match self.tracker.on_vad_state(speaking, silence_ms, self.show_next_preview, now) {
             TrackerEvent::AdvanceNext => {
-                if self.step_next_with_source(
-                    library,
-                    &settings.translation,
-                    now,
-                    AdvanceSource::AutoReading,
-                ) {
+                if self.step_next_with_source(library, &settings.translation, now, AdvanceSource::AutoReading)
+                {
                     self.rolling_words.clear();
                     self.clear_voice_banner();
                     self.live_status = Some(format!("Auto-advanced → {}", format_vref(self.verse)));
@@ -411,29 +349,10 @@ impl Presenter {
         now: f64,
         actions: &mut Vec<Action>,
     ) {
-        self.process_transcript_with_semantic(library, settings, None, None, text, is_final, now, actions);
+        self.process_transcript_with_wakeup(library, settings, None, None, text, is_final, now, actions);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn process_transcript_with_semantic(
-        &mut self,
-        library: &Library,
-        settings: &mut Settings,
-        semantic: Option<&mut SemanticController>,
-        wake_ctx: Option<&egui::Context>,
-        text: &str,
-        is_final: bool,
-        now: f64,
-        actions: &mut Vec<Action>,
-    ) {
-        let wake = wake_ctx.map(|c| {
-            let c = c.clone();
-            Arc::new(move || c.request_repaint()) as Arc<dyn Fn() + Send + Sync>
-        });
-        self.process_transcript_with_wakeup(library, settings, semantic, wake, text, is_final, now, actions);
-    }
-
-    /// UI-framework-independent transcript ingestion used by both GPUI and legacy egui.
+    /// UI-framework-independent transcript ingestion.
     #[allow(clippy::too_many_arguments)]
     pub fn process_transcript_with_wakeup(
         &mut self,
@@ -451,12 +370,10 @@ impl Presenter {
             return;
         }
         self.last_transcript = trimmed.to_string();
-        if is_final {
-            if self.recent_transcripts.last().map(String::as_str) != Some(trimmed) {
-                self.recent_transcripts.push(trimmed.to_string());
-                if self.recent_transcripts.len() > 8 {
-                    self.recent_transcripts.remove(0);
-                }
+        if is_final && self.recent_transcripts.last().map(String::as_str) != Some(trimmed) {
+            self.recent_transcripts.push(trimmed.to_string());
+            if self.recent_transcripts.len() > 8 {
+                self.recent_transcripts.remove(0);
             }
         }
 
@@ -532,16 +449,19 @@ impl Presenter {
                         && adv.source == AdvanceSource::AutoReading
                         && adv.to == self.verse
                         && (now - adv.at).abs() < 2.5
-                        && (self.tracker.current_ref() != Some(self.verse)
-                            || self.tracker.progress() < 0.15)
+                        && (self.tracker.current_ref() != Some(self.verse) || self.tracker.progress() < 0.15)
                     {
                         self.last_advance = None;
                         self.rolling_words.clear();
                         self.live_status = Some(format!("On {} (already advanced)", format_vref(self.verse)));
                         return;
                     }
-                    if self.step_next_with_source(library, &settings.translation, now, AdvanceSource::VoiceCommand)
-                    {
+                    if self.step_next_with_source(
+                        library,
+                        &settings.translation,
+                        now,
+                        AdvanceSource::VoiceCommand,
+                    ) {
                         self.rolling_words.clear();
                         self.clear_voice_banner();
                         self.live_status = Some(format!("Voice command → {}", format_vref(self.verse)));
@@ -872,8 +792,7 @@ impl Presenter {
         let Some((verse, confidence)) = best_quote else {
             return false;
         };
-        let duplicate =
-            self.last_spoken_jump.is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
+        let duplicate = self.last_spoken_jump.is_some_and(|(v, ts)| v == verse && (now - ts).abs() < 5.0);
         if verse != self.verse && !duplicate {
             let label = format_vref(verse);
             if settings.stt_auto_jump && confidence >= 0.72 && !self.advance_locked {
@@ -944,9 +863,7 @@ impl Presenter {
         let Some(pend) = self.pending_voice_paraphrase.take() else {
             return false;
         };
-        let lex = pend
-            .lex_ready
-            .unwrap_or(LexicalMatchResult { best_quote: None, lex_sugs: Vec::new() });
+        let lex = pend.lex_ready.unwrap_or(LexicalMatchResult { best_quote: None, lex_sugs: Vec::new() });
         let matched_exact = self.apply_quote_match(lex.best_quote, &pend.heard, settings, now);
         let locals = local_paraphrase_translations(library, &pend.translation_id);
         if locals.is_empty() {
@@ -990,33 +907,27 @@ impl Presenter {
                 let top2 = fused.get(1).map_or(0.0, |s| s.score);
                 let margin = top1 - top2;
                 let has_cue = speech_match::has_scripture_cue(window);
-                let auto_allowed = settings.stt_auto_jump
-                    && settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
+                let auto_allowed =
+                    settings.stt_auto_jump && settings.stt_paraphrase_mode != ParaphraseMode::ConfirmOnly;
 
                 let tier1_auto = auto_allowed
                     && match settings.stt_paraphrase_mode {
                         ParaphraseMode::AutoSmart => {
-                            (top1 >= 0.78 && margin >= 0.10)
-                                || (has_cue && top1 >= 0.62 && margin >= 0.08)
+                            (top1 >= 0.78 && margin >= 0.10) || (has_cue && top1 >= 0.62 && margin >= 0.08)
                         }
                         ParaphraseMode::SoloHandsFree => {
-                            (top1 >= 0.68 && margin >= 0.08)
-                                || (has_cue && top1 >= 0.56 && margin >= 0.06)
+                            (top1 >= 0.68 && margin >= 0.08) || (has_cue && top1 >= 0.56 && margin >= 0.06)
                         }
                         ParaphraseMode::ConfirmOnly => false,
                     };
 
-                let cooldown_active =
-                    self.last_paraphrase_jump.is_some_and(|(_, ts)| (now - ts).abs() < 6.0)
-                        || self
-                            .last_spoken_jump
-                            .is_some_and(|(v, ts)| v == top.vref && (now - ts).abs() < 6.0);
+                let cooldown_active = self.last_paraphrase_jump.is_some_and(|(_, ts)| (now - ts).abs() < 6.0)
+                    || self.last_spoken_jump.is_some_and(|(v, ts)| v == top.vref && (now - ts).abs() < 6.0);
 
                 if tier1_auto && top.vref != self.verse && !cooldown_active {
                     // Tier 1: Clear winner -> project immediately + arm 6.5s Undo/Alternate bar!
                     let prev_v = self.verse;
-                    let alternates: Vec<VoiceSuggestion> =
-                        fused.iter().skip(1).take(2).cloned().collect();
+                    let alternates: Vec<VoiceSuggestion> = fused.iter().skip(1).take(2).cloned().collect();
                     self.set_verse(top.vref, now);
                     self.last_spoken_jump = Some((top.vref, now));
                     self.last_paraphrase_jump = Some((top.vref, now));
@@ -1041,17 +952,14 @@ impl Presenter {
                     );
                     if !has_active_recovery {
                         // Tier 2: Ambiguous / medium confidence / ConfirmOnly -> instant Top-3 Quick-Pick Bar!
-                        self.voice_banner = VoiceBanner::QuickPicks {
-                            picks: fused.into_iter().take(3).collect(),
-                            at: now,
-                        };
+                        self.voice_banner =
+                            VoiceBanner::QuickPicks { picks: fused.into_iter().take(3).collect(), at: now };
                     }
                 }
                 // Tier 3 (< 0.56): Stay completely quiet on stage; Operator Search tab retains suggestions.
             }
         }
     }
-
 }
 
 pub(super) fn plain_verse_text(v: &ResolvedVerse) -> String {
@@ -1075,8 +983,7 @@ impl Presenter {
                 self.pending_voice_paraphrase = None;
             }
             self.tracker_translation_id = current.translation_id.clone();
-            let cur_text =
-                current.translation.find(current.vref).map(|v| v.plain_text()).unwrap_or_default();
+            let cur_text = current.translation.find(current.vref).map(|v| v.plain_text()).unwrap_or_default();
             let (next_ref, next_text) = match next {
                 Some(n) => (Some(n.vref), n.translation.find(n.vref).map(|v| v.plain_text())),
                 None => (None, None),
@@ -1086,6 +993,7 @@ impl Presenter {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn local_index_translation(library: &Library, active_id: &str) -> Option<Arc<Translation>> {
     if let Some(entry) = library.get(active_id)
         && !matches!(entry.kind, EntryKind::Online(_))
@@ -1227,11 +1135,7 @@ fn edition_base_family(code: &str) -> Option<&str> {
         return Some(base);
     }
     let trimmed = code.trim_end_matches(|c: char| c.is_ascii_digit());
-    if trimmed.len() >= 2 && trimmed.len() < code.len() {
-        Some(trimmed)
-    } else {
-        None
-    }
+    if trimmed.len() >= 2 && trimmed.len() < code.len() { Some(trimmed) } else { None }
 }
 
 /// Extracts a normalized 4-digit edition year from an edition suffix (e.g. `"2020"` -> `Some(2020)`,
@@ -1272,9 +1176,9 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
     if let Some(entry) = library.entries().iter().find(|e| {
         e.meta.id.eq_ignore_ascii_case(wanted_trim)
             || e.meta.abbrev.eq_ignore_ascii_case(wanted_trim)
-            || aliases.iter().any(|a| {
-                e.meta.id.eq_ignore_ascii_case(a) || e.meta.abbrev.eq_ignore_ascii_case(a)
-            })
+            || aliases
+                .iter()
+                .any(|a| e.meta.id.eq_ignore_ascii_case(a) || e.meta.abbrev.eq_ignore_ascii_case(a))
     }) {
         return Some(entry);
     }
@@ -1291,9 +1195,9 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
             .filter_map(|entry| {
                 let abbrev_lc = entry.meta.abbrev.to_ascii_lowercase();
                 let suffix = abbrev_lc.strip_prefix(prefix).filter(|s| !s.is_empty())?;
-                let valid_edition_suffix = suffix.starts_with(|c: char| {
-                    c.is_ascii_digit() || matches!(c, '-' | '_' | ' ')
-                }) || matches!(suffix, "uk" | "us" | "ce" | "ue" | "c");
+                let valid_edition_suffix = suffix
+                    .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '_' | ' '))
+                    || matches!(suffix, "uk" | "us" | "ce" | "ue" | "c");
                 if !valid_edition_suffix {
                     return None;
                 }
@@ -1301,8 +1205,12 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
                 Some((entry, std::cmp::Reverse(year), abbrev_lc.len(), abbrev_lc))
             })
             .min_by(|a, b| {
-                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase())
-                    .cmp(&(b.1, b.2, b.3.as_str(), b.0.meta.id.to_ascii_lowercase()))
+                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase()).cmp(&(
+                    b.1,
+                    b.2,
+                    b.3.as_str(),
+                    b.0.meta.id.to_ascii_lowercase(),
+                ))
             })
             .map(|(entry, ..)| entry)
     };
@@ -1313,9 +1221,11 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
 
     // 3. Edition-specific fallback to base family when exact edition isn't installed.
     if let Some(base) = edition_base_family(&wanted_lower) {
-        if let Some(entry) = library.entries().iter().find(|e| {
-            e.meta.id.eq_ignore_ascii_case(base) || e.meta.abbrev.eq_ignore_ascii_case(base)
-        }) {
+        if let Some(entry) = library
+            .entries()
+            .iter()
+            .find(|e| e.meta.id.eq_ignore_ascii_case(base) || e.meta.abbrev.eq_ignore_ascii_case(base))
+        {
             return Some(entry);
         }
         if let Some(entry) = match_edition_prefix(base) {
@@ -1344,8 +1254,12 @@ pub(super) fn find_installed_translation<'a>(library: &'a Library, wanted: &str)
                 Some((entry, is_suffixed, std::cmp::Reverse(year), entry_norm))
             })
             .min_by(|a, b| {
-                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase())
-                    .cmp(&(b.1, b.2, b.3.as_str(), b.0.meta.id.to_ascii_lowercase()))
+                (a.1, a.2, a.3.as_str(), a.0.meta.id.to_ascii_lowercase()).cmp(&(
+                    b.1,
+                    b.2,
+                    b.3.as_str(),
+                    b.0.meta.id.to_ascii_lowercase(),
+                ))
             })
     {
         return Some(entry);

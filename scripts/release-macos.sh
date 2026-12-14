@@ -53,11 +53,16 @@ cd "$ROOT"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 MIN_MACOS=11.0
+UNIVERSAL="${UNIVERSAL:-0}"
+ARCH_SUFFIX="$(uname -m)"
+if [[ "$UNIVERSAL" == "1" ]]; then
+  ARCH_SUFFIX="universal"
+fi
 APP="dist/Hephzibah Bible.app"
 BIN="$APP/Contents/MacOS/Hephzibah Bible"
-NAME="hephzibah-bible-${VERSION}-universal"
+NAME="hephzibah-bible-${VERSION}-${ARCH_SUFFIX}"
 DMG="dist/$NAME.dmg"
-LATEST_DMG="dist/hephzibah-bible-universal.dmg"
+LATEST_DMG="dist/hephzibah-bible-${ARCH_SUFFIX}.dmg"
 ZIP="dist/$NAME.zip"
 SUMS="dist/hephzibah-bible-${VERSION}-SHA256SUMS.txt"
 APPCAST="dist/appcast.xml"
@@ -65,6 +70,10 @@ REPO_URL="https://github.com/itsmraxel/bible"
 SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-hephzibah-bible}"
 SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_KEY:-}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+USE_SPARKLE=0
+if [[ "${INCLUDE_SPARKLE:-0}" == "1" || ( "$ADHOC" == "0" && -n "$SIGN_IDENTITY" && -n "$SPARKLE_PUBLIC_KEY" ) ]]; then
+  USE_SPARKLE=1
+fi
 TEAM_ID="$(sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p' <<<"$SIGN_IDENTITY")"
 NOTARY_PROFILE="${NOTARY_PROFILE:-hephzibah-notary}"
 TMP="$(cd "$(mktemp -d)" && pwd -P)" # /private/var/…, the path `mount` reports
@@ -138,17 +147,21 @@ else
   echo "Notarization: skipped"
 fi
 
-SPARKLE="$(scripts/fetch-sparkle.sh)"
-echo "Sparkle: $(plutil -extract CFBundleShortVersionString raw "$SPARKLE/Sparkle.framework/Resources/Info.plist")"
-if [[ "$NOTARIZE" == "1" ]]; then
-  # Installed copies refuse an update signed with any other key than the one in their Info.plist.
-  key="$("$SPARKLE/bin/generate_keys" --account "$SPARKLE_ACCOUNT" -p 2>/dev/null || true)"
-  [[ -n "$key" ]] || die "no update signing key in the login keychain (account $SPARKLE_ACCOUNT).
+if [[ "$USE_SPARKLE" == "1" ]]; then
+  SPARKLE="$(scripts/fetch-sparkle.sh)"
+  echo "Sparkle: $(plutil -extract CFBundleShortVersionString raw "$SPARKLE/Sparkle.framework/Resources/Info.plist")"
+  if [[ "$NOTARIZE" == "1" ]]; then
+    # Installed copies refuse an update signed with any other key than the one in their Info.plist.
+    key="$("$SPARKLE/bin/generate_keys" --account "$SPARKLE_ACCOUNT" -p 2>/dev/null || true)"
+    [[ -n "$key" ]] || die "no update signing key in the login keychain (account $SPARKLE_ACCOUNT).
        Import the exported key: $SPARKLE/bin/generate_keys --account $SPARKLE_ACCOUNT -f <key-file>
        (RELEASING.md). Never generate a new one: installed copies only accept the existing key."
-  [[ "$key" == "$SPARKLE_PUBLIC_KEY" ]] ||
-    die "the update signing key in the keychain ($key) is not the one the app trusts ($SPARKLE_PUBLIC_KEY)"
-  echo "Update signing key: $key"
+    [[ "$key" == "$SPARKLE_PUBLIC_KEY" ]] ||
+      die "the update signing key in the keychain ($key) is not the one the app trusts ($SPARKLE_PUBLIC_KEY)"
+    echo "Update signing key: $key"
+  fi
+else
+  echo "Sparkle: skipped (ad-hoc / no SPARKLE_PUBLIC_KEY)"
 fi
 
 # The DMG's Finder layout is written by dmgbuild (pinned with hashes), installed into
@@ -185,18 +198,23 @@ echo "dmgbuild: $("$VENV/bin/python" -c 'import importlib.metadata as m; print(m
 # to the release where it could be uploaded by mistake.
 rm -rf "$APP" "$DMG" "$LATEST_DMG" "$ZIP" "$SUMS" "$APPCAST" "dist/bible-rs-${VERSION}.dmg" dist/bible-rs.app
 
-step "Building the universal app"
+step "Building the app ($ARCH_SUFFIX)"
 if [[ "$ADHOC" == "1" ]]; then
-  UNIVERSAL=1 SIGN_IDENTITY='' scripts/bundle-macos.sh # ignore an exported identity
+  UNIVERSAL="$UNIVERSAL" SIGN_IDENTITY='' scripts/bundle-macos.sh # ignore an exported identity
 else
-  UNIVERSAL=1 SIGN_IDENTITY="$SIGN_IDENTITY" scripts/bundle-macos.sh
+  UNIVERSAL="$UNIVERSAL" SIGN_IDENTITY="$SIGN_IDENTITY" scripts/bundle-macos.sh
 fi
 
 step "Checking the app"
 ARCHS="$(lipo -archs "$BIN")"
 echo "Architectures: $ARCHS"
-[[ " $ARCHS " == *" arm64 "* && " $ARCHS " == *" x86_64 "* ]] || die "not a universal binary"
-for arch in arm64 x86_64; do
+if [[ "$UNIVERSAL" == "1" ]]; then
+  [[ " $ARCHS " == *" arm64 "* && " $ARCHS " == *" x86_64 "* ]] || die "not a universal binary"
+  CHECK_ARCHS=(arm64 x86_64)
+else
+  CHECK_ARCHS=("$(uname -m)")
+fi
+for arch in "${CHECK_ARCHS[@]}"; do
   # LC_BUILD_VERSION carries `minos`; older linkers write LC_VERSION_MIN_MACOSX's `version`.
   minos="$(otool -arch "$arch" -l "$BIN" | awk '
     /cmd LC_BUILD_VERSION/ { b = 1 } /cmd LC_VERSION_MIN_MACOSX/ { v = 1 }
@@ -215,13 +233,15 @@ check_plist() {
 }
 check_plist CFBundleIdentifier app.hephzibah.bible
 check_plist CFBundleName "Hephzibah Bible"
-check_plist CFBundleExecutable Bible
-check_plist SUFeedURL "$REPO_URL/releases/latest/download/appcast.xml"
-check_plist SUPublicEDKey "$SPARKLE_PUBLIC_KEY"
-# Sparkle refuses to start with SURequireSignedFeed unless SUVerifyUpdateBeforeExtraction is on.
-check_plist SURequireSignedFeed true
-check_plist SUVerifyUpdateBeforeExtraction true
-check_plist SUEnableAutomaticChecks true
+check_plist CFBundleExecutable "Hephzibah Bible"
+if [[ "$USE_SPARKLE" == "1" ]]; then
+  check_plist SUFeedURL "$REPO_URL/releases/latest/download/appcast.xml"
+  check_plist SUPublicEDKey "$SPARKLE_PUBLIC_KEY"
+  # Sparkle refuses to start with SURequireSignedFeed unless SUVerifyUpdateBeforeExtraction is on.
+  check_plist SURequireSignedFeed true
+  check_plist SUVerifyUpdateBeforeExtraction true
+  check_plist SUEnableAutomaticChecks true
+fi
 check_plist CFBundleShortVersionString "$VERSION"
 check_plist CFBundleVersion "$VERSION"
 check_plist LSMinimumSystemVersion "$MIN_MACOS"
@@ -234,13 +254,15 @@ printf '%-30s %s\n' NSHumanReadableCopyright "$(plist NSHumanReadableCopyright)"
 codesign --verify --deep --strict --verbose=2 "$APP"
 codesign --display --verbose=2 "$APP" >"$TMP/codesign.txt" 2>&1
 grep -E '^(Identifier|Format|CodeDirectory|Authority|Timestamp|TeamIdentifier|Runtime Version)' "$TMP/codesign.txt"
-grep -q 'flags=.*runtime' "$TMP/codesign.txt" || die "the hardened runtime is not enabled"
 if [[ "$ADHOC" == "0" ]]; then
+  grep -q 'flags=.*runtime' "$TMP/codesign.txt" || die "the hardened runtime is not enabled"
   grep -q "^TeamIdentifier=$TEAM_ID$" "$TMP/codesign.txt" || die "not signed by team $TEAM_ID"
   grep -q '^Timestamp=' "$TMP/codesign.txt" || die "the signature has no secure timestamp"
-  # The hardened runtime loads only frameworks signed by the app's own team.
-  codesign --display --verbose=2 "$APP/Contents/Frameworks/Sparkle.framework" >"$TMP/sparkle.txt" 2>&1
-  grep -q "^TeamIdentifier=$TEAM_ID$" "$TMP/sparkle.txt" || die "Sparkle.framework is not signed by team $TEAM_ID"
+  if [[ "$USE_SPARKLE" == "1" ]]; then
+    # The hardened runtime loads only frameworks signed by the app's own team.
+    codesign --display --verbose=2 "$APP/Contents/Frameworks/Sparkle.framework" >"$TMP/sparkle.txt" 2>&1
+    grep -q "^TeamIdentifier=$TEAM_ID$" "$TMP/sparkle.txt" || die "Sparkle.framework is not signed by team $TEAM_ID"
+  fi
 fi
 echo "Entitlements: $(codesign --display --entitlements - --xml "$APP" 2>/dev/null |
   plutil -convert json -o - - 2>/dev/null || echo '{}')"
@@ -253,13 +275,15 @@ other=x86_64
 if [[ "$native" == "x86_64" ]]; then other=arm64; fi
 BIBLE_RS_HOME="$HOME_DIR" "$BIN" read "jn 3:16" >/dev/null || die "the signed app fails to run"
 echo "Smoke test, $native: read jn 3:16 ok"
-if arch "-$other" /usr/bin/true 2>/dev/null; then
-  BIBLE_RS_HOME="$HOME_DIR" arch "-$other" "$BIN" read "jn 3:16" >/dev/null ||
-    die "the $other slice fails to run"
-  echo "Smoke test, $other: read jn 3:16 ok"
-else
-  echo "Smoke test, $other: skipped, this Mac can't run it (an Apple silicon Mac needs Rosetta);"
-  echo "  the slice's architecture and minimum macOS were checked above"
+if [[ "$UNIVERSAL" == "1" ]]; then
+  if arch "-$other" /usr/bin/true 2>/dev/null; then
+    BIBLE_RS_HOME="$HOME_DIR" arch "-$other" "$BIN" read "jn 3:16" >/dev/null ||
+      die "the $other slice fails to run"
+    echo "Smoke test, $other: read jn 3:16 ok"
+  else
+    echo "Smoke test, $other: skipped, this Mac can't run it (an Apple silicon Mac needs Rosetta);"
+    echo "  the slice's architecture and minimum macOS were checked above"
+  fi
 fi
 
 if [[ "$NOTARIZE" == "1" ]]; then
@@ -287,7 +311,7 @@ hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT" "$DMG" >/dev
 [[ "$(readlink "$MOUNT/Applications")" == /Applications ]] || die "the DMG has no Applications link"
 ditto "$MOUNT/Hephzibah Bible.app" "$TMP/installed/Hephzibah Bible.app"
 hdiutil detach "$MOUNT" -quiet
-cmp -s "$BIN" "$TMP/installed/Hephzibah Bible.app/Contents/MacOS/Bible" || die "the DMG holds a different build"
+cmp -s "$BIN" "$TMP/installed/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" || die "the DMG holds a different build"
 codesign --verify --deep --strict --verbose=2 "$TMP/installed/Hephzibah Bible.app" ||
   die "the app copied out of the DMG fails strict signature checks"
 if [[ "$NOTARIZE" == "1" ]]; then
@@ -304,7 +328,7 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 cp -c "$DMG" "$LATEST_DMG" 2>/dev/null || cp "$DMG" "$LATEST_DMG" # -c: APFS clone, no extra space
 (cd dist && shasum -a 256 "$(basename "$DMG")" "$(basename "$LATEST_DMG")" "$(basename "$ZIP")") >"$SUMS"
 
-if [[ "$NOTARIZE" == "1" ]]; then
+if [[ "$NOTARIZE" == "1" && "$USE_SPARKLE" == "1" ]]; then
   step "Writing the update feed"
   # The key item trusts generate_keys, which created it; sign_update reading it directly would
   # make the keychain ask. The export lives in $TMP (mode 700) only while signing.

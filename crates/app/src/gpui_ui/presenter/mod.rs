@@ -90,6 +90,8 @@ pub struct PresenterModel {
     pub batch_summary: Option<String>,
     pub batch_fraction: f32,
     pub projector_handle: Option<WindowHandle<ProjectorWindow>>,
+    pub projector_open_gen: u64,
+    pub projector_opening: bool,
     pub pending_projector_fullscreen: Option<bool>,
 }
 
@@ -114,6 +116,8 @@ impl PresenterModel {
             batch_summary: None,
             batch_fraction: 0.0,
             projector_handle: None,
+            projector_open_gen: 0,
+            projector_opening: false,
             pending_projector_fullscreen: None,
         }
     }
@@ -181,10 +185,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-presenter-gpui-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         Library::open(&dir, Arc::new(|| {}))

@@ -1,10 +1,8 @@
 //! Opening `bible://` links ([`bible_core::link`]) in the running app.
 //!
-//! Links arrive from the command line (`bible-rs bible://jhn.3.16`, which is how Linux desktops
-//! pass them) and, on macOS, from the system as a `GURL` Apple Event, both while the app is
-//! running and when a link launches it. They queue here until the reader can take them: a link
-//! that arrives before the first frame, or while the first-launch screens show, opens once the
-//! reader is up.
+//! Links arrive from the command line (`hephzibah-bible bible://jhn.3.16`, which is how Linux
+//! desktops pass them) and, on macOS, via GPUI's native `Application::on_open_urls`, both while
+//! the app is running and when a link launches it. They queue here until the reader can take them.
 
 use std::sync::{Arc, Mutex};
 
@@ -44,71 +42,6 @@ pub fn selection(link: &DeepLink) -> Option<(VerseRef, VerseRef)> {
     let from = VerseRef::new(r.book, r.chapter, r.verse?);
     let to = r.verse_end.map_or(from, |e| VerseRef::new(r.book, r.chapter, e));
     Some((from, to))
-}
-
-/// macOS: AppKit delivers `bible://` URLs (registered in `CFBundleURLTypes`, see
-/// `scripts/bundle-macos.sh`) as the Internet `GURL` Apple Event. winit has no hook for it, so
-/// a small handler object is registered with `NSAppleEventManager`. Install it before the event
-/// loop starts, so the event that launched the app isn't missed.
-#[cfg(target_os = "macos")]
-pub fn install() {
-    macos::install();
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn install() {}
-
-#[cfg(target_os = "macos")]
-mod macos {
-    use std::sync::OnceLock;
-
-    use objc2::rc::Retained;
-    use objc2::runtime::NSObject;
-    use objc2::{AllocAnyThread, define_class, msg_send, sel};
-    use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSString};
-
-    /// `kInternetEventClass` and `kAEGetURL` are both 'GURL'; the URL is the direct object.
-    const GURL: u32 = u32::from_be_bytes(*b"GURL");
-    const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
-
-    define_class!(
-        #[unsafe(super(NSObject))]
-        #[name = "BibleRsUrlHandler"]
-        struct UrlHandler;
-
-        impl UrlHandler {
-            #[unsafe(method(handleGetURL:withReplyEvent:))]
-            fn handle_get_url(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
-                // `paramDescriptorForKeyword:` is called directly: its typed binding needs the
-                // objc2-core-services crate for one integer type.
-                let param: Option<Retained<NSAppleEventDescriptor>> =
-                    unsafe { msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT] };
-                let url: Option<Retained<NSString>> = param.and_then(|p| p.stringValue());
-                if let Some(url) = url {
-                    super::open(&url.to_string());
-                }
-            }
-        }
-    );
-
-    pub fn install() {
-        static INSTALLED: OnceLock<()> = OnceLock::new();
-        INSTALLED.get_or_init(|| {
-            let handler: Retained<UrlHandler> = unsafe { msg_send![UrlHandler::alloc(), init] };
-            let manager = NSAppleEventManager::sharedAppleEventManager();
-            unsafe {
-                let _: () = msg_send![
-                    &manager,
-                    setEventHandler: &*handler,
-                    andSelector: sel!(handleGetURL:withReplyEvent:),
-                    forEventClass: GURL,
-                    andEventID: GURL
-                ];
-            }
-            // The event manager doesn't retain its handlers; this one lives as long as the app.
-            std::mem::forget(handler);
-        });
-    }
 }
 
 #[cfg(test)]

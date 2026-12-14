@@ -9,9 +9,7 @@ use std::rc::Rc;
 use bible_core::VerseRef;
 use bible_core::library::{Chapter, Library};
 use bible_core::search::{self, Scope};
-use gpui::{
-    App, Entity, FontWeight, IntoElement, SharedString, div, prelude::*, px,
-};
+use gpui::{App, Entity, FontWeight, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::app::Settings;
 use crate::gpui_ui::primitives::{Badge, Button, ButtonKind, ButtonSize, Divider};
@@ -281,7 +279,11 @@ pub fn render_operator_desk(
                         .child(
                             Button::new(
                                 "desk-lock",
-                                if model.presenter.advance_locked { "Auto-Advance Held" } else { "Hold Verse" },
+                                if model.presenter.advance_locked {
+                                    "Auto-Advance Held"
+                                } else {
+                                    "Hold Verse"
+                                },
                                 theme,
                             )
                             .kind(ButtonKind::Ghost)
@@ -325,9 +327,10 @@ pub fn render_operator_desk(
         );
 
     // Quick Jump + Main Text + History Row
-    let main_text_label = model.presenter.main_text.map(|v| {
-        format!("Back to {} {}:{}", v.book.info().name, v.chapter, v.verse)
-    });
+    let main_text_label = model
+        .presenter
+        .main_text
+        .map(|v| format!("Back to {} {}:{}", v.book.info().name, v.chapter, v.verse));
     let jump_card = div()
         .w_full()
         .p(px(space::S3))
@@ -385,29 +388,16 @@ pub fn render_operator_desk(
                             .text_color(palette.ink_3)
                             .child("Recent:"),
                     )
-                    .children(
-                        model
-                            .presenter
-                            .verse_history
-                            .iter()
-                            .rev()
-                            .take(6)
-                            .copied()
-                            .enumerate()
-                            .map(|(i, vref)| {
-                                let cb_h = cb.clone();
-                                let label = format!(
-                                    "{} {}:{}",
-                                    vref.book.info().name,
-                                    vref.chapter,
-                                    vref.verse
-                                );
-                                Button::new(SharedString::from(format!("desk-hist-{i}")), label, theme)
-                                    .kind(ButtonKind::Ghost)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(move |_, _, cx| cb_h(PresenterEvent::JumpVerse(vref), cx))
-                            }),
-                    ),
+                    .children(model.presenter.verse_history.iter().rev().take(6).copied().enumerate().map(
+                        |(i, vref)| {
+                            let cb_h = cb.clone();
+                            let label = format!("{} {}:{}", vref.book.info().name, vref.chapter, vref.verse);
+                            Button::new(SharedString::from(format!("desk-hist-{i}")), label, theme)
+                                .kind(ButtonKind::Ghost)
+                                .size(ButtonSize::Compact)
+                                .on_click(move |_, _, cx| cb_h(PresenterEvent::JumpVerse(vref), cx))
+                        },
+                    )),
             )
         });
 
@@ -437,7 +427,9 @@ pub fn render_operator_desk(
                 .kind(ButtonKind::Ghost)
                 .selected(model.operator_tab == OperatorTab::Verify)
                 .size(ButtonSize::Compact)
-                .on_click(move |_, _, cx| cb_tab_verify(PresenterEvent::SetOperatorTab(OperatorTab::Verify), cx)),
+                .on_click(move |_, _, cx| {
+                    cb_tab_verify(PresenterEvent::SetOperatorTab(OperatorTab::Verify), cx)
+                }),
         )
         .child(
             Button::new("desk-tab-chapter", "Chapter Cues", theme)
@@ -464,7 +456,8 @@ pub fn render_operator_desk(
                     .filter_map(|&vi| {
                         let vv = trans.verse_view(vi)?;
                         let vref = VerseRef::new(vv.chapter.book(), vv.chapter.chapter(), vv.number);
-                        let label = format!("{} {}:{}", trans.meta.ref_name(vref.book), vref.chapter, vref.verse);
+                        let label =
+                            format!("{} {}:{}", trans.meta.ref_name(vref.book), vref.chapter, vref.verse);
                         let snip: String = vv.text.chars().take(110).collect();
                         Some((vref, label, snip))
                     })

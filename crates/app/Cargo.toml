@@ -15,32 +15,14 @@ path = "src/lib.rs"
 name = "hephzibah-bible"
 path = "src/main.rs"
 
-[[bin]]
-name = "hephzibah-gpui"
-path = "src/bin/hephzibah-gpui.rs"
-
 [dependencies]
 bible-core = { workspace = true, default-features = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 unicode-segmentation = "1"
-# 0.37 keeps the glow (OpenGL) path answering compositor pings when Hyprland
-# hides the window and stops sending Wayland frame callbacks, so the app no
-# longer shows "Application Not Responding" (emilk/egui#8631, issue #83).
-eframe = { version = "0.37", default-features = false, features = [
-    "accesskit",
-    # Copy/paste. eframe 0.37 made this optional; without it, egui-winit never
-    # opens arboard, and the Wayland data-control paste path from #64 is unused.
-    "clipboard",
-    "default_fonts",
-    "glow",
-    "wgpu",
-    "wayland",
-    "x11",
-] }
-rfd = "0.17"
 dirs = "6"
 
 # PNG encoding for shared verse images.
@@ -56,68 +38,26 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Linux: pasting through the compositor's data-control protocol (what wl-paste uses). eframe's
-# first choice, smithay-clipboard, only sees the selection while it has keyboard focus and misses
-# changes under Hyprland; egui-winit falls back to arboard, which this feature makes work on
-# Wayland without focus.
-[target.'cfg(target_os = "linux")'.dependencies]
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
-# Temporary during M1–M5 while `eframe 0.37` coexists (`gpui_platform`'s wasm target pins
-# `unicode-properties = "=0.1.3"`, conflicting with `epaint 0.37`). Collapses back into
-# `gpui_platform = "0.3"` in M6 (`RUC-267`) once `eframe` is removed.
-gpui_platform_linux = { version = "0.3", default-features = false, features = ["wayland", "x11"] }
-
-# Native menu bar and window chrome (macOS only).
+# macOS: CoreML STT acceleration and Sparkle / legacy bundle retirement.
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform_macos = { version = "0.3", default-features = false, features = ["runtime_shaders"] }
 transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-coreml"] }
-muda = { version = "0.21", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std",
-    "NSAccessibility",
-    "NSApplication",
-    "NSButton",
-    "NSControl",
-    "NSResponder",
-    "NSScreen",
-    "NSSharingService",
-    "NSToolbar",
-    "NSView",
-    "NSWindow",
-    "NSWorkspace",
-] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
-    "NSAppleEventDescriptor",
-    "NSAppleEventManager",
-    "NSArray",
     "NSBundle",
-    "NSError",
     "NSFileManager",
-    "NSGeometry",
     "NSString",
     "NSURL",
 ] }
-raw-window-handle = "0.6"
-winit = { version = "0.30", default-features = false }
 
-# Windows: the native menu bar, and the Win32 calls for links, local time, the console and the
-# system's animation setting.
+# Windows: DirectML STT acceleration, local time, console attachment, and updates.
 [target.'cfg(windows)'.dependencies]
-gpui_platform_windows = "0.3"
 transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero", "ort-directml"] }
-muda = { version = "0.21", default-features = false }
-raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Time",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }
-# Updates: GitHub over HTTPS (the same ureq and rustls as bible-core), and the installer's SHA-256.
 sha2 = "0.10"
 
 [build-dependencies]
@@ -131,7 +71,6 @@ cc = "1"
 [dev-dependencies]
 sha2 = "0.10"
 gpui = { version = "0.3", features = ["test-support"] }
-egui_kittest = { version = "0.37", features = ["eframe", "wgpu"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

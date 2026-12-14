@@ -7,8 +7,7 @@ use std::rc::Rc;
 use bible_core::books::{CHAPTER_COUNT, ChapterIdx, FIRST_NT_BOOK};
 use bible_core::library::Library;
 use gpui::{
-    App, Bounds, FontWeight, IntoElement, MouseButton, Pixels, Point, canvas, div, prelude::*, px,
-    relative,
+    App, Bounds, FontWeight, IntoElement, MouseButton, Pixels, Point, canvas, div, prelude::*, px, relative,
 };
 
 use crate::gpui_ui::theme::{self, Palette, radius, space, text};

@@ -154,13 +154,8 @@ fn youversion_lists_bibles_fetches_chapters_and_handles_errors() {
     assert!(lib.get("yv-1").unwrap().copyright().contains("Public Domain."));
     assert!(lib.get("yv-1").unwrap().copyright().contains("bible.com"));
 
-    let passage_req = log
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|r| r.path.contains("/passages/JHN.3"))
-        .cloned()
-        .unwrap();
+    let passage_req =
+        log.lock().unwrap().iter().find(|r| r.path.contains("/passages/JHN.3")).cloned().unwrap();
     assert!(passage_req.headers.contains(&("x-yvp-app-key".into(), "YVP_SECRET".into())));
     assert!(passage_req.path.contains("format=html"));
 

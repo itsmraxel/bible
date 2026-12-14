@@ -20,7 +20,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 memchr.workspace = true
-rusqlite = { version = "0.40", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 ureq = { version = "3", default-features = false, features = ["gzip"], optional = true }
 
 zstd.workspace = true

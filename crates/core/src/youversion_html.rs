@@ -138,18 +138,18 @@ pub fn parse_into(b: &mut TranslationBuilder, html: &str) -> usize {
                 }
             }
             Tok::End { name } => {
-                if let Some(cap) = &mut capture {
-                    if name == cap.end {
-                        cap.depth -= 1;
-                        if cap.depth == 0 {
-                            if let Some(Capture { mark: Some((kind, level)), text, .. }) = capture.take() {
-                                let trimmed = text.trim();
-                                if !trimmed.is_empty() {
-                                    b.heading(kind, level, trimmed);
-                                }
+                if let Some(cap) = &mut capture
+                    && name == cap.end
+                {
+                    cap.depth -= 1;
+                    if cap.depth == 0 {
+                        if let Some(Capture { mark: Some((kind, level)), text, .. }) = capture.take() {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                b.heading(kind, level, trimmed);
                             }
-                            continue;
                         }
+                        continue;
                     }
                 }
                 if let Some(at) = open.iter().rposition(|e| e.name == name) {

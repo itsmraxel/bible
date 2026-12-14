@@ -318,7 +318,8 @@ impl SttController {
                         ));
                     } else {
                         let _ = self.stop_recording();
-                        self.session_recorder.last_notice = Some(format!("Recording stopped — audio error: {e}"));
+                        self.session_recorder.last_notice =
+                            Some(format!("Recording stopped — audio error: {e}"));
                     }
                 }
                 return;
@@ -626,8 +627,9 @@ impl SttController {
     }
 }
 
-/// Opens the OS Microphone or Screen & System Audio Recording privacy settings pane.
-pub fn open_os_audio_privacy_settings(source_mode: AudioSourceMode, error_msg: &str) {
+/// Returns the OS Microphone or Screen & System Audio privacy settings URL (pass to GPUI's
+/// `cx.open_url(...)`).
+pub fn os_audio_privacy_settings_url(source_mode: AudioSourceMode, error_msg: &str) -> Option<&'static str> {
     let lower = error_msg.to_lowercase();
     let wants_screen_audio = (source_mode != AudioSourceMode::Microphone
         || lower.contains("screen")
@@ -638,22 +640,21 @@ pub fn open_os_audio_privacy_settings(source_mode: AudioSourceMode, error_msg: &
 
     #[cfg(target_os = "macos")]
     {
-        let url = if wants_screen_audio {
+        Some(if wants_screen_audio {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
         } else {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        };
-        crate::app::open_url(url);
+        })
     }
     #[cfg(windows)]
     {
         let _ = wants_screen_audio;
-        crate::app::open_url("ms-settings:privacy-microphone");
+        Some("ms-settings:privacy-microphone")
     }
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         let _ = wants_screen_audio;
-        let _ = std::process::Command::new("gnome-control-center").arg("sound").spawn();
+        None
     }
 }
 

@@ -236,7 +236,9 @@ mod tests {
                 url: format!("{DOWNLOADS}/v0.3.0/hephzibah-bible-0.3.0-windows-x64-setup.exe"),
                 size: 9_000_000,
                 sha256: Some(hash()),
-                sums_url: Some(format!("{DOWNLOADS}/v0.3.0/hephzibah-bible-0.3.0-windows-x64-SHA256SUMS.txt")),
+                sums_url: Some(format!(
+                    "{DOWNLOADS}/v0.3.0/hephzibah-bible-0.3.0-windows-x64-SHA256SUMS.txt"
+                )),
             }))
         );
     }
@@ -254,7 +256,8 @@ mod tests {
         let mac_only = release("v0.3.0", vec![asset("v0.3.0", "hephzibah-bible-0.3.0-universal.dmg", true)]);
         assert_eq!(pick(&mac_only, "0.2.0"), Err(Error::NoInstaller("0.3.0".into())));
         // Another version's installer doesn't count.
-        let stale = release("v0.3.0", vec![asset("v0.3.0", "hephzibah-bible-0.2.9-windows-x64-setup.exe", true)]);
+        let stale =
+            release("v0.3.0", vec![asset("v0.3.0", "hephzibah-bible-0.2.9-windows-x64-setup.exe", true)]);
         assert_eq!(pick(&stale, "0.2.0"), Err(Error::NoInstaller("0.3.0".into())));
     }
 

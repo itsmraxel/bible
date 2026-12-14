@@ -36,9 +36,9 @@ pub fn start() {
         return;
     }
     let stamp = crate::data_dir().join("update-check");
-    let due = std::fs::metadata(&stamp)
+    let due = !std::fs::metadata(&stamp)
         .and_then(|m| m.modified())
-        .map_or(true, |t| t.elapsed().map_or(true, |age| age >= DAY));
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < DAY));
     if due {
         check(false, false);
     }

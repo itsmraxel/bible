@@ -55,6 +55,18 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Hephzibah Bible"
 
+# Bundle dynamically linked third-party libraries (e.g. Homebrew libonnxruntime on Intel macOS)
+# into Contents/Frameworks so the .app is self-contained with no external dylib dependencies.
+if [[ "${ORT_PREFER_DYNAMIC_LINK:-0}" == "1" ]] && command -v dylibbundler >/dev/null 2>&1; then
+  dylibbundler -od -b -x "$APP/Contents/MacOS/Hephzibah Bible" \
+    -d "$APP/Contents/Frameworks" \
+    -p "@executable_path/../Frameworks/"
+  for dylib in "$APP/Contents/Frameworks/"*.dylib; do
+    [[ -f "$dylib" ]] || continue
+    chmod u+w "$dylib"
+  done
+fi
+
 if [[ "$USE_SPARKLE" == "1" ]]; then
   FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
   ditto "$SPARKLE/Sparkle.framework" "$FRAMEWORK"
@@ -137,6 +149,10 @@ if [[ "$USE_SPARKLE" == "1" ]]; then
   "${SIGN[@]}" "$FRAMEWORK/Versions/B/Updater.app"
   "${SIGN[@]}" "$FRAMEWORK"
 fi
+for dylib in "$APP/Contents/Frameworks/"*.dylib; do
+  [[ -f "$dylib" ]] || continue
+  "${SIGN[@]}" "$dylib"
+done
 "${SIGN[@]}" --entitlements "$ENTITLEMENTS" "$APP"
 
 echo "Built $APP ($VERSION, $(lipo -archs "$APP/Contents/MacOS/Hephzibah Bible"))"

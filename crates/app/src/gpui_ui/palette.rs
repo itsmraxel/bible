@@ -10,8 +10,7 @@ use bible_core::books::{ChapterIdx, VerseRef};
 use bible_core::library::Library;
 use bible_core::search::{self, Scope};
 use gpui::{
-    App, Context, Entity, FontWeight, IntoElement, MouseButton, SharedString, Window, div,
-    prelude::*, px,
+    App, Context, Entity, FontWeight, IntoElement, MouseButton, SharedString, Window, div, prelude::*, px,
 };
 
 use crate::app::{History, Settings};
@@ -95,8 +94,13 @@ impl PaletteState {
         let mut out = Vec::new();
 
         // 1. Instant scripture reference jump.
-        if !trimmed.is_empty()
-            && let Some(r) = bible_core::reference::parse(trimmed)
+        // Only treat queries with an explicit chapter/verse number (e.g. `John 3`, `Ps 23:1`) as
+        // instant reference jumps so ordinary words like `dark`, `love`, or `hope` don't fuzzy-match
+        // book names (Mark 1 / Luke 1 / Hosea 1) and block commands or verse search.
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let parsed_ref =
+            if !trimmed.is_empty() && has_digit { bible_core::reference::parse(trimmed) } else { None };
+        if let Some(r) = parsed_ref
             && let Some(ch) = ChapterIdx::new(r.book, r.chapter)
         {
             let v = r.verse.unwrap_or(1);
@@ -112,9 +116,9 @@ impl PaletteState {
         if trimmed.is_empty() {
             for &(ch, v) in history.recent().take(4) {
                 let label = if v > 1 {
-                    format!("{} {}:{}", ch.book().info().name, ch.chapter(), v)
+                    format!("{} {}:{}", ch.book().ref_name(), ch.chapter(), v)
                 } else {
-                    format!("{} {}", ch.book().info().name, ch.chapter())
+                    format!("{} {}", ch.book().ref_name(), ch.chapter())
                 };
                 out.push(PaletteItem {
                     title: label.into(),
@@ -128,19 +132,39 @@ impl PaletteState {
         // 3. Built-in commands filtered by query substring.
         let commands: [(&str, &str, PaletteAction); 17] = [
             ("Toggle Sidebar", "Show or hide navigation panel", PaletteAction::ToggleSidebar),
-            ("Toggle Parallel Translations", "Compare translations side by side", PaletteAction::ToggleParallel),
+            (
+                "Toggle Parallel Translations",
+                "Compare translations side by side",
+                PaletteAction::ToggleParallel,
+            ),
             ("Text & Layout", "Adjust font size, spacing, and reading mode", PaletteAction::ToggleTextFormat),
-            ("Toggle Verse per Line", "Switch between paragraph and verse-per-line", PaletteAction::ToggleMode),
+            (
+                "Toggle Verse per Line",
+                "Switch between paragraph and verse-per-line",
+                PaletteAction::ToggleMode,
+            ),
             ("Toggle Red Letters", "Highlight words of Christ", PaletteAction::ToggleRedLetters),
             ("Theme: Light", "Switch to Light reading theme", PaletteAction::SetTheme(Theme::Light)),
             ("Theme: Sepia", "Switch to warm Sepia paper theme", PaletteAction::SetTheme(Theme::Sepia)),
             ("Theme: Dark", "Switch to Dark reading theme", PaletteAction::SetTheme(Theme::Dark)),
             ("Presentation Mode", "Launch distraction-free projection stage", PaletteAction::TogglePresenter),
-            ("Open Settings", "Configure reading, appearance, translations, STT & backups", PaletteAction::OpenSettings),
+            (
+                "Open Settings",
+                "Configure reading, appearance, translations, STT & backups",
+                PaletteAction::OpenSettings,
+            ),
             ("Keyboard Shortcuts", "View and customize keyboard shortcuts", PaletteAction::ShowShortcuts),
-            ("Translations Library", "Manage bundled, imported, and online editions", PaletteAction::OpenPage(Page::Translations)),
+            (
+                "Translations Library",
+                "Manage bundled, imported, and online editions",
+                PaletteAction::OpenPage(Page::Translations),
+            ),
             ("Bookmarks", "Browse saved verse bookmarks", PaletteAction::OpenPage(Page::Bookmarks)),
-            ("Highlights", "Browse highlighted passages by colour", PaletteAction::OpenPage(Page::Highlights)),
+            (
+                "Highlights",
+                "Browse highlighted passages by colour",
+                PaletteAction::OpenPage(Page::Highlights),
+            ),
             ("Notes", "Open study notes workspace", PaletteAction::OpenPage(Page::Notes)),
             ("Reading History", "Review recent reading sessions", PaletteAction::OpenPage(Page::History)),
             ("Sermons", "Browse recorded sermons and transcripts", PaletteAction::OpenPage(Page::Sermons)),
@@ -161,10 +185,9 @@ impl PaletteState {
 
         // 4. Live SIMD verse search fallback for non-reference queries >= 2 chars.
         if trimmed.len() >= 2
-            && bible_core::reference::parse(trimmed).is_none()
-            && let Ok(trans) = library
-                .load(&settings.translation)
-                .or_else(|_| library.load(bible_core::bundled::DEFAULT_ID))
+            && parsed_ref.is_none()
+            && let Ok(trans) =
+                library.load(&settings.translation).or_else(|_| library.load(bible_core::bundled::DEFAULT_ID))
         {
             let res = search::run(&trans, trimmed, Scope::All, settings.whole_words);
             for &vi in res.verses.iter().take(6) {
@@ -172,7 +195,8 @@ impl PaletteState {
                     let vref = VerseRef::new(vv.chapter.book(), vv.chapter.chapter(), vv.number);
                     let snippet: String = vv.text.chars().take(90).collect();
                     out.push(PaletteItem {
-                        title: format!("{} {}:{}", trans.meta.ref_name(vref.book), vref.chapter, vref.verse).into(),
+                        title: format!("{} {}:{}", trans.meta.ref_name(vref.book), vref.chapter, vref.verse)
+                            .into(),
                         subtitle: Some(snippet.into()),
                         badge: "Verse",
                         action: PaletteAction::Jump(vv.chapter, vv.number),
@@ -274,7 +298,9 @@ impl PaletteState {
                                     .rounded(px(radius::SM))
                                     .cursor_pointer()
                                     .bg(if active { palette.accent_soft } else { gpui::transparent_black() })
-                                    .hover(move |s| if active { s } else { s.bg(palette.hover_wash(is_dark)) })
+                                    .hover(
+                                        move |s| if active { s } else { s.bg(palette.hover_wash(is_dark)) },
+                                    )
                                     .on_click(move |_, _, cx| cb_row(action.clone(), cx))
                                     .flex()
                                     .flex_row()
@@ -293,7 +319,11 @@ impl PaletteState {
                                                     .font_family(theme::UI_FONT)
                                                     .text_size(px(text::UI_STRONG.size))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if active { palette.accent } else { palette.ink })
+                                                    .text_color(if active {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.ink
+                                                    })
                                                     .child(item.title),
                                             )
                                             .when_some(item.subtitle, |this, sub| {
@@ -372,10 +402,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-palette-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         let library = Library::open(&dir, Arc::new(|| {}));

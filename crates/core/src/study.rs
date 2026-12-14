@@ -136,9 +136,7 @@ CREATE TABLE IF NOT EXISTS reading(
 
 /// Current Unix timestamp in seconds.
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(feature = "native")]
@@ -248,7 +246,8 @@ impl StudyStore {
             })?;
             for row in rows {
                 let (b, ch, v, start, end, quote, col, created, edited) = row?;
-                if let (Some(vref), Some(color)) = (verse_from_row(&b, ch, v), HighlightColor::from_i64(col)) {
+                if let (Some(vref), Some(color)) = (verse_from_row(&b, ch, v), HighlightColor::from_i64(col))
+                {
                     let h = Highlight {
                         color,
                         created,
@@ -902,7 +901,9 @@ impl StudyStore {
     pub fn erase_all(&mut self) -> Result<()> {
         #[cfg(feature = "native")]
         if let Some(conn) = &self.conn {
-            conn.execute_batch("DELETE FROM highlights; DELETE FROM notes; DELETE FROM bookmarks; DELETE FROM reading;")?;
+            conn.execute_batch(
+                "DELETE FROM highlights; DELETE FROM notes; DELETE FROM bookmarks; DELETE FROM reading;",
+            )?;
         }
         self.highlights.clear();
         self.notes.clear();

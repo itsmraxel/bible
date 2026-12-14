@@ -162,12 +162,7 @@ fn rgb_u8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
 }
 
 fn mix_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    Rgba {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: 1.0,
-    }
+    Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: 1.0 }
 }
 
 fn accented() -> &'static [Palette] {
@@ -215,8 +210,10 @@ mod tests {
         assert_eq!(radius::LG, 16.0);
         assert_eq!(size::SIDEBAR, 256.0);
         assert_eq!(text::BODY.size, 20.0);
-        assert!(text::BODY.reading);
-        assert!(!text::UI.reading);
+        const {
+            assert!(text::BODY.reading);
+            assert!(!text::UI.reading);
+        }
     }
 
     #[test]

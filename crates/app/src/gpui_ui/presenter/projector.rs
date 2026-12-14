@@ -5,8 +5,8 @@
 //! stays in instantaneous lockstep — replacing egui's secondary viewport workaround completely.
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, Window,
-    WindowBounds, WindowOptions, Bounds, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::gpui_ui::theme;
@@ -23,11 +23,7 @@ pub struct ProjectorWindow {
 }
 
 impl ProjectorWindow {
-    pub fn new(
-        model: Entity<PresenterModel>,
-        on_event: PresenterCallback,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(model: Entity<PresenterModel>, on_event: PresenterCallback, cx: &mut Context<Self>) -> Self {
         let observer = cx.observe(&model, |_, _, cx| cx.notify());
         Self { focus_handle: cx.focus_handle(), model, on_event, _observer: observer }
     }
@@ -37,11 +33,7 @@ impl ProjectorWindow {
         let bounds = Bounds::centered(None, size(px(1280.0), px(720.0)), cx);
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Hephzibah Bible — Projector".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
+            titlebar: None,
             focus: false,
             show: true,
             app_id: Some("hephzibah-bible-projector".into()),
@@ -90,35 +82,34 @@ impl Render for ProjectorWindow {
             .id("projector-window-root")
             .track_focus(&self.focus_handle)
             .size_full()
-            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "down" | "right" | "space" | "pagedown" => {
-                        cx.stop_propagation();
-                        cb_keys(PresenterEvent::StepNext, cx);
-                    }
-                    "up" | "left" | "pageup" => {
-                        cx.stop_propagation();
-                        cb_keys(PresenterEvent::StepPrev, cx);
-                    }
-                    "b" => {
-                        cx.stop_propagation();
-                        cb_keys(PresenterEvent::ToggleBlackout, cx);
-                    }
-                    "t" => {
-                        cx.stop_propagation();
-                        cb_keys(PresenterEvent::CycleStageTheme, cx);
-                    }
-                    "f" => {
-                        cx.stop_propagation();
-                        window.toggle_fullscreen();
-                        cb_keys(PresenterEvent::SyncProjectorFullscreen(!window.is_fullscreen()), cx);
-                    }
-                    "escape" => {
-                        cx.stop_propagation();
-                        cb_keys(PresenterEvent::CloseProjectorWindow, cx);
-                    }
-                    _ => {}
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "down" | "right" | "space" | "pagedown" => {
+                    cx.stop_propagation();
+                    cb_keys(PresenterEvent::StepNext, cx);
                 }
+                "up" | "left" | "pageup" => {
+                    cx.stop_propagation();
+                    cb_keys(PresenterEvent::StepPrev, cx);
+                }
+                "b" => {
+                    cx.stop_propagation();
+                    cb_keys(PresenterEvent::ToggleBlackout, cx);
+                }
+                "t" => {
+                    cx.stop_propagation();
+                    cb_keys(PresenterEvent::CycleStageTheme, cx);
+                }
+                "f" => {
+                    cx.stop_propagation();
+                    let next_fs = !window.is_fullscreen();
+                    window.toggle_fullscreen();
+                    cb_keys(PresenterEvent::SyncProjectorFullscreen(next_fs), cx);
+                }
+                "escape" => {
+                    cx.stop_propagation();
+                    cb_keys(PresenterEvent::CloseProjectorWindow, cx);
+                }
+                _ => {}
             })
             .child(render_stage_surface(model, false, false, palette, move |ev, cx| {
                 cb_stage(ev, cx);

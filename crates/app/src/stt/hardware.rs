@@ -29,7 +29,7 @@ pub struct ModelRecommendation {
 impl HardwareProfile {
     /// Active inference backend label (`"CoreML"`, `"DirectML"`, or `"CPU"`).
     pub fn accelerator_label(&self) -> &'static str {
-        if self.os == "macOS" && self.total_ram_gb >= 8 {
+        if self.is_apple_silicon && self.total_ram_gb >= 8 {
             "CoreML"
         } else if self.os == "Windows" && self.total_ram_gb >= 8 && self.logical_cores >= 4 {
             "DirectML"
@@ -216,7 +216,18 @@ mod tests {
             total_ram_gb: 16,
             logical_cores: 10,
         };
+        assert_eq!(apple_m.accelerator_label(), "CoreML");
         assert_eq!(apple_m.recommend().model, SttModelId::ParakeetV3Int8);
+
+        let intel_mac = HardwareProfile {
+            os: "macOS",
+            arch: "Intel",
+            is_apple_silicon: false,
+            total_ram_gb: 8,
+            logical_cores: 4,
+        };
+        assert_eq!(intel_mac.accelerator_label(), "CPU");
+        assert_eq!(intel_mac.recommend().model, SttModelId::MoonshineMedium);
 
         let modern_win = HardwareProfile {
             os: "Windows",

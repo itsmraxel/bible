@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use bible_core::model::{MarkKind, Style};
 use gpui::{
-    App, Font, FontFeatures, FontStyle, FontWeight, Hsla, IntoElement, ScrollDelta, SharedString,
-    StyledText, TextRun, div, hsla, prelude::*, px,
+    App, Font, FontFeatures, FontStyle, FontWeight, Hsla, IntoElement, ScrollDelta, SharedString, StyledText,
+    TextRun, div, hsla, prelude::*, px,
 };
 
 use crate::gpui_ui::primitives::{Badge, Button, ButtonKind, ButtonSize, FadeMask, Keycap};
@@ -40,7 +40,9 @@ impl StagePalette {
                 red_letter: rgb_hsla(0xE5, 0x6B, 0x63),
                 is_dark: true,
             },
-            StageTheme::FollowApp => Self::from_app_palette(theme::active_palette(app_theme), app_theme.is_dark()),
+            StageTheme::FollowApp => {
+                Self::from_app_palette(theme::active_palette(app_theme), app_theme.is_dark())
+            }
             StageTheme::Light => Self::from_app_palette(theme::active_palette(Theme::Light), false),
             StageTheme::Sepia => Self::from_app_palette(theme::active_palette(Theme::Sepia), false),
             StageTheme::Dark => Self::from_app_palette(theme::active_palette(Theme::Dark), true),
@@ -48,24 +50,13 @@ impl StagePalette {
     }
 
     fn from_app_palette(p: &Palette, is_dark: bool) -> Self {
-        Self {
-            bg: p.paper,
-            ink: p.ink,
-            ink_muted: p.ink_3,
-            accent: p.accent,
-            red_letter: p.rubric,
-            is_dark,
-        }
+        Self { bg: p.paper, ink: p.ink, ink_muted: p.ink_3, accent: p.accent, red_letter: p.rubric, is_dark }
     }
 }
 
 fn rgb_hsla(r: u8, g: u8, b: u8) -> Hsla {
-    let rgba = gpui::Rgba {
-        r: f32::from(r) / 255.0,
-        g: f32::from(g) / 255.0,
-        b: f32::from(b) / 255.0,
-        a: 1.0,
-    };
+    let rgba =
+        gpui::Rgba { r: f32::from(r) / 255.0, g: f32::from(g) / 255.0, b: f32::from(b) / 255.0, a: 1.0 };
     rgba.into()
 }
 
@@ -103,14 +94,7 @@ pub fn build_stage_styled_text(
             weight: if is_bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
             style: if is_italic { FontStyle::Italic } else { FontStyle::Normal },
         };
-        runs.push(TextRun {
-            len,
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
+        runs.push(TextRun { len, font, color, background_color: None, underline: None, strikethrough: None });
     };
 
     // Split text on span/mark boundaries.
@@ -146,20 +130,13 @@ pub fn build_stage_styled_text(
         push_run(&raw[s..e], is_wj, is_bold, is_italic, small_caps);
     }
 
-    if text_buf.is_empty() {
-        StyledText::new("")
-    } else {
-        StyledText::new(text_buf).with_runs(runs)
-    }
+    if text_buf.is_empty() { StyledText::new("") } else { StyledText::new(text_buf).with_runs(runs) }
 }
 
 /// Computes an adaptive reading font size so short verses feel commanding and long verses
 /// (like Esther 8:9) never clip or overflow on stage or in the scaled preview monitor.
 fn stage_font_size(verse: &ResolvedVerse, is_preview: bool) -> f32 {
-    let char_count = verse
-        .translation
-        .verse_view(verse.global_index)
-        .map_or(80, |v| v.text.chars().count());
+    let char_count = verse.translation.verse_view(verse.global_index).map_or(80, |v| v.text.chars().count());
     let base: f32 = if char_count < 85 {
         44.0
     } else if char_count < 160 {
@@ -241,9 +218,7 @@ pub fn render_stage_surface(
                         .child("STAGE BLACKED OUT · Press B to resume"),
                 )
             })
-            .when(show_hud, |this| {
-                this.child(render_single_screen_hud(model, colors, palette, cb.clone()))
-            })
+            .when(show_hud, |this| this.child(render_single_screen_hud(model, colors, palette, cb.clone())))
             .into_any_element();
     }
 
@@ -289,6 +264,7 @@ pub fn render_stage_surface(
                         .cursor_pointer()
                         .on_click(move |_, _, cx| cb_p(PresenterEvent::StepPrev, cx))
                         .font_family(theme::READING_FONT)
+                        .text_center()
                         .text_size(px(ctx_size))
                         .line_height(px(ctx_lh))
                         .text_color(colors.ink.opacity(0.34))
@@ -302,6 +278,7 @@ pub fn render_stage_surface(
                 .max_w(px(if is_preview { 480.0 } else { 980.0 }))
                 .py(px(if is_preview { 6.0 } else { 14.0 }))
                 .font_family(theme::READING_FONT)
+                .text_center()
                 .text_size(px(active_size))
                 .line_height(px(active_lh))
                 .text_color(colors.ink)
@@ -318,6 +295,7 @@ pub fn render_stage_surface(
                         .cursor_pointer()
                         .on_click(move |_, _, cx| cb_n(PresenterEvent::StepNext, cx))
                         .font_family(theme::READING_FONT)
+                        .text_center()
                         .text_size(px(ctx_size))
                         .line_height(px(ctx_lh))
                         .text_color(colors.ink.opacity(0.34))
@@ -414,9 +392,8 @@ pub fn render_stage_surface(
         None => div().flex_1().into_any_element(),
     };
 
-    let show_entry_hint = show_hud
-        && !is_preview
-        && (model.elapsed_now() - model.presenter.single_screen_entered_at()) < 4.5;
+    let show_entry_hint =
+        show_hud && !is_preview && (model.elapsed_now() - model.presenter.single_screen_entered_at()) < 4.5;
 
     root.child(content)
         // GPU-native top and bottom cylindrical fade masks matching the stage theme background.
@@ -458,9 +435,7 @@ pub fn render_stage_surface(
                     )),
             )
         })
-        .when(show_hud, |this| {
-            this.child(render_single_screen_hud(model, colors, palette, cb.clone()))
-        })
+        .when(show_hud, |this| this.child(render_single_screen_hud(model, colors, palette, cb.clone())))
         .into_any_element()
 }
 
@@ -482,105 +457,93 @@ fn render_single_screen_hud(
     let cb_rec = cb.clone();
     let cb_exit = cb.clone();
 
-    div()
-        .absolute()
-        .bottom(px(space::S4))
-        .left_0()
-        .right_0()
-        .px(px(space::S4))
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .px(px(space::S3))
-                .py(px(space::S2))
-                .rounded(px(radius::PILL))
-                .bg(palette.surface.opacity(0.92))
-                .border_1()
-                .border_color(palette.border)
-                .shadow(palette.shadows.popover.to_vec())
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_center()
-                .gap(px(space::S1 + 2.0))
-                .child(
-                    Button::new("hud-prev", "‹ Prev", theme)
-                        .kind(ButtonKind::Secondary)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, _, cx| cb_prev(PresenterEvent::StepPrev, cx)),
-                )
-                .child(
-                    Button::new("hud-next", "Next ›", theme)
-                        .kind(ButtonKind::Secondary)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, _, cx| cb_next(PresenterEvent::StepNext, cx)),
-                )
-                .child(
-                    Button::new(
-                        "hud-blackout",
-                        if model.presenter.blackout { "Resume (B)" } else { "Blackout (B)" },
-                        theme,
-                    )
-                    .kind(if model.presenter.blackout { ButtonKind::Danger } else { ButtonKind::Ghost })
+    div().absolute().bottom(px(space::S4)).left_0().right_0().px(px(space::S4)).flex().justify_center().child(
+        div()
+            .px(px(space::S3))
+            .py(px(space::S2))
+            .rounded(px(radius::PILL))
+            .bg(palette.surface.opacity(0.92))
+            .border_1()
+            .border_color(palette.border)
+            .shadow(palette.shadows.popover.to_vec())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(space::S1 + 2.0))
+            .child(
+                Button::new("hud-prev", "‹ Prev", theme)
+                    .kind(ButtonKind::Secondary)
                     .size(ButtonSize::Compact)
-                    .on_click(move |_, _, cx| cb_black(PresenterEvent::ToggleBlackout, cx)),
+                    .on_click(move |_, _, cx| cb_prev(PresenterEvent::StepPrev, cx)),
+            )
+            .child(
+                Button::new("hud-next", "Next ›", theme)
+                    .kind(ButtonKind::Secondary)
+                    .size(ButtonSize::Compact)
+                    .on_click(move |_, _, cx| cb_next(PresenterEvent::StepNext, cx)),
+            )
+            .child(
+                Button::new(
+                    "hud-blackout",
+                    if model.presenter.blackout { "Resume (B)" } else { "Blackout (B)" },
+                    theme,
                 )
-                .child(
-                    Button::new("hud-theme", model.presenter.stage_theme.label(), theme)
-                        .kind(ButtonKind::Ghost)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, _, cx| cb_theme(PresenterEvent::CycleStageTheme, cx)),
-                )
-                .child(
-                    Button::new(
-                        "hud-wheel",
-                        if model.presenter.show_next_preview { "Wheel On" } else { "Single Verse" },
-                        theme,
-                    )
+                .kind(if model.presenter.blackout { ButtonKind::Danger } else { ButtonKind::Ghost })
+                .size(ButtonSize::Compact)
+                .on_click(move |_, _, cx| cb_black(PresenterEvent::ToggleBlackout, cx)),
+            )
+            .child(
+                Button::new("hud-theme", model.presenter.stage_theme.label(), theme)
                     .kind(ButtonKind::Ghost)
-                    .selected(model.presenter.show_next_preview)
                     .size(ButtonSize::Compact)
-                    .on_click(move |_, _, cx| cb_wheel(PresenterEvent::ToggleWheelContext, cx)),
+                    .on_click(move |_, _, cx| cb_theme(PresenterEvent::CycleStageTheme, cx)),
+            )
+            .child(
+                Button::new(
+                    "hud-wheel",
+                    if model.presenter.show_next_preview { "Wheel On" } else { "Single Verse" },
+                    theme,
                 )
-                .child(
-                    Button::new("hud-projector", "Dual Screen", theme)
-                        .kind(ButtonKind::Secondary)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, _, cx| cb_proj(PresenterEvent::ToggleProjectorWindow, cx)),
-                )
-                .child(
-                    Button::new(
-                        "hud-mic",
-                        if model.stt_listening { "Listening…" } else { "Voice Mic" },
-                        theme,
-                    )
+                .kind(ButtonKind::Ghost)
+                .selected(model.presenter.show_next_preview)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, _, cx| cb_wheel(PresenterEvent::ToggleWheelContext, cx)),
+            )
+            .child(
+                Button::new("hud-projector", "Dual Screen", theme)
+                    .kind(ButtonKind::Secondary)
+                    .size(ButtonSize::Compact)
+                    .on_click(move |_, _, cx| cb_proj(PresenterEvent::ToggleProjectorWindow, cx)),
+            )
+            .child(
+                Button::new("hud-mic", if model.stt_listening { "Listening…" } else { "Voice Mic" }, theme)
                     .kind(if model.stt_listening { ButtonKind::Primary } else { ButtonKind::Ghost })
                     .size(ButtonSize::Compact)
                     .on_click(move |_, _, cx| cb_mic(PresenterEvent::ToggleListening, cx)),
+            )
+            .child(
+                Button::new(
+                    "hud-rec",
+                    if model.stt_recording {
+                        format!("● {}", sermon::format_hms(model.recording_elapsed_secs))
+                    } else {
+                        "Record".into()
+                    },
+                    theme,
                 )
-                .child(
-                    Button::new(
-                        "hud-rec",
-                        if model.stt_recording {
-                            format!("● {}", sermon::format_hms(model.recording_elapsed_secs))
-                        } else {
-                            "Record".into()
-                        },
-                        theme,
-                    )
-                    .kind(if model.stt_recording { ButtonKind::Danger } else { ButtonKind::Ghost })
+                .kind(if model.stt_recording { ButtonKind::Danger } else { ButtonKind::Ghost })
+                .size(ButtonSize::Compact)
+                .on_click(move |_, _, cx| cb_rec(PresenterEvent::ToggleRecording, cx)),
+            )
+            .child(
+                Button::new("hud-exit", "Exit", theme)
+                    .kind(ButtonKind::Ghost)
                     .size(ButtonSize::Compact)
-                    .on_click(move |_, _, cx| cb_rec(PresenterEvent::ToggleRecording, cx)),
-                )
-                .child(
-                    Button::new("hud-exit", "Exit", theme)
-                        .kind(ButtonKind::Ghost)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, _, cx| cb_exit(PresenterEvent::RequestExit, cx)),
-                ),
-        )
+                    .on_click(move |_, _, cx| cb_exit(PresenterEvent::RequestExit, cx)),
+            ),
+    )
 }
 
 /// Shared voice action banner (`PendingJump`, `QuickPicks [1][2][3]`, `AutoRecovery [Z]`)
@@ -695,24 +658,19 @@ pub fn render_voice_banner(
                                 .on_click(move |_, _, cx| cb_dismiss(PresenterEvent::DismissBanner, cx)),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(space::S2))
-                        .children(picks.iter().take(3).enumerate().map(|(i, pick)| {
-                            let cb_p = cb.clone();
-                            Button::new(
-                                SharedString::from(format!("vb-qp-{i}")),
-                                format!("[{}] {}", i + 1, pick.label),
-                                theme,
-                            )
-                            .kind(if i == 0 { ButtonKind::Primary } else { ButtonKind::Secondary })
-                            .size(ButtonSize::Compact)
-                            .on_click(move |_, _, cx| cb_p(PresenterEvent::PickSuggestion(i), cx))
-                        })),
-                )
+                .child(div().flex().flex_row().flex_wrap().gap(px(space::S2)).children(
+                    picks.iter().take(3).enumerate().map(|(i, pick)| {
+                        let cb_p = cb.clone();
+                        Button::new(
+                            SharedString::from(format!("vb-qp-{i}")),
+                            format!("[{}] {}", i + 1, pick.label),
+                            theme,
+                        )
+                        .kind(if i == 0 { ButtonKind::Primary } else { ButtonKind::Secondary })
+                        .size(ButtonSize::Compact)
+                        .on_click(move |_, _, cx| cb_p(PresenterEvent::PickSuggestion(i), cx))
+                    }),
+                ))
                 .into_any_element()
         }
         VoiceBanner::AutoRecovery(rec) => {

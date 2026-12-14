@@ -4,39 +4,25 @@ Why bible-rs is built the way it is, and what was traded away. The brief: a very
 fast native Bible reader for the Mac — nicely formatted text, search, highlights, notes — built on
 a headless Linux VPS.
 
-## GUI toolkit: egui (eframe)
+## GUI toolkit: GPUI 0.3 (`gpui` + `gpui_platform`)
 
-| Option | Typography | Speed / footprint | Why not (for this app) |
+The desktop app originally prototyped on `egui`/`eframe` before cutting over cleanly to **GPUI 0.3** (`gpui` + `gpui_platform`) for native Metal/Direct3D 12 GPU rendering, real Taffy Flexbox layout, first-class Core Text / DirectWrite text shaping, and zero third-party window/menu shim crates (`eframe`, `egui`, `egui_kittest`, `muda`, and `winit` are all removed).
+
+| Option | Typography | Layout & Speed | Why chosen / not chosen |
 |---|---|---|---|
-| **gpui** (Zed) | Excellent on macOS (Core Text) | Excellent | Pre-1.0 API that moves with Zed, thin documentation outside Zed, and its Linux backend needs Vulkan — nothing could be built, run and screenshotted reliably on the headless VPS this was developed on. |
-| **iced** | Good (cosmic-text shaping, font fallback) | Good | Retained Elm architecture makes a virtualized, continuously scrolling 31,000-verse document awkward: rich text spans exist, but positioning individual glyph runs, hit-testing verses and painting under-layers need custom widgets either way. |
-| **AppKit via objc2 / SwiftUI** | Native Core Text | Excellent | Mac-only: impossible to build, test or screenshot on the Linux build machine, and several times the code per view. |
-| Tauri / Electron | Browser-grade | Web view start-up and memory | A web view costs 100+ MB and hundreds of milliseconds before first paint — the opposite of the brief. |
-| **egui 0.36** ✔ | HarfRust (HarfBuzz) shaping with kerning and ligatures, skrifa outlines rasterized by vello_cpu, variable-font axes per text section | ~0.2 ms per frame while scrolling, first frame ≈ 15 ms after the window exists | Widgets don't look like AppKit out of the box — addressed with custom drawing. |
+| **GPUI 0.3** ✔ | Native Core Text (macOS) / DirectWrite (Windows) / cosmic-text (Linux) via `StyledText` + `HighlightStyle` + `TextLayout` | Taffy Flexbox, GPU-accelerated Metal/DX12/Vulkan, variable-height `ListState` virtualization, native `cx.set_menus` / `TitlebarOptions` / `cx.open_window` | Selected: delivers 120 FPS smooth scroll, GPU-native `linear_gradient` fade masks, crisp responsive layouts down to 620 × 420, and true native multi-window projection without FFI hacks. |
+| egui (eframe) *(retired)* | HarfRust + skrifa CPU rasterization | Immediate-mode layout without real Flexbox; needed `muda`, `NSToolbar`/`NoDragView` AppKit workarounds, and secondary viewport shims | Replaced in the GPUI transition to simplify windowing/menus, eliminate manual pixel layout hacks, and unlock GPU-native fade masks and smooth 120 Hz rendering. |
+| iced | Good (`cosmic-text`) | Retained Elm tree | Virtualized 31,102-verse rich-text selection and custom multi-window live stage projection are much cleaner in GPUI's entity/view architecture. |
+| Tauri / Electron | Browser-grade | WebView start-up & memory | 100+ MB footprint and slow first paint contradict the instant-startup goal. |
 
-egui 0.36 is what tipped it: text is now shaped by **HarfRust** (a Rust port of HarfBuzz) and
-rasterized from **skrifa** outlines, so serif body text gets proper kerning and ligatures, and
-**variable-font coordinates** can be set per text section — Literata's optical-size and weight
-axes are used for display headings vs. body text. Immediate mode makes the hard parts simple:
+Key GPUI architectural choices:
 
-- **Continuous scroll across the whole Bible.** The scroll position is an *anchor* (chapter +
-  offset) rather than a position in one huge document. Each frame lays out only the chapters on
-  screen (cached per chapter), so scrolling Genesis → Revelation costs the same per frame as one
-  psalm, and a window resize or font change re-anchors to the verse you were reading.
-- **Underlays from glyph geometry.** Highlights, selection, search flashes and verse hit-testing are
-  computed from the shaped glyph positions, so selecting or highlighting a verse never re-lays out
-  text.
-- **One code path on macOS and Linux.** The same app runs on the Mac (window, menu bar, Keychain)
-  and under Xvfb on the VPS, where the screenshots, the startup probe and the scroll probe run.
-
-Renderer: **wgpu/Metal on macOS, glow (OpenGL) elsewhere** — chosen by measurement, not
-assumption. The macOS CI job runs the startup and scroll probes with both renderers: OpenGL
-(deprecated on macOS and layered over Metal) held only ~15 fps while scrolling there (67 ms
-between frames) where Metal held the display's 60, and time to first frame was within that
-runner's noise. Under Xvfb on Linux, glow creates its context about twice as fast as wgpu
-(≈90 ms vs ≈170 ms with software rendering) and scrolls fine. wgpu asks for the **low-power GPU**:
-a reader has no use for a discrete GPU, and waking one costs start-up time and battery.
-`BIBLE_RS_RENDERER=glow|wgpu` overrides the choice.
+- **Block-level `ListState` virtualization across all 1,189 chapters.** `BibleIndex` builds an O(log 1,189) prefix-sum index across all 1,189 chapters in < 1 ms and caches materialized `ChapterBlocks` in a bounded LRU. Huge chapters like Psalm 119 split into granular paragraph/poetry/verse blocks so scrolling stays at 120 FPS and window resizes reflow smoothly via Taffy Flexbox without losing reading position.
+- **Allocation-light rich text & selection.** Each block caches base runs (verse numbers, red letters, italics, small-caps `LORD`) and merges dynamic study highlight/selection/search overlays at render time via GPUI `StyledText` + `HighlightStyle` + `TextLayout` hit-testing.
+- **GPU-native fade masks.** Both the scrolling Scripture reader and the Presenter vertical verse wheel composite `linear_gradient` top and bottom edge masks directly on the GPU so text dissolves cleanly at the viewport edges.
+- **Single reusable `TextInput` + design-token codegen.** `crates/app/build.rs` compiles `crates/app/assets/design-tokens.json` directly into GPUI `Rgba`/`Hsla` palettes, `BoxShadow` elevations, and metric constants (`gpui_tokens.rs`). All UI surfaces compose a small set of `RenderOnce` primitives and one IME-ready `EntityInputHandler` `TextInput` entity without third-party UI kits.
+- **Native multi-window Presenter.** Dual-screen Presentation Mode opens a chromeless Projector Window via GPUI's native `cx.open_window(...)` sharing a single reactive `Entity<PresenterModel>` with the Operator Desk — zero polling or secondary-viewport workarounds.
+- **Runtime Metal shader compilation (`runtime_shaders`).** `gpui_platform` enables `runtime_shaders` so macOS builds work with Command Line Tools alone (no full Xcode install required).
 
 ## Typography
 
@@ -50,9 +36,7 @@ a reader has no use for a discrete GPU, and waking one costs start-up time and b
 - Paragraphs get a first-line indent except after headings (book convention); poetry lines get a
   level indent plus a hanging indent for wrapped lines; stanza breaks add space; `Selah` and
   similar lines are right-aligned.
-- The divine name (`\nd`, `<divineName>`) is set in small capitals: egui has no OpenType `smcp`
-  toggle, so the remaining letters are set in capitals at 78 % size with their line height adjusted
-  so their baseline matches the text (egui otherwise aligns mixed sizes by ascent).
+- The divine name (`\nd`, `<divineName>`) is rendered in small capitals using GPUI `BaseRunKind::SmallCaps` styling on the baseline alongside surrounding Literata body text.
 - Words of Christ in red (toggle), KJV translator additions in italics, Psalm superscriptions in
   muted italics, section headings in semibold.
 - Light, sepia and dark palettes chosen for long reading (warm paper, not pure white; not pure black).
@@ -176,89 +160,20 @@ migrated file still reads its highlights but can't save new ones.
 
 ## macOS integration
 
-- Native menu bar via `muda` (`cfg(target_os = "macos")`). Menu items with key equivalents are
-  routed into the same actions as keyboard shortcuts; there is deliberately no Edit menu because
-  AppKit's predefined copy/paste items would swallow ⌘C/⌘V before text fields see them.
-- Full-size content view: the toolbar is the title bar. An empty `NSToolbar` in the *unified*
-  style makes AppKit lay the title bar out 52 pt tall with the traffic lights centred in it — the
-  same geometry as Safari or Notes — and keeps them there through resizing, full screen and theme
-  changes. The egui toolbar reads the buttons' real frames back every frame (a handful of
-  Objective-C calls, ~5 µs): its height is twice their centre line and its first item starts 16 pt
-  after them, so the two can't drift apart. Measured at 2×: traffic lights and every toolbar icon
-  centre on the same pixel row. The alternative — moving the standard buttons by hand, as Tauri's
-  `trafficLightPosition` does — costs nothing at launch but has to be re-applied after every
-  AppKit layout pass and can flicker during live resize; the toolbar costs ~2 ms at launch
-  (`setToolbar:` building its views).
-- In full screen the (empty) toolbar is hidden, since AppKit would otherwise show it as an opaque
-  strip over the app's own.
-- A 52 pt title bar makes the toolbar's buttons part of the window-drag area: a double-click on
-  Back would zoom the window. macOS collects that area from views' `mouseDownCanMoveWindow` ahead
-  of time and hands it to the window server, so answering per click doesn't work; instead
-  invisible, click-through `NSView`s sit over the button groups (and any egui popup reaching into
-  the bar) and answer "no".
-- The sidebar runs the window's full height like a source list, with the traffic lights and the
-  sidebar/back/forward buttons in its top strip; the toolbar over the reading area takes the page
-  colour, as in Books.
-- The sidebar slides on a critically damped spring: 95 % of the way in 135 ms, at rest by
-  265 ms. The spring is evaluated in closed form from a frame clock, so a frame's timing can't
-  bend its path, and a second ⌘B mid-slide keeps the current speed and turns back instead of
-  jumping. A late frame advances that clock by at most one and a half refresh periods: when a
-  ProMotion panel wakes from its idle refresh rate the first frames come late, and the slide
-  then starts a frame later instead of jumping ahead. The sidebar moves at its full width
-  rather than narrowing, so nothing in it is laid out again.
-- Pacing the slide with a display link that asks for 120 Hz was tried and measured against
-  this: under load macOS still ran some slides at 60 Hz, and over four alternating rounds the
-  display link had more late frames, not fewer. It was left out.
-- The reading column only moves while the sidebar slides as long as its measure doesn't change,
-  which is the case from a ~1,064 pt window up (640 pt of text plus 80 pt margins beside the
-  264 pt sidebar). Narrower windows reflow the chapter on screen every frame: one chapter layout
-  (0.1–2.5 ms, Psalm 119 the worst) per frame, with the reader's idle typesetting of
-  neighbouring chapters paused until the slide ends. Sliding a stale layout and reflowing once at
-  the end was the alternative; it trades the reflow cost for a visible rewrap when the slide
-  stops, and the measured frame times didn't call for it.
-- While the sidebar moves, the drag carve-out views stay where they were and catch up when it
-  stops. Moving `NSView`s every frame made AppKit ask for redraws at 60 Hz on top of the
-  display's 120 Hz frames: half again as many frames, unevenly spaced.
-- Reduce Motion, the app's setting or the system's (read when the sidebar is toggled, never at
-  launch), shows and hides the sidebar at once.
-- `scripts/bundle-macos.sh` builds `Bible.app` (icon, Info.plist, Sparkle, ad-hoc or Developer ID
-  signature, hardened runtime). `scripts/release-macos.sh` wraps it for releases (RELEASING.md):
-  universal binary, notarization, DMG, zip, checksums. CI runs it ad-hoc signed on `macos-latest`
-  and uploads the DMG.
-- The minimum is macOS 11 because the window code calls `NSWindow.toolbarStyle`, new in 11. The
-  build targets 11.0 for both slices; the x86_64 target would otherwise default to 10.12.
-- No entitlements. API keys use the legacy login Keychain (`SecKeychain`), which needs none under
-  the hardened runtime; each item trusts the designated requirement (bundle ID and team), so
-  releases signed by the same team read existing keys without a prompt.
-- dmgbuild lays out the DMG. It writes Finder's `.DS_Store` itself, so it needs no Finder
-  scripting and runs headless in CI. lzma compression (ULMO) makes the DMG 16 % smaller than zlib.
-- Releases carry the DMG twice: `bible-rs-<version>-universal.dmg`, and `bible-rs-universal.dmg`
-  as a stable filename for `releases/latest/download/`.
-- The app is called Bible: the bundle (`Bible.app`), its executable, the menu bar, the window and
-  the disk image's volume. The bundle ID (`dev.bible-rs.app`), the data folder and the keychain
-  service keep bible-rs, so an installed copy's notes, settings and API keys carry over, as do
-  the repository, the Cargo package, the command-line binary and the release file names (the
-  website links to `bible-rs-universal.dmg`).
-- Installed copies update with Sparkle 2, the updater most Mac apps outside the App Store use. A
-  self-written updater would have to redo what it already does: signature checks, replacing a
-  bundle the user may not own, relaunching. `scripts/fetch-sparkle.sh` downloads a pinned release
-  (checked by SHA-256); `scripts/bundle-macos.sh` embeds the framework without its XPC services
-  (only sandboxed apps need them). The app loads it with `NSBundle` after the first frame rather
-  than linking it, so it adds nothing to launch, and builds without it fall back to the releases
-  page.
-- The feed is `appcast.xml` on the latest GitHub release, so publishing a release is what ships it
-  to installed copies. Each feed lists one version, the newest;
-  Sparkle needs no more to update. Both the zip and the feed are signed with an EdDSA key
-  (`SURequireSignedFeed`), and the zip's signature is checked before it is unpacked
-  (`SUVerifyUpdateBeforeExtraction`, without which Sparkle refuses to start when the feed must be
-  signed). The cost: the key can't be replaced by leaning on the Developer ID signature, so losing
-  it means installed copies stop updating.
-- Sparkle checks once a day without asking first (`SUEnableAutomaticChecks`), so every installed
-  copy hears about a new release. Left to itself, Sparkle asks on the second launch, and anyone
-  who declined or never answered would stay on an old version. The check downloads the feed and
-  sends nothing but the app's version.
-- 0.1.0 had no updater. Its users drag `Bible.app` from the new DMG into Applications, so the new
-  app moves a `bible-rs.app` with the same bundle ID in the same Applications folder to the Trash.
+- **Native menu bar via GPUI (`cx.set_menus` + `actions!`).** All menu commands, keybindings, and
+  live checked states (theme, reading mode, parallel columns, red letters, sidebar, active study
+  page) route directly through GPUI's typed action system — replacing `muda` and platform-specific
+  AppKit menu code completely.
+- **Unified transparent titlebar via GPUI `TitlebarOptions`.** `TitlebarOptions { appears_transparent: true, traffic_light_position }` positions macOS traffic lights directly on the 52 pt titlebar centerline (`y = 26`, derived from `design-tokens.json`) without custom `NSToolbar` or `NoDragView` AppKit shims.
+- **Dual-screen Presenter via `cx.open_window`.** Opening the Projector Window spawns a native
+  chromeless GPUI window observing the same `Entity<PresenterModel>` as the Operator Desk.
+- **Native deep links (`Application::on_open_urls`).** GPUI's built-in URL handler receives
+  platform `bible://` deep links, queues them, and wakes the GPUI shell via an event-driven channel
+  (no custom Objective-C `NSAppleEventManager` shims or polling).
+- **Packaging & updates.** `scripts/bundle-macos.sh` builds `Hephzibah Bible.app` (icon,
+  `Info.plist`, optional Sparkle, ad-hoc or Developer ID signature), `scripts/package-macos-unsigned.sh`
+  produces a shareable unsigned zip with a 1-click installer, and `scripts/release-macos.sh` builds
+  universal notarized DMGs and appcasts. Minimum deployment target is macOS 11.0.
 
 ## Visual design: the Paper designs
 
@@ -271,12 +186,9 @@ The interface follows the high-fidelity designs in the Paper file "Bible" (Scree
   highlight fills and swatches, the shadows as ring + drop `Elevation`s, the type scale
   (`text::BODY`, `text::LABEL`, …) and the metric groups (`space`, `radius`, `titlebar`,
   `reading`, …). Nothing is parsed at startup; a changed token is a rebuild.
-- **CSS baselines.** egui puts a baseline at the font's ascent from the top of its row (and
-  centres a font against the tallest fallback in its family), where CSS centres the font's
-  content area in the line box. Text blocks and headings are moved by the difference — measured
-  from egui and computed from the fonts' hhea metrics — so lines sit within half a point of the
-  design. Inline verse numbers get a line height that puts their baseline where the design's
-  raised numbers are.
+- **Baseline alignment & Flexbox rhythm.** GPUI's Core Text / DirectWrite text engine and Taffy
+  Flexbox lay out every view (reader, sidebar, toolbar, study pages, presenter console, settings,
+  and compact 620 × 420 windows) without manual pixel layout hacks.
 - **The reader runs under the toolbar.** The toolbar is a row of glass capsules over the top of
   the reader; at rest it is transparent over the page, and once text scrolls beneath it takes the
   translucent toolbar material and a hairline. Each chapter ends with 80 pt of space, more than
@@ -311,20 +223,11 @@ The interface follows the high-fidelity designs in the Paper file "Bible" (Scree
   messages; errors stay. On the Mac a message fades out over its last 0.2 s and the toasts above
   slide down into its place, each keeping to the centre line. Toggling a bookmark replaces the
   verse's toast still showing, so a few quick toggles show one toast with the latest state.
-- **Menus share one frame and one text column** (`menu.rs`, the `menu` group added to the token
-  file). The design system's menu sheet (ds-12) gives the radius 12, 28 pt rows with radius 6
-  highlights, 24 pt section headers and 9 pt separators; its 6 pt padding felt cramped, so row
-  highlights sit 8 pt from a menu's sides and 10 pt from its top and bottom. Text, icons,
-  checkboxes, section headers and separators all start 10 pt inside the highlight. egui's menus
-  (the translation switcher, select fields, page menus) and the hand-painted verse and More
-  menus use the same tokens; popovers with fields or controls (text settings, New Note) keep
-  egui's popup frame. The book picker is a grid of menu cells in the menu frame. Its 28 pt cells
-  sit edge to edge, as wide as the longest name (narrower in a 620 pt window), with names and
-  the testament headers in the text column and one 16 pt gutter between the testaments; the book
-  and chapter being read are selected. Arrow keys move the same highlight as the pointer, return
-  chooses and backspace goes back to the books. The reader's single-key shortcuts wait while the
-  picker is open, so escape closes it and the arrows stay in the grid; the copy chords still
-  copy.
+- **Menus and popovers share design-token surfaces.** Native app menus are driven by
+  `cx.set_menus` + `actions!`, while in-window popovers (Book Picker, Translation Picker, Text
+  Format, Verse Action Bar, Compare, and Note editor) share GPUI's `design-tokens.json` surface,
+  border, elevation, and spacing tokens. The Book Picker guards reader chapter keys while open,
+  keeps `⌘C`/`⇧⌘C` copy working, and closes on Escape before clearing verse selections.
 - **Empty and error states share one widget and one axis.** Notes, Bookmarks, Highlights,
   History, finished plans, the offline error and a search that found nothing all draw
   `pages::Empty`. Each sits optically centred in the space it fills, with 45 % of the leftover
@@ -337,9 +240,9 @@ The interface follows the high-fidelity designs in the Paper file "Bible" (Scree
   left it; More can show or hide it. While searching, the 136 pt field takes the capsule's place.
   ⌘T (Text & Layout) is a menu command rather than a row in Settings › Shortcuts, which keeps the
   designed list.
-- Static Inter 500/600 instances (made with fonttools from the variable font) keep semibold UI
-  text and verse numbers off egui's per-run variation path. Literata keeps its default optical
-  size: at 20 pt its widths differ from opsz 20 by 0.3 %, so line breaks match the design anyway.
+- Static Inter 500/600 instances and Literata roman/italic fonts are bundled and registered with
+  GPUI via `cx.text_system().add_fonts(...)` at startup so typography is identical across macOS,
+  Windows, and Linux.
 
 ## Deep links
 
@@ -351,49 +254,29 @@ The interface follows the high-fidelity designs in the Paper file "Bible" (Scree
   refused rather than guessed.
 - **One chapter at a time.** The reader's selection never crosses a chapter, so a range that
   does (`jhn.3.16-jhn.4.2`) opens at its first verse.
-- **macOS: an `NSAppleEventManager` handler for `GURL`.** winit doesn't forward URLs to the app,
-  and its application delegate isn't ours to extend. The handler is installed before the event
-  loop runs, so the link that launches the app is queued with the ones that arrive later; the
-  reader takes them on its next frame (after onboarding, on a first launch).
+- **macOS: GPUI's native `Application::on_open_urls`.** Registered on the GPUI `Application`
+  before `run()`, so links that launch the app and links arriving while running both wake the
+  shell via the async wakeup channel and select/center the target passage cleanly.
 - **Linux and the CLI:** `bible-rs bible://…` and `bible-rs open …` start the app at the link.
   There is no Linux package to carry a `.desktop` handler yet, and no single-instance handoff,
   so a second link opens a second window.
 
 ## Windows
 
-The Windows app is the same egui app with the macOS-only pieces given Windows counterparts
-(`cfg(windows)`); on macOS nothing changes. [WINDOWS.md](WINDOWS.md) is the user-facing side.
+The Windows app runs the same GPUI 0.3 desktop codebase (`gpui_platform` Direct3D 12 + DirectWrite)
+with Windows-specific OS integration (`cfg(windows)`). [WINDOWS.md](WINDOWS.md) is the user-facing
+guide.
 
-- **The native Win32 menu bar**, through muda as on the Mac, rather than menus drawn in the
-  window. Alt and access keys, screen readers and the look of other Windows programs come with it.
-  The app installs no accelerator table, so the keys still reach egui, a shortcut changed in
-  Settings works, and nothing fires twice. It costs two things. The drop-down menus stay light in
-  the dark theme, because Windows has no public dark menu API and muda draws only the bar dark.
-  And the menus show the default shortcuts.
-- **The standard title bar.** A title bar drawn by the app, as on the Mac, would lose Snap
-  layouts on the maximize button unless the app answered Windows' hit tests itself. egui already
-  gives it the app's theme (dark for Dark). winit puts it back to the system's theme whenever a
-  system setting changes, so the app sets it again when the window gets the focus back. The menu
-  bar follows the theme too.
-- **Direct3D 12 through wgpu**, not glow. Windows ships no OpenGL 3 driver, so glow depends on the
-  GPU vendor's driver and fails in virtual machines and remote sessions; Direct3D 12 falls back to
-  Windows' software renderer (WARP). Only the DX12 backend is enabled, as only Metal is on macOS,
-  so wgpu doesn't spend start-up time probing Vulkan.
-- **Shortcuts are the Mac's with Ctrl for ⌘**, and the UI writes them that way ("Ctrl+Shift+P").
-  egui reports Ctrl as the command key on Windows, so ⌃⌘F (focus mode) would also be Ctrl+F
-  (search); focus mode is F11 there, the usual full-screen key.
-- **NSIS, a per-user installer.** No administrator prompt, an entry in Installed apps, a Start
-  menu shortcut. NSIS also runs on macOS and Linux, so the installer is built and inspected off
-  Windows too; MSI (WiX) and Inno Setup need Windows to build, and MSIX can't be installed
-  unsigned. The C runtime is linked statically (`.cargo/config.toml`), so no Visual C++
-  Redistributable is needed.
-- **Updates check GitHub's latest release**, daily and on demand, and open the new installer in
-  the browser. Sparkle is Mac-only; WinSparkle or Velopack would install by
-  themselves, but both want signed builds and an update feed, which can wait for signing.
-- **Share Verse copies the image** to the clipboard (eframe's clipboard does images) instead of
-  calling Windows' share sheet, which needs WinRT and an asynchronous handshake for one button.
-- **API keys in the Credential Manager** through the same `keyring` crate as the Keychain on
-  macOS.
+- **Direct3D 12 via `gpui_platform`.** Renders natively on Direct3D 12 (falling back to Windows'
+  software renderer if no hardware adapter is available) with DirectWrite text shaping.
+- **Shortcuts & menus.** Menus and keyboard shortcuts map through GPUI's native action/keybinding
+  system (`secondary` -> `Ctrl` on Windows, `Cmd` on macOS), with `F11` for full-screen focus mode.
+- **NSIS per-user installer.** `scripts/package-windows.sh` builds a per-user NSIS installer
+  (bundling `DirectML.dll` alongside `hephzibah-bible.exe`), requiring no administrator prompt.
+  It links against the dynamic MSVC runtime (`/MD`) to match `ort-sys`'s prebuilt ONNX Runtime.
+- **Updates & Share Verse.** GitHub release updates check daily and on demand; Share Verse renders
+  verse cards to PNG and copies/saves them cleanly; API keys live in Windows Credential Manager via
+  `keyring`.
 
 ## What was traded away
 

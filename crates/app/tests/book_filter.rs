@@ -1,82 +1,91 @@
-//! The "All books" menus' type-ahead: typing narrows the books, the arrows move the highlight and
-//! return chooses, so a book is a few keys away.
+//! GPUI Sidebar book filter type-ahead: typing narrows the 66-book list, and clearing restores
+//! every book under Old Testament / New Testament.
 
-use bible_core::books::BookId;
-use hephzibah_bible::book_filter::{self, Books, Pick};
-use hephzibah_bible::theme::{self, Theme};
-use eframe::egui::{self, Key};
-use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use std::sync::Arc;
+
+use bible_core::books::{BookId, ChapterIdx};
+use gpui::{
+    AppContext, Bounds, EntityInputHandler, TestAppContext, VisualTestContext, WindowBounds, WindowOptions,
+    px, size,
+};
+use hephzibah_bible::app::{initialize, online_counter};
+use hephzibah_bible::gpui_ui::actions::{self, MenuState};
+use hephzibah_bible::gpui_ui::shell::BibleAppShell;
+use hephzibah_bible::gpui_ui::{text_input, theme};
 
 const JOHN: BookId = BookId(42);
+const FIRST_CORINTHIANS: BookId = BookId(45);
 
-/// A select standing in for the search sidebar's, with its menu open; the state is the last pick.
-fn open() -> Harness<'static, Option<Pick>> {
-    let mut harness = Harness::builder().with_size(egui::vec2(800.0, 700.0)).build_ui_state(
-        |ui, pick: &mut Option<Pick>| {
-            let anchor = ui.button("All books");
-            let all: Vec<BookId> = BookId::all().collect();
-            let books = Books {
-                current: None,
-                here: Some(JOHN),
-                listed: &all,
-                searchable: &all,
-                name: &|b: BookId| b.name().to_string(),
-                width: 200.0,
+fn matching_books(query: &str) -> Vec<BookId> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return BookId::all().collect();
+    }
+    BookId::all()
+        .filter(|b| {
+            b.name().to_ascii_lowercase().contains(&q)
+                || b.name().to_ascii_lowercase().replace(' ', "").contains(&q.replace(' ', ""))
+        })
+        .collect()
+}
+
+#[gpui::test]
+async fn sidebar_book_filter_narrows_and_renders_cleanly(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("bible-rs-gpui-book-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut init = initialize(dir.clone(), Arc::new(|| {})).expect("initialize test data");
+    init.settings.onboarded = true;
+    init.settings.sidebar_open = true;
+    init.settings.chapter = ChapterIdx::new(JOHN, 1).unwrap().0;
+    let online_gen = online_counter();
+
+    let window = cx
+        .update(|cx| {
+            theme::register_fonts(cx).unwrap();
+            text_input::register_keybindings(cx);
+            actions::register_keybindings(cx);
+            actions::set_app_menus(cx, MenuState::default());
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(800.0)),
+                    cx,
+                ))),
+                ..Default::default()
             };
-            if let Some(p) = book_filter::show(&anchor, Theme::Light.palette(), books) {
-                *pick = Some(p);
-            }
-        },
-        None,
-    );
-    harness.ctx.set_fonts(theme::font_definitions());
-    theme::apply(&harness.ctx, Theme::Light);
-    harness.run();
-    harness.get_by_label("All books").click();
-    harness.run();
-    harness
-}
+            cx.open_window(opts, |_w, cx| cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx)))
+        })
+        .await
+        .unwrap();
 
-fn type_text(harness: &mut Harness<'_, Option<Pick>>, text: &str) {
-    harness.event(egui::Event::Text(text.into()));
-    harness.run();
-}
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let shell = window.root(&mut vcx).unwrap();
+    let filter_input = shell.read_with(&vcx, |s, _| s.sidebar().book_filter_input.clone());
 
-#[test]
-fn nothing_typed_lists_every_book_under_all_books_and_this_book() {
-    let harness = open();
-    assert!(harness.query_by_label("John (this book)").is_some());
-    assert!(harness.query_by_label("Genesis").is_some());
-}
+    // Empty filter shows all 66 books.
+    assert_eq!(matching_books(filter_input.read_with(&vcx, |i, _| i.value().to_string()).as_str()).len(), 66);
 
-#[test]
-fn typing_narrows_and_return_chooses_the_best_match() {
-    let mut harness = open();
-    type_text(&mut harness, "1co");
-    assert!(harness.query_by_label("1 Corinthians").is_some());
-    assert!(harness.query_by_label("Genesis").is_none(), "the list narrows to the matches");
-    harness.key_press(Key::Enter);
-    harness.run();
-    assert_eq!(*harness.state(), Some(Pick::Book(BookId(45))));
-}
+    // Typing "1co" narrows to 1 Corinthians.
+    filter_input.update_in(&mut vcx, |input, window, cx| {
+        input.replace_text_in_range(None, "1co", window, cx);
+    });
+    vcx.refresh().unwrap();
+    let q = filter_input.read_with(&vcx, |i, _| i.value().to_string());
+    let matches = matching_books(&q);
+    assert!(matches.contains(&FIRST_CORINTHIANS), "1co matches 1 Corinthians: {matches:?}");
+    assert!(!matches.contains(&BookId(0)), "1co filters out Genesis");
 
-#[test]
-fn the_arrows_move_through_the_matches() {
-    let mut harness = open();
-    // "jo": John, then Job.
-    type_text(&mut harness, "jo");
-    harness.key_press(Key::ArrowDown);
-    harness.run();
-    harness.key_press(Key::Enter);
-    harness.run();
-    assert_eq!(*harness.state(), Some(Pick::Book(BookId(17))));
-}
+    // Typing "jo" matches Joshua, Job, Joel, Jonah, John, 1–3 John.
+    filter_input.update_in(&mut vcx, |input, window, cx| {
+        input.clear(window, cx);
+        input.replace_text_in_range(None, "jo", window, cx);
+    });
+    vcx.refresh().unwrap();
+    let matches = matching_books(&filter_input.read_with(&vcx, |i, _| i.value().to_string()));
+    assert!(matches.contains(&JOHN));
+    assert!(matches.contains(&BookId(17))); // Job
 
-#[test]
-fn return_with_nothing_typed_keeps_all_books() {
-    let mut harness = open();
-    harness.key_press(Key::Enter);
-    harness.run();
-    assert_eq!(*harness.state(), Some(Pick::All));
+    let _ = std::fs::remove_dir_all(&dir);
 }

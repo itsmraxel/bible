@@ -25,11 +25,7 @@ pub enum SpokenIntent {
         translation: Option<String>,
     },
     /// A quoted Scripture verse detected by matching spoken text against the Bible index.
-    Quote {
-        verse: VerseRef,
-        confidence: f32,
-        matched_words: usize,
-    },
+    Quote { verse: VerseRef, confidence: f32, matched_words: usize },
     /// Explicit forward navigation phrase ("next verse", "keep reading", standalone "next").
     NextVerse,
     /// Explicit single-verse backward navigation ("previous verse", "step back", "back one verse").
@@ -289,11 +285,8 @@ fn detect_nav_command(tokens: &[String]) -> Option<SpokenIntent> {
         clean_end -= 1;
     }
     let clean_tokens = &tokens[..clean_end];
-    let tail4_clean = if clean_tokens.len() > 5 {
-        &clean_tokens[clean_tokens.len() - 5..]
-    } else {
-        clean_tokens
-    };
+    let tail4_clean =
+        if clean_tokens.len() > 5 { &clean_tokens[clean_tokens.len() - 5..] } else { clean_tokens };
     for phrase in ["keep reading", "continue reading", "read on", "go on reading", "move on to the next"] {
         if ends_with_words(tail4_clean, phrase) {
             return Some(SpokenIntent::NextVerse);
@@ -351,10 +344,7 @@ fn ends_with_words(tokens: &[String], phrase: &str) -> bool {
     if tokens.len() < words.len() {
         return false;
     }
-    tokens[tokens.len() - words.len()..]
-        .iter()
-        .zip(words.iter())
-        .all(|(t, w)| t == w)
+    tokens[tokens.len() - words.len()..].iter().zip(words.iter()).all(|(t, w)| t == w)
 }
 
 /// Returns `true` when the speaker explicitly signals that they are citing or paraphrasing
@@ -399,9 +389,7 @@ pub fn has_scripture_cue(transcript: &str) -> bool {
     ];
     for cue in CUES {
         if tokens.len() >= cue.len()
-            && tokens
-                .windows(cue.len())
-                .any(|w| w.iter().zip(cue.iter()).all(|(a, b)| a == b))
+            && tokens.windows(cue.len()).any(|w| w.iter().zip(cue.iter()).all(|(a, b)| a == b))
         {
             return true;
         }
@@ -578,11 +566,7 @@ pub fn extract_translation_target(transcript: &str) -> Option<(String, bool, boo
     None
 }
 
-fn detect_translation_around_span(
-    tokens: &[String],
-    ref_start: usize,
-    ref_end: usize,
-) -> Option<String> {
+fn detect_translation_around_span(tokens: &[String], ref_start: usize, ref_end: usize) -> Option<String> {
     if ref_end < tokens.len() {
         let after = &tokens[ref_end..];
         let after_tail = if after.len() > 12 { &after[after.len() - 12..] } else { after };
@@ -712,8 +696,8 @@ fn match_translation_name(clean: &str) -> Option<(&'static str, bool)> {
 
 fn detect_return_to_book(tokens: &[String]) -> Option<BookId> {
     for i in 0..tokens.len() {
-        let is_trigger = (tokens[i] == "back" || tokens[i] == "return")
-            && tokens.get(i + 1).is_some_and(|t| t == "to");
+        let is_trigger =
+            (tokens[i] == "back" || tokens[i] == "return") && tokens.get(i + 1).is_some_and(|t| t == "to");
         if !is_trigger {
             continue;
         }
@@ -924,10 +908,7 @@ fn has_pre_book_cue(tokens: &[String], start: usize) -> bool {
 /// Aliases that are also frequent ordinary English words in sermons; require an explicit cue
 /// (either pre-book lead-in or chapter/verse/colon marker) to avoid false jumps on commentary.
 fn is_ambiguous_book_alias(word: &str) -> bool {
-    matches!(
-        word,
-        "number" | "act" | "judge" | "root" | "king" | "palm" | "palms" | "sam" | "sams"
-    )
+    matches!(word, "number" | "act" | "judge" | "root" | "king" | "palm" | "palms" | "sam" | "sams")
 }
 
 /// Matches a canonical Bible book starting at `tokens[start]`, returning
@@ -1054,20 +1035,142 @@ fn parse_book_ordinal(tok: &str) -> Option<u8> {
 }
 
 const NON_BOOK_STOPWORDS: &[&str] = &[
-    "about", "after", "again", "all", "amen", "and", "are", "back", "been", "being",
-    "bible", "book", "boy", "but", "can", "chapter", "christ", "church", "come", "could",
-    "day", "did", "down", "even", "every", "first", "for", "found", "from", "gave",
-    "get", "god", "going", "good", "great", "hallelujah", "has", "have", "her", "here",
-    "him", "his", "house", "how", "into", "its", "jesus", "just", "know", "let",
-    "life", "like", "long", "look", "lord", "love", "make", "man", "many", "might",
-    "more", "much", "never", "new", "not", "now", "old", "one", "only", "open",
-    "other", "our", "out", "over", "people", "place", "praise", "put", "read", "right",
-    "said", "say", "says", "see", "shall", "she", "should", "some", "still", "such",
-    "take", "than", "that", "the", "their", "them", "then", "there", "these", "they",
-    "thing", "think", "this", "those", "three", "time", "today", "told", "too", "turn",
-    "two", "under", "use", "verse", "verses", "very", "want", "was", "way", "well",
-    "were", "what", "when", "where", "which", "while", "who", "will", "with", "word",
-    "work", "world", "would", "years", "you", "your",
+    "about",
+    "after",
+    "again",
+    "all",
+    "amen",
+    "and",
+    "are",
+    "back",
+    "been",
+    "being",
+    "bible",
+    "book",
+    "boy",
+    "but",
+    "can",
+    "chapter",
+    "christ",
+    "church",
+    "come",
+    "could",
+    "day",
+    "did",
+    "down",
+    "even",
+    "every",
+    "first",
+    "for",
+    "found",
+    "from",
+    "gave",
+    "get",
+    "god",
+    "going",
+    "good",
+    "great",
+    "hallelujah",
+    "has",
+    "have",
+    "her",
+    "here",
+    "him",
+    "his",
+    "house",
+    "how",
+    "into",
+    "its",
+    "jesus",
+    "just",
+    "know",
+    "let",
+    "life",
+    "like",
+    "long",
+    "look",
+    "lord",
+    "love",
+    "make",
+    "man",
+    "many",
+    "might",
+    "more",
+    "much",
+    "never",
+    "new",
+    "not",
+    "now",
+    "old",
+    "one",
+    "only",
+    "open",
+    "other",
+    "our",
+    "out",
+    "over",
+    "people",
+    "place",
+    "praise",
+    "put",
+    "read",
+    "right",
+    "said",
+    "say",
+    "says",
+    "see",
+    "shall",
+    "she",
+    "should",
+    "some",
+    "still",
+    "such",
+    "take",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "thing",
+    "think",
+    "this",
+    "those",
+    "three",
+    "time",
+    "today",
+    "told",
+    "too",
+    "turn",
+    "two",
+    "under",
+    "use",
+    "verse",
+    "verses",
+    "very",
+    "want",
+    "was",
+    "way",
+    "well",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "will",
+    "with",
+    "word",
+    "work",
+    "world",
+    "would",
+    "years",
+    "you",
+    "your",
 ];
 
 fn is_non_book_stopword(w: &str) -> bool {
@@ -1312,7 +1415,7 @@ fn consume_one_number(tokens: &[String], allow_hundreds_shorthand: bool) -> Opti
     let mut used = 1usize;
 
     // Handle "one hundred [and] [tens/teens/units]"
-    if val0 >= 1 && val0 <= 9 && tokens.get(used).is_some_and(|w| w == "hundred" || w == "hundredth") {
+    if (1..=9).contains(&val0) && tokens.get(used).is_some_and(|w| w == "hundred" || w == "hundredth") {
         total = val0 * 100;
         used += 1;
         if tokens.get(used).is_some_and(|w| w == "and") {
@@ -1525,7 +1628,7 @@ pub fn phonetic_code(word: &str) -> String {
             (c, _) => Some(c),
         };
         if let Some(m) = mapped
-            && out.chars().last() != Some(m)
+            && !out.ends_with(m)
         {
             out.push(m);
         }
@@ -1594,7 +1697,7 @@ pub fn match_spoken_quote(
 
     // Pick up to 5 longest/most distinctive content words to query the SearchIndex.
     let mut seeds: Vec<&str> = content.clone();
-    seeds.sort_by(|a, b| b.len().cmp(&a.len()));
+    seeds.sort_by_key(|a| std::cmp::Reverse(a.len()));
     seeds.dedup();
     seeds.truncate(5);
 
@@ -1626,7 +1729,7 @@ pub fn match_spoken_quote(
     if candidates.is_empty() {
         return None;
     }
-    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
     candidates.truncate(40);
 
     let win_tokens: Vec<(String, String)> = window.iter().map(|w| (w.clone(), phonetic_code(w))).collect();
@@ -1706,11 +1809,8 @@ pub fn suggest_verses(
         return Vec::new();
     }
     let window = if all_words.len() > 28 { &all_words[all_words.len() - 28..] } else { &all_words[..] };
-    let content: Vec<&str> = window
-        .iter()
-        .map(String::as_str)
-        .filter(|w| w.len() >= 3 && !is_paraphrase_stopword(w))
-        .collect();
+    let content: Vec<&str> =
+        window.iter().map(String::as_str).filter(|w| w.len() >= 3 && !is_paraphrase_stopword(w)).collect();
     if content.len() < 2 {
         return Vec::new();
     }
@@ -1769,9 +1869,8 @@ pub fn suggest_verses(
                 let exact_mult = if alt_idx == 0 { 1.0 } else { 0.80 };
                 let w_score = rarity * exact_mult;
                 for v_idx in hits {
-                    let entry = verse_votes
-                        .entry(v_idx)
-                        .or_insert_with(|| (0.0, HashSet::new(), HashSet::new()));
+                    let entry =
+                        verse_votes.entry(v_idx).or_insert_with(|| (0.0, HashSet::new(), HashSet::new()));
                     if !entry.1.contains(&c_idx) && !entry.2.contains(term) {
                         entry.1.insert(c_idx);
                         entry.2.insert(term.clone());
@@ -1850,10 +1949,43 @@ pub fn suggest_verses(
 }
 
 const PARAPHRASE_EXTRA_STOPWORDS: &[&str] = &[
-    "about", "because", "bible", "cannot", "cant", "could", "david", "doesnt", "dont", "jesus",
-    "john", "just", "like", "make", "makes", "moses", "much", "own", "paul", "people",
-    "person", "peter", "really", "remember", "says", "scripture", "should", "somebody", "someone", "something",
-    "talking", "talks", "verse", "verses", "very", "wont", "would",
+    "about",
+    "because",
+    "bible",
+    "cannot",
+    "cant",
+    "could",
+    "david",
+    "doesnt",
+    "dont",
+    "jesus",
+    "john",
+    "just",
+    "like",
+    "make",
+    "makes",
+    "moses",
+    "much",
+    "own",
+    "paul",
+    "people",
+    "person",
+    "peter",
+    "really",
+    "remember",
+    "says",
+    "scripture",
+    "should",
+    "somebody",
+    "someone",
+    "something",
+    "talking",
+    "talks",
+    "verse",
+    "verses",
+    "very",
+    "wont",
+    "would",
 ];
 
 fn is_paraphrase_stopword(w: &str) -> bool {
@@ -1884,7 +2016,9 @@ fn biblical_synonyms(w: &str) -> &'static [&'static str] {
         "trouble" | "troubles" | "problems" => &["trouble", "sufficient", "evil"],
         "love" | "loved" | "loving" | "charity" => &["love", "loved", "charity"],
         "everything" | "all" | "works" | "working" | "together" => &["together", "good", "work", "all"],
-        "plans" | "plan" | "future" | "prosper" | "succeed" => &["plans", "thoughts", "prosper", "hope", "future"],
+        "plans" | "plan" | "future" | "prosper" | "succeed" => {
+            &["plans", "thoughts", "prosper", "hope", "future"]
+        }
         "faith" | "believe" | "believing" | "evidence" | "assurance" | "unseen" => {
             &["faith", "substance", "assurance", "evidence", "conviction", "unseen", "hoped"]
         }
@@ -1977,12 +2111,11 @@ fn normalize_words(text: &str) -> Vec<String> {
 }
 
 const QUOTE_STOPWORDS: &[&str] = &[
-    "all", "also", "and", "are", "but", "can", "did", "for", "from", "had",
-    "has", "hath", "have", "her", "him", "his", "into", "may", "not", "now",
-    "one", "our", "out", "over", "said", "saith", "shall", "she", "than", "that",
-    "the", "thee", "their", "them", "then", "there", "these", "they", "this", "those",
-    "thou", "thy", "two", "unto", "upon", "was", "were", "what", "when", "where",
-    "which", "who", "will", "with", "ye", "you", "your",
+    "all", "also", "and", "are", "but", "can", "did", "for", "from", "had", "has", "hath", "have", "her",
+    "him", "his", "into", "may", "not", "now", "one", "our", "out", "over", "said", "saith", "shall", "she",
+    "than", "that", "the", "thee", "their", "them", "then", "there", "these", "they", "this", "those",
+    "thou", "thy", "two", "unto", "upon", "was", "were", "what", "when", "where", "which", "who", "will",
+    "with", "ye", "you", "your",
 ];
 
 fn is_quote_stopword(w: &str) -> bool {
@@ -2221,15 +2354,9 @@ impl ReadingTracker {
         let append_from = if is_repeated_chunk {
             cur_words.len()
         } else if !self.last_chunk_words.is_empty() {
-            let lcp = self
-                .last_chunk_words
-                .iter()
-                .zip(cur_words.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
+            let lcp = self.last_chunk_words.iter().zip(cur_words.iter()).take_while(|(a, b)| a == b).count();
             if lcp >= 1
-                && (lcp == cur_words.len()
-                    || lcp * 2 >= cur_words.len().max(self.last_chunk_words.len()))
+                && (lcp == cur_words.len() || lcp * 2 >= cur_words.len().max(self.last_chunk_words.len()))
             {
                 is_partial_overlap = true;
             }
@@ -2466,12 +2593,11 @@ fn canonical_reading_word(w: &str) -> &str {
 }
 
 fn strip_archaic_verb_stem(w: &str) -> Option<&str> {
-    if w.len() >= 5 {
-        if let Some(stem) = w.strip_suffix("eth").or_else(|| w.strip_suffix("est")) {
-            if stem.len() >= 3 {
-                return Some(stem);
-            }
-        }
+    if w.len() >= 5
+        && let Some(stem) = w.strip_suffix("eth").or_else(|| w.strip_suffix("est"))
+        && stem.len() >= 3
+    {
+        return Some(stem);
     }
     None
 }
@@ -2487,15 +2613,17 @@ fn reading_words_equal(a: &str, a_phon: &str, b: &str, b_phon: &str) -> bool {
     }
     // Match archaic -eth/-est forms against modern stems ("cometh" <-> "comes"/"coming",
     // "believeth" <-> "believes", "maketh" <-> "makes", "leadeth" <-> "leads").
-    if let Some(stem) = strip_archaic_verb_stem(a) {
-        if b.starts_with(stem) && b.len() <= stem.len() + 3 {
-            return true;
-        }
+    if let Some(stem) = strip_archaic_verb_stem(a)
+        && b.starts_with(stem)
+        && b.len() <= stem.len() + 3
+    {
+        return true;
     }
-    if let Some(stem) = strip_archaic_verb_stem(b) {
-        if a.starts_with(stem) && a.len() <= stem.len() + 3 {
-            return true;
-        }
+    if let Some(stem) = strip_archaic_verb_stem(b)
+        && a.starts_with(stem)
+        && a.len() <= stem.len() + 3
+    {
+        return true;
     }
     false
 }
@@ -2512,8 +2640,9 @@ fn match_end_anchor(spoken: &[WordTok], anchor: &[WordTok]) -> Option<(usize, us
     let mut last_si = 0usize;
     for (si, st) in spoken.iter().enumerate() {
         let look = (a_idx + 3).min(anchor.len());
-        if let Some(rel) =
-            anchor[a_idx..look].iter().position(|aw| reading_words_equal(&st.word, &st.phon, &aw.word, &aw.phon))
+        if let Some(rel) = anchor[a_idx..look]
+            .iter()
+            .position(|aw| reading_words_equal(&st.word, &st.phon, &aw.word, &aw.phon))
         {
             let aw = &anchor[a_idx + rel];
             matched += 1;
@@ -2527,11 +2656,7 @@ fn match_end_anchor(spoken: &[WordTok], anchor: &[WordTok]) -> Option<(usize, us
             }
         }
     }
-    if matched >= 2 && content_matched >= 1 {
-        Some((a_idx, last_si))
-    } else {
-        None
-    }
+    if matched >= 2 && content_matched >= 1 { Some((a_idx, last_si)) } else { None }
 }
 
 /// Checks whether `spoken_tail` contains the opening words of `next_words` (e.g. >= 2 ordered
@@ -2549,8 +2674,9 @@ fn matches_opening_of_next(spoken_tail: &[WordTok], next_words: &[WordTok]) -> b
 
     for st in spoken_tail {
         let look = (n_idx + 3).min(head.len());
-        if let Some(rel) =
-            head[n_idx..look].iter().position(|nw| reading_words_equal(&st.word, &st.phon, &nw.word, &nw.phon))
+        if let Some(rel) = head[n_idx..look]
+            .iter()
+            .position(|nw| reading_words_equal(&st.word, &st.phon, &nw.word, &nw.phon))
         {
             if first_n_idx.is_none() {
                 first_n_idx = Some(n_idx + rel);
@@ -2572,10 +2698,12 @@ fn matches_opening_of_next(spoken_tail: &[WordTok], next_words: &[WordTok]) -> b
 /// skipped/paraphrased the active verse and jumped straight to reading the faded next verse).
 ///
 /// Requires either:
-/// - >= 3 ordered opening words of `next_words` (starting at index 0 or 1) including >= 1 content
-///   word (e.g. "and ye therefore", "be ye therefore", "for god sent"), OR
-/// - >= 2 ordered opening content words starting at index 0 (e.g. "jesus wept", "jesus answered"),
-/// AND verifies that those matched words do NOT also appear in order in `unread_current` so
+/// - at least 3 ordered opening words of `next_words` (starting at index 0 or 1) including at
+///   least 1 content word (e.g. "and ye therefore", "be ye therefore", "for god sent"), OR
+/// - at least 2 ordered opening content words starting at index 0 (e.g. "jesus wept", "jesus
+///   answered"),
+///
+/// and verifies that those matched words do NOT also appear in order in `unread_current` so
 /// repeated refrains never prematurely skip the active verse.
 fn matches_distinctive_opening_of_next(
     spoken_tail: &[WordTok],
@@ -2592,16 +2720,13 @@ fn matches_distinctive_opening_of_next(
     let mut content_hits = 0usize;
 
     for st in spoken_tail {
-        let look = if first_n_idx.is_none() {
-            2.min(head.len())
-        } else {
-            (n_idx + 2).min(head.len())
-        };
+        let look = if first_n_idx.is_none() { 2.min(head.len()) } else { (n_idx + 2).min(head.len()) };
         if n_idx >= look {
             break;
         }
-        if let Some(rel) =
-            head[n_idx..look].iter().position(|nw| reading_words_equal(&st.word, &st.phon, &nw.word, &nw.phon))
+        if let Some(rel) = head[n_idx..look]
+            .iter()
+            .position(|nw| reading_words_equal(&st.word, &st.phon, &nw.word, &nw.phon))
         {
             let nw = &head[n_idx + rel];
             if first_n_idx.is_none() {
@@ -2928,7 +3053,10 @@ mod tests {
         t1.sync_verses(v1_ref, v1, Some(v2_ref), Some(v2));
         let _ = t1.feed("the lord is my shepard", 1.0);
         let e_done = t1.feed("i shall not want", 2.5);
-        assert!(matches!(e_done, TrackerEvent::Reading { armed: true, .. }), "should hold after last word: {e_done:?}");
+        assert!(
+            matches!(e_done, TrackerEvent::Reading { armed: true, .. }),
+            "should hold after last word: {e_done:?}"
+        );
         assert!(
             matches!(t1.on_vad_state(false, 900, false, 3.4), TrackerEvent::Reading { .. }),
             "isolated single verse must stay put during dramatic pause"
@@ -2994,7 +3122,10 @@ mod tests {
         assert_eq!(parse_spoken_reference("back", jn3_16), Some(SpokenIntent::PreviousPassage));
         assert_eq!(parse_spoken_reference("go back", jn3_16), Some(SpokenIntent::PreviousPassage));
         assert_eq!(parse_spoken_reference("let's go back", jn3_16), Some(SpokenIntent::PreviousPassage));
-        assert_eq!(parse_spoken_reference("okay let us go back", jn3_16), Some(SpokenIntent::PreviousPassage));
+        assert_eq!(
+            parse_spoken_reference("okay let us go back", jn3_16),
+            Some(SpokenIntent::PreviousPassage)
+        );
         assert_eq!(parse_spoken_reference("previous verse", jn3_16), Some(SpokenIntent::PrevVerse));
         assert_eq!(parse_spoken_reference("go back a verse", jn3_16), Some(SpokenIntent::PrevVerse));
         assert_eq!(parse_spoken_reference("back one verse", jn3_16), Some(SpokenIntent::PrevVerse));
@@ -3008,7 +3139,10 @@ mod tests {
         assert!(!has_scripture_cue("please remember to pick up your coffee after church"));
 
         // Main sermon text, history, book return, chapter start
-        assert_eq!(parse_spoken_reference("let us go back to our main text", jn3_16), Some(SpokenIntent::MainText));
+        assert_eq!(
+            parse_spoken_reference("let us go back to our main text", jn3_16),
+            Some(SpokenIntent::MainText)
+        );
         assert_eq!(
             parse_spoken_reference("take us back to where we were", jn3_16),
             Some(SpokenIntent::PreviousPassage)
@@ -3025,7 +3159,10 @@ mod tests {
         assert_eq!(parse_spoken_reference("read that again", jn3_16), Some(SpokenIntent::HoldVerse));
         assert_eq!(parse_spoken_reference("resume reading", jn3_16), Some(SpokenIntent::ResumeReading));
         assert_eq!(parse_spoken_reference("clear the screen", jn3_16), Some(SpokenIntent::BlankScreen(true)));
-        assert_eq!(parse_spoken_reference("unblank the screen", jn3_16), Some(SpokenIntent::BlankScreen(false)));
+        assert_eq!(
+            parse_spoken_reference("unblank the screen", jn3_16),
+            Some(SpokenIntent::BlankScreen(false))
+        );
         assert_eq!(
             parse_spoken_reference("switch to NIV", jn3_16),
             Some(SpokenIntent::SwitchTranslation("niv".into()))
@@ -3107,7 +3244,10 @@ mod tests {
         t2.sync_verses(v39_ref, v39, Some(v40_ref), Some(v40));
         // Speaker skipped the middle of the long verse and only read the closing anchor clause
         let e_end = t2.feed("not have suffered his house to be dug", 1.0);
-        assert!(matches!(e_end, TrackerEvent::Reading { armed: true, .. }), "end anchor should arm: {e_end:?}");
+        assert!(
+            matches!(e_end, TrackerEvent::Reading { armed: true, .. }),
+            "end anchor should arm: {e_end:?}"
+        );
         let _ = t2.feed("and", 2.0);
         let e_adv2 = t2.feed("you", 2.4);
         assert_eq!(e_adv2, TrackerEvent::AdvanceNext, "cross-chunk 'and' + 'you' should advance");
@@ -3152,10 +3292,15 @@ mod tests {
 
         // 1. Tokenization keeps genuine ordinals joined but splits digit+book/word
         assert_eq!(tokenize_spoken("1st 2nd 3rd 23rd"), vec!["1st", "2nd", "3rd", "23rd"]);
-        assert_eq!(tokenize_spoken("1samuel 1timothy 2thessalonians 3to5"), vec!["1", "samuel", "1", "timothy", "2", "thessalonians", "3", "to", "5"]);
+        assert_eq!(
+            tokenize_spoken("1samuel 1timothy 2thessalonians 3to5"),
+            vec!["1", "samuel", "1", "timothy", "2", "thessalonians", "3", "to", "5"]
+        );
 
         // 2. Spoken ordinals "one"/"two"/"three" work, while "fast"/"sec" do not falsely match
-        let Some(SpokenIntent::Reference { reference, .. }) = parse_spoken_reference("one corinthians thirteen verse four", None) else {
+        let Some(SpokenIntent::Reference { reference, .. }) =
+            parse_spoken_reference("one corinthians thirteen verse four", None)
+        else {
             panic!("expected 1 Corinthians 13:4");
         };
         assert_eq!((reference.book, reference.chapter, reference.verse), (BookId(45), 13, Some(4)));
@@ -3238,7 +3383,10 @@ mod tests {
         // Pure stopword commentary must NOT advance cursor or arm the tracker
         for i in 0..5 {
             let ev = tracker.feed("and the that he in him not but have for the", 1.0 + i as f64);
-            assert!(matches!(ev, TrackerEvent::Reading { armed: false, .. }), "stopword drift armed tracker: {ev:?}");
+            assert!(
+                matches!(ev, TrackerEvent::Reading { armed: false, .. }),
+                "stopword drift armed tracker: {ev:?}"
+            );
             assert_eq!(tracker.progress(), 0.0, "stopwords must not drift cursor");
         }
 

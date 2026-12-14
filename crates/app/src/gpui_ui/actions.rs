@@ -11,6 +11,9 @@ use crate::theme::Theme;
 
 /// Key-context name for the root Hephzibah Bible GPUI window.
 pub const SHELL_KEY_CONTEXT: &str = "BibleShell";
+/// Context predicate for bare unmodified reader shortcuts so typing in any `TextInput`
+/// (search, notes, command palette, presenter jump/search) is never intercepted.
+pub const READER_KEY_CONTEXT: &str = "BibleShell && !BibleTextInput";
 
 actions!(
     hephzibah_bible,
@@ -74,6 +77,7 @@ pub struct MenuState {
     pub mode: Mode,
     pub sidebar_open: bool,
     pub parallel_on: bool,
+    pub focus_mode: bool,
     pub red_letters: bool,
     pub page: Page,
 }
@@ -85,17 +89,28 @@ impl Default for MenuState {
             mode: Mode::Paragraph,
             sidebar_open: false,
             parallel_on: false,
+            focus_mode: false,
             red_letters: true,
             page: Page::Reader,
         }
     }
 }
 
-/// Registers default global and shell keybindings for the GPUI frontend.
+/// Registers default global and shell keybindings (plus any user-customized shortcut overrides)
+/// for the GPUI frontend.
 pub fn register_keybindings(cx: &mut App) {
+    register_keybindings_with_overrides(cx, &std::collections::BTreeMap::new());
+}
+
+/// Registers GPUI keybindings, layering any persisted custom chords from `Settings::shortcuts`.
+pub fn register_keybindings_with_overrides(
+    cx: &mut App,
+    overrides: &std::collections::BTreeMap<String, String>,
+) {
     let mac = cfg!(target_os = "macos");
     let ctx = Some(SHELL_KEY_CONTEXT);
-    cx.bind_keys([
+    let reader_ctx = Some(READER_KEY_CONTEXT);
+    let mut bindings = vec![
         KeyBinding::new(if mac { "cmd-q" } else { "ctrl-q" }, Quit, None),
         KeyBinding::new(if mac { "cmd-," } else { "ctrl-," }, OpenSettings, None),
         KeyBinding::new(if mac { "cmd-k" } else { "ctrl-k" }, OpenPalette, ctx),
@@ -108,32 +123,82 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new(if mac { "cmd--" } else { "ctrl--" }, FontDecrease, ctx),
         KeyBinding::new(if mac { "cmd-0" } else { "ctrl-0" }, FontReset, ctx),
         KeyBinding::new(if mac { "cmd-t" } else { "ctrl-t" }, ToggleTextFormat, ctx),
-        KeyBinding::new("j", ScrollDown, ctx),
-        KeyBinding::new("down", ScrollDown, ctx),
-        KeyBinding::new("k", ScrollUp, ctx),
-        KeyBinding::new("up", ScrollUp, ctx),
-        KeyBinding::new("pagedown", PageDown, ctx),
-        KeyBinding::new("space", PageDown, ctx),
-        KeyBinding::new("pageup", PageUp, ctx),
-        KeyBinding::new("shift-space", PageUp, ctx),
-        KeyBinding::new("[", PrevChapter, ctx),
-        KeyBinding::new("]", NextChapter, ctx),
+        KeyBinding::new(if mac { "cmd-shift-l" } else { "ctrl-shift-l" }, CycleTheme, ctx),
+        KeyBinding::new(if mac { "cmd-d" } else { "ctrl-d" }, ToggleBookmark, ctx),
+        KeyBinding::new("j", ScrollDown, reader_ctx),
+        KeyBinding::new("down", ScrollDown, reader_ctx),
+        KeyBinding::new("k", ScrollUp, reader_ctx),
+        KeyBinding::new("up", ScrollUp, reader_ctx),
+        KeyBinding::new("pagedown", PageDown, reader_ctx),
+        KeyBinding::new("space", PageDown, reader_ctx),
+        KeyBinding::new("pageup", PageUp, reader_ctx),
+        KeyBinding::new("shift-space", PageUp, reader_ctx),
+        KeyBinding::new("[", PrevChapter, reader_ctx),
+        KeyBinding::new("left", PrevChapter, reader_ctx),
+        KeyBinding::new("]", NextChapter, reader_ctx),
+        KeyBinding::new("right", NextChapter, reader_ctx),
         KeyBinding::new(if mac { "cmd-[" } else { "alt-left" }, NavBack, ctx),
         KeyBinding::new(if mac { "cmd-]" } else { "alt-right" }, NavForward, ctx),
         KeyBinding::new(if mac { "cmd-/" } else { "ctrl-/" }, ShowShortcuts, ctx),
-        KeyBinding::new("shift-t", CycleTheme, ctx),
-        KeyBinding::new("1", HighlightYellow, ctx),
-        KeyBinding::new("2", HighlightGreen, ctx),
-        KeyBinding::new("3", HighlightBlue, ctx),
-        KeyBinding::new("4", HighlightPink, ctx),
-        KeyBinding::new("5", HighlightPurple, ctx),
-        KeyBinding::new("6", HighlightOrange, ctx),
-        KeyBinding::new("0", ClearHighlight, ctx),
-        KeyBinding::new("b", ToggleBookmark, ctx),
+        KeyBinding::new("1", HighlightYellow, reader_ctx),
+        KeyBinding::new("2", HighlightGreen, reader_ctx),
+        KeyBinding::new("3", HighlightBlue, reader_ctx),
+        KeyBinding::new("4", HighlightPink, reader_ctx),
+        KeyBinding::new("5", HighlightPurple, reader_ctx),
+        KeyBinding::new("6", HighlightOrange, reader_ctx),
+        KeyBinding::new("0", ClearHighlight, reader_ctx),
+        KeyBinding::new("b", ToggleBookmark, reader_ctx),
         KeyBinding::new("escape", ClearSelection, ctx),
-        KeyBinding::new(if mac { "cmd-c" } else { "ctrl-c" }, CopySelected, ctx),
-        KeyBinding::new(if mac { "cmd-shift-c" } else { "ctrl-shift-c" }, CopySelectedText, ctx),
-    ]);
+        KeyBinding::new(if mac { "cmd-c" } else { "ctrl-c" }, CopySelected, reader_ctx),
+        KeyBinding::new(if mac { "cmd-shift-c" } else { "ctrl-shift-c" }, CopySelectedText, reader_ctx),
+    ];
+
+    if !overrides.is_empty() {
+        let shell_pred =
+            gpui::KeyBindingContextPredicate::parse(SHELL_KEY_CONTEXT).ok().map(std::rc::Rc::new);
+        let reader_pred =
+            gpui::KeyBindingContextPredicate::parse(READER_KEY_CONTEXT).ok().map(std::rc::Rc::new);
+        type MappedBinding = (Box<dyn gpui::Action>, Option<std::rc::Rc<gpui::KeyBindingContextPredicate>>);
+        for (chord, action) in crate::keymap::bindings(overrides) {
+            let spec = chord.to_gpui_keystroke();
+            let pred =
+                if chord.cmd || chord.ctrl || chord.alt { shell_pred.clone() } else { reader_pred.clone() };
+            let mapped: Option<MappedBinding> = match action {
+                crate::actions::Action::OpenPalette => Some((Box::new(OpenPalette), pred)),
+                crate::actions::Action::OpenSearch(_) => Some((Box::new(FocusSearch), pred)),
+                crate::actions::Action::ToggleSidebar => Some((Box::new(ToggleSidebar), pred)),
+                crate::actions::Action::OpenSettings(_) => Some((Box::new(OpenSettings), None)),
+                crate::actions::Action::ToggleParallel => Some((Box::new(ToggleParallel), pred)),
+                crate::actions::Action::ToggleFocus => Some((Box::new(ToggleFocus), pred)),
+                crate::actions::Action::TogglePresenter => Some((Box::new(TogglePresenter), pred)),
+                crate::actions::Action::ToggleProjectorWindow => {
+                    Some((Box::new(ToggleProjectorWindow), pred))
+                }
+                crate::actions::Action::TextFormat => Some((Box::new(ToggleTextFormat), pred)),
+                crate::actions::Action::CycleTheme => Some((Box::new(CycleTheme), pred)),
+                crate::actions::Action::FontSize(d) if d > 0.0 => Some((Box::new(FontIncrease), pred)),
+                crate::actions::Action::FontSize(d) if d < 0.0 => Some((Box::new(FontDecrease), pred)),
+                crate::actions::Action::FontReset => Some((Box::new(FontReset), pred)),
+                crate::actions::Action::ToggleMode => Some((Box::new(ToggleMode), pred)),
+                crate::actions::Action::ToggleRedLetters => Some((Box::new(ToggleRedLetters), pred)),
+                crate::actions::Action::PrevChapter => Some((Box::new(PrevChapter), pred)),
+                crate::actions::Action::NextChapter => Some((Box::new(NextChapter), pred)),
+                crate::actions::Action::Back => Some((Box::new(NavBack), pred)),
+                crate::actions::Action::Forward => Some((Box::new(NavForward), pred)),
+                crate::actions::Action::ToggleBookmark => Some((Box::new(ToggleBookmark), pred)),
+                crate::actions::Action::ShowShortcuts => Some((Box::new(ShowShortcuts), pred)),
+                crate::actions::Action::Quit => Some((Box::new(Quit), None)),
+                _ => None,
+            };
+            if let Some((boxed, predicate)) = mapped
+                && let Ok(kb) = KeyBinding::load(&spec, boxed, predicate, false, None, cx)
+            {
+                bindings.push(kb);
+            }
+        }
+    }
+
+    cx.bind_keys(bindings);
 }
 
 /// Installs or updates the native OS application menu bar via `cx.set_menus(...)`.
@@ -161,7 +226,7 @@ pub fn set_app_menus(cx: &mut App, state: MenuState) {
         Menu::new("View").items([
             MenuItem::action("Sidebar", ToggleSidebar).checked(state.sidebar_open),
             MenuItem::action("Parallel Translations", ToggleParallel).checked(state.parallel_on),
-            MenuItem::action("Focus Mode", ToggleFocus),
+            MenuItem::action("Focus Mode", ToggleFocus).checked(state.focus_mode),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Theme").items([
                 MenuItem::action("Light", SetThemeLight).checked(state.theme == Theme::Light),

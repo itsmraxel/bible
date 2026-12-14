@@ -1,7 +1,2 @@
-# Windows: link the C runtime into bible-rs.exe, so it runs on a PC without the Visual C++
-# Redistributable (VCRUNTIME140.dll), which Windows doesn't ship.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
-
-[target.aarch64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# Windows uses the default dynamic MSVC CRT (/MD) to match `ort-sys`'s prebuilt ONNX Runtime
+# static libraries (which reference UCRT/VCRUNTIME dynamic imports).

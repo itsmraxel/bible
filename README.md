@@ -223,7 +223,7 @@ down](#on-macos).
 |---|---|
 | bible-rs: launch → first frame built (chapter typeset, ready to draw) | 118 ms |
 | bible-rs: launch → first frame presented on screen | 162 ms |
-| Empty eframe window with the same options (the platform floor): built / presented | 104 ms / 146 ms |
+| Empty window baseline (platform floor): built / presented | 104 ms / 146 ms |
 | **bible-rs's own cost on top of the floor** | **≈ 15 ms** |
 
 The first frame always contains the text. While the window and OpenGL context are created
@@ -280,68 +280,51 @@ well inside a 120 Hz frame (8.3 ms). Chapters next to the reading position are t
 | Suggest `revalation 21` (fuzzy book name with a typo) | 92 µs |
 | Open the SQLite study store | 0.36 ms |
 
-### On macOS
+### On macOS (GPUI / Metal)
 
-The macOS CI job runs the same probes against the bundled app with both renderers. GitHub's
-`macos-latest` runner is a virtual machine with a paravirtualized GPU and display, so absolute
-window timings are far slower than a real Mac and vary a lot between runs; compare each column with
-the empty-window baseline measured alongside it. Medians of 10 launches:
+The desktop UI renders natively through **GPUI 0.3** (`gpui` + `gpui_platform` with Metal on macOS,
+Direct3D 12 on Windows, and Vulkan/Wayland/X11 on Linux). `BibleIndex` virtualizes all 1,189
+chapters at paragraph/block granularity via GPUI's `ListState`, with GPU-native `linear_gradient`
+top/bottom edge fade masks and background-thread SQLite + `.bbl` initialization while the window
+opens.
 
-| | Metal (default) | OpenGL |
-|---|---|---|
-| bible-rs: first frame built | 237 ms | 194 ms |
-| bible-rs: first frame presented | **253 ms** | 325 ms |
-| Empty eframe window, same renderer: first frame presented | 268 ms | 236 ms |
-| Scrolling: frame interval (mean) | **16.8 ms — 60 fps, the display's rate** | 66.6 ms — 15 fps |
-| Scrolling: app work per frame (mean / p99) | 0.16 / 3.0 ms | 0.13 / 2.2 ms |
+Measured with `cargo bench -p hephzibah-bible --bench layout` on Apple Silicon:
 
-Startup trace for the Metal build on that runner: window and Metal context ready at 207 ms, first
-frame built at 218 ms — **bible-rs's own work before the first paint is ~11 ms** (John 1 typeset
-in 4.3 ms); everything before that is the machine creating a window. OpenGL's 15 fps while
-scrolling is why macOS renders with Metal. Final numbers on real Mac hardware are still to be
-taken; `scripts/bench-startup.sh` measures them, including the empty-window floor.
+| Benchmark | Median |
+|---|---|
+| `BibleIndex::build` across all 1,189 KJV chapters | **182.7 µs** |
+| Materialize Psalm 119 blocks (176 verses, single column) | **36.5 µs** |
+| Materialize Psalm 119 blocks (176 verses, KJV + WEB parallel) | **71.6 µs** |
 
-**Sidebar.** Opening and closing the sidebar slides it on a spring that comes to rest in 265 ms.
-At the default width the text column keeps its measure and only moves; narrower windows reflow the
-chapter on screen once per frame. On a MacBook Pro (M4 Pro, 120 Hz built-in display), 8 slides per
-scenario with `scripts/bench-sidebar.sh`:
-
-| Window | Chapters typeset per slide | UI time per frame, p95 | Frame interval, median |
-|---|---|---|---|
-| 1280 × 800, one column or parallel | 0 | 0.5 ms | 8.4 ms |
-| 720 × 800 (compact) | 26 | 3.9 ms | 8.4 ms |
-| 720 × 800, Psalm 119 (the longest chapter) | 27 | 5.4 ms | 8.3 ms |
-
-Reproduce with:
+Measure real startup, 900-frame scroll, and sidebar toggle timings on your machine with:
 
 ```sh
-cargo bench -p bible-core          # search, decoding, references, SQLite
-cargo bench -p bible-rs            # chapter typesetting
-scripts/bench-startup.sh           # launch → first frame (vs. an empty window), 900-frame scroll run
-scripts/bench-sidebar.sh           # sidebar open/close: frame pacing, UI time, chapters typeset per slide
-bible-rs search "love one another" # prints the query time
+cargo bench -p bible-core                # search, decoding, references, SQLite
+cargo bench -p hephzibah-bible           # GPUI 1,189-chapter BibleIndex & Psalm 119 block build
+scripts/bench-startup.sh                 # GPUI launch → first frame & 900-frame scroll probe
+scripts/bench-sidebar.sh                 # sidebar open/close frame pacing probe
+hephzibah-bible search "love one another"
 ```
 
 ## Building
 
-Requires Rust 1.95+, the minimum egui 0.37 supports.
+Requires Rust 1.95+ (macOS builds use `gpui_platform`'s `runtime_shaders`, so Command Line Tools
+alone suffice without a full Xcode installation).
 
 ```sh
-# Linux needs: libxkbcommon-dev libgl1-mesa-dev libwayland-dev libx11-dev
-cargo build --release
-./target/release/bible-rs
+# Linux needs: libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev
+cargo build --release -p hephzibah-bible
+./target/release/hephzibah-bible
 ```
 
-On macOS, `scripts/bundle-macos.sh` builds `dist/Bible.app` (`UNIVERSAL=1` for arm64 +
-x86_64, `SIGN_IDENTITY=…` to sign). `scripts/release-macos.sh` makes the downloadable release: the
-universal app signed with a Developer ID and notarized, a disk image, a zip, their checksums and
-the signed update feed that installed copies check with Sparkle ([RELEASING.md](RELEASING.md)).
-CI builds an ad-hoc signed DMG on every push and uploads it as an artifact.
+On macOS, `scripts/bundle-macos.sh` builds `dist/Hephzibah Bible.app` (`UNIVERSAL=1` for arm64 +
+x86_64, `SIGN_IDENTITY=…` to sign), `scripts/package-macos-unsigned.sh` creates a shareable
+unsigned zip with a 1-click installer, and `scripts/release-macos.sh` builds the universal
+notarized DMG, zip, checksums, and Sparkle appcast ([RELEASING.md](RELEASING.md)).
 
-On Windows, `cargo build --release -p bible-rs` builds `bible-rs.exe` and
-`scripts/package-windows.sh` the per-user installer; [WINDOWS.md](WINDOWS.md) covers building
-(also cross-compiling from a Mac), installing, signing and what's still missing. CI builds the
-unsigned installer on every pull request and uploads it as an artifact.
+On Windows, `cargo build --release -p hephzibah-bible` builds `hephzibah-bible.exe` and
+`scripts/package-windows.sh` builds the per-user NSIS installer; [WINDOWS.md](WINDOWS.md) covers
+building, cross-compiling, and installing.
 
 Other tasks:
 
@@ -369,14 +352,15 @@ bible-rs open bible://jhn.3.16-18
 ```
 crates/core   bible-core: canonical book grid, verse-indexed model, .bbl format,
               search, reference parsing, SQLite study store, speech matching, YouVersion provider
-crates/app    hephzibah-bible: egui desktop app — reader (typesetting, continuous scroll),
-              presentation mode, local STT & sermon recording, sidebar, palette, panels, settings, CLI
+crates/app    hephzibah-bible: GPUI 0.3 desktop app — virtualized ListState reader,
+              responsive Taffy Flexbox views, dual-screen Presenter, local STT & sermons,
+              sidebar, ⌘K palette, study pages, settings, native menus, CLI
 xtask         reproducible bundled-data build from pinned public-domain sources
 data          generated .bbl files (public domain only)
 ```
 
-See [DECISIONS.md](DECISIONS.md) for why egui, how typesetting and continuous scrolling work, the
-data format, search, and the licensing approach.
+See [DECISIONS.md](DECISIONS.md) for the GPUI 0.3 architecture, block-level virtualization, data
+format, SIMD search, and licensing approach.
 
 ## License
 

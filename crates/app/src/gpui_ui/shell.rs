@@ -13,8 +13,8 @@ use bible_core::library::Library;
 use bible_core::study::{HighlightColor, StudyStore};
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    IntoElement, Platform, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    point, prelude::*, px, size,
+    IntoElement, PathPromptOptions, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point,
+    prelude::*, px, size,
 };
 
 use crate::app::{History, Init, Settings};
@@ -24,9 +24,8 @@ use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
 use super::overlays::{
-    OnboardingState, OverlayEvent, ShareSheetState, ToastQueue, render_onboarding,
-    render_share_sheet, render_shortcuts_overlay, render_toast_stack, render_update_sheet,
-    render_verse_card_png,
+    OnboardingState, OverlayEvent, ShareSheetState, ToastQueue, render_onboarding, render_share_sheet,
+    render_shortcuts_overlay, render_toast_stack, render_update_sheet, render_verse_card_png,
 };
 use super::pages::{PageEvent, SermonLiveStatus, StudyPagesState};
 use super::palette::{PaletteAction, PaletteState};
@@ -35,12 +34,11 @@ use super::popovers::{
     render_note_popover, render_translation_picker, render_verse_action_bar,
 };
 use super::presenter::{
-    OperatorTab, PresenterCallback, PresenterEvent, PresenterModel, ProjectorWindow,
-    render_operator_desk, render_stage_surface,
+    OperatorTab, PresenterCallback, PresenterEvent, PresenterModel, ProjectorWindow, render_operator_desk,
+    render_stage_surface,
 };
 use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
 use super::reader::format_popover::{FormatChange, apply_format_change, render_text_format_popover};
-use super::reader::scrollbar::BibleScrollbarState;
 use super::reader::{ReaderActions, ReaderState};
 use super::settings::{SettingsEvent, SettingsState};
 use super::sidebar::{SidebarEvent, SidebarState};
@@ -56,31 +54,9 @@ enum WakeEvent {
     Stt,
 }
 
-/// Creates a GPUI [`Application`] wired to the current desktop OS backend.
-///
-/// Uses the official desktop platform crates directly during M1–M5 while `eframe 0.37` coexists,
-/// and collapses into `gpui_platform::application()` in M6 (`RUC-267`).
+/// Creates a GPUI [`Application`] wired to the current desktop OS backend via `gpui_platform`.
 pub fn application() -> Application {
-    let platform: Rc<dyn Platform> = current_desktop_platform(false);
-    Application::with_platform(platform)
-}
-
-fn current_desktop_platform(headless: bool) -> Rc<dyn Platform> {
-    #[cfg(target_os = "macos")]
-    {
-        Rc::new(gpui_platform_macos::MacPlatform::new(headless))
-    }
-    #[cfg(windows)]
-    {
-        Rc::new(
-            gpui_platform_windows::WindowsPlatform::new(headless)
-                .expect("failed to initialize Windows GPUI platform"),
-        )
-    }
-    #[cfg(target_os = "linux")]
-    {
-        gpui_platform_linux::current_platform(headless)
-    }
+    gpui_platform::application()
 }
 
 /// Returns GPUI [`TitlebarOptions`] matching `design-tokens.json` titlebar geometry:
@@ -112,6 +88,7 @@ pub struct BibleAppShell {
     active_verse: u8,
     active_page: Page,
     sidebar_open: bool,
+    focus_mode: bool,
     active_popover: ActivePopover,
     palette: PaletteState,
     pages: StudyPagesState,
@@ -131,13 +108,15 @@ pub struct BibleAppShell {
     note_popover_input: Entity<TextInput>,
     sidebar: SidebarState,
     reader: ReaderState,
-    scrollbar: BibleScrollbarState,
     reading_tracker: crate::reading::Tracker,
     started_at: Instant,
     search_input: Entity<TextInput>,
     online_gen: Arc<AtomicU64>,
     status_message: Option<String>,
     init_elapsed_ms: Option<f64>,
+    startup_probe: Option<crate::probe::StartupProbe>,
+    scroll_probe: Option<crate::probe::ScrollProbe>,
+    sidebar_probe: Option<crate::probe::SidebarProbe>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -148,7 +127,8 @@ impl BibleAppShell {
         let initial_theme = init.as_ref().map_or(Theme::Light, |i| i.settings.theme);
         let search_input = cx.new(|cx| TextInput::new("Search or jump…", initial_theme, cx));
         let book_picker_input = cx.new(|cx| TextInput::new("Filter books…", initial_theme, cx));
-        let note_popover_input = cx.new(|cx| TextInput::new("Write a study note…", initial_theme, cx).multiline(true));
+        let note_popover_input =
+            cx.new(|cx| TextInput::new("Write a study note…", initial_theme, cx).multiline(true));
         let palette = PaletteState::new(initial_theme, cx);
         let pages = StudyPagesState::new(initial_theme, cx);
         let settings_ui = SettingsState::new(initial_theme, cx);
@@ -204,6 +184,7 @@ impl BibleAppShell {
             active_verse: 1,
             active_page: Page::Reader,
             sidebar_open: false,
+            focus_mode: false,
             active_popover: ActivePopover::None,
             palette,
             pages,
@@ -223,19 +204,22 @@ impl BibleAppShell {
             note_popover_input,
             sidebar,
             reader: ReaderState::new(),
-            scrollbar: BibleScrollbarState::new(),
             reading_tracker: crate::reading::Tracker::default(),
             started_at: Instant::now(),
             search_input,
             online_gen,
             status_message: None,
             init_elapsed_ms: None,
+            startup_probe: None,
+            scroll_probe: None,
+            sidebar_probe: None,
             _subscriptions: subscriptions,
         };
         let shell_weak = cx.entity().downgrade();
-        shell.reader.list_state.set_scroll_handler(move |_ev, _window, cx| {
+        shell.reader.list_state.set_scroll_handler(move |ev, _window, cx| {
+            let top_item_ix = ev.visible_range.start;
             let _ = shell_weak.update(cx, |this, cx| {
-                this.sync_scroll_position(cx);
+                this.sync_scroll_position_at(top_item_ix, cx);
             });
         });
         if let Some(init) = init {
@@ -263,20 +247,24 @@ impl BibleAppShell {
         self.presenter_search_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
-        if !init.settings.onboarded && !cfg!(test) {
+        if !init.settings.onboarded && !cfg!(test) && !crate::offscreen() && !crate::probing() {
             self.onboarding.open_first_launch();
         }
+        if let Some(probe) = &mut self.startup_probe {
+            probe.mark_init_applied();
+        }
+        let system_reduce_motion = cx.reduce_motion();
         self.presenter_model.update(cx, |m, _| {
             m.presenter = crate::presenter::Presenter::from_settings(&init.settings);
             m.app_theme = theme;
             m.red_letters = init.settings.typo.red_letters;
-            m.reduce_motion = init.settings.reduce_motion;
+            m.reduce_motion = init.settings.reduce_motion || system_reduce_motion;
         });
-        self.backend = Some(Backend {
-            study: init.study,
-            library: init.library,
-            settings: init.settings,
-        });
+        let custom_shortcuts = init.settings.shortcuts.clone();
+        self.backend = Some(Backend { study: init.study, library: init.library, settings: init.settings });
+        if !custom_shortcuts.is_empty() {
+            actions::register_keybindings_with_overrides(cx, &custom_shortcuts);
+        }
         self.sync_reader();
         self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.drain_deep_links(cx);
@@ -284,7 +272,7 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    fn active_columns(&self) -> Vec<String> {
+    pub fn active_columns(&self) -> Vec<String> {
         let Some(b) = &self.backend else {
             return vec![bible_core::bundled::DEFAULT_ID.into()];
         };
@@ -309,11 +297,24 @@ impl BibleAppShell {
         }
     }
 
-    fn sync_scroll_position(&mut self, cx: &mut Context<Self>) {
+    fn schedule_reader_splice_flush(&self, cx: &mut Context<Self>) {
+        if self.reader.has_pending_splices() {
+            let weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.reader.flush_pending_splices() {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    }
+
+    fn sync_scroll_position_at(&mut self, top_item_ix: usize, cx: &mut Context<Self>) {
         let now_secs = self.started_at.elapsed().as_secs_f64();
         let mut changed = false;
         if let Some(b) = &mut self.backend
-            && let Some((ch, v)) = self.reader.visible_anchor(&b.library)
+            && let Some((ch, v)) = self.reader.visible_anchor_at(&b.library, top_item_ix)
         {
             if ch != self.active_chapter || v != self.active_verse {
                 self.active_chapter = ch;
@@ -330,13 +331,143 @@ impl BibleAppShell {
                 &mut b.study,
             );
         }
+        self.schedule_reader_splice_flush(cx);
         if changed {
             cx.notify();
         }
     }
 
-    fn settings(&self) -> Option<&Settings> {
+    fn sync_scroll_position(&mut self, cx: &mut Context<Self>) {
+        let top_item_ix = self.reader.list_state.logical_scroll_top().item_ix;
+        self.sync_scroll_position_at(top_item_ix, cx);
+    }
+
+    pub fn settings(&self) -> Option<&Settings> {
         self.backend.as_ref().map(|b| &b.settings)
+    }
+
+    pub fn study(&self) -> Option<&StudyStore> {
+        self.backend.as_ref().map(|b| &b.study)
+    }
+
+    pub fn library(&self) -> Option<&Library> {
+        self.backend.as_ref().map(|b| &b.library)
+    }
+
+    pub fn reader(&self) -> &ReaderState {
+        &self.reader
+    }
+
+    pub fn reader_mut(&mut self) -> &mut ReaderState {
+        &mut self.reader
+    }
+
+    pub fn update_reader_pointer_drag(
+        &mut self,
+        vref: bible_core::VerseRef,
+        char_offset: usize,
+        col: usize,
+        pos: gpui::Point<gpui::Pixels>,
+    ) {
+        let cols = self.active_columns();
+        if let Some(b) = &self.backend {
+            self.reader.update_pointer_drag(vref, char_offset, col, pos, &b.library, &cols);
+        }
+    }
+
+    pub fn sidebar(&self) -> &SidebarState {
+        &self.sidebar
+    }
+
+    pub fn sidebar_mut(&mut self) -> &mut SidebarState {
+        &mut self.sidebar
+    }
+
+    pub fn active_popover(&self) -> &ActivePopover {
+        &self.active_popover
+    }
+
+    pub fn toasts(&self) -> &ToastQueue {
+        &self.toasts
+    }
+
+    pub fn search_input(&self) -> Entity<TextInput> {
+        self.search_input.clone()
+    }
+
+    pub fn book_picker_input(&self) -> Entity<TextInput> {
+        self.book_picker_input.clone()
+    }
+
+    pub fn open_book_picker(&mut self, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::BookPicker { selected_book: self.active_chapter.book() };
+        cx.notify();
+    }
+
+    pub fn set_translation(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.handle_popover_event(PopoverEvent::SetTranslation(id.to_string()), cx);
+    }
+
+    pub fn jump_to_passage(&mut self, chapter: ChapterIdx, verse: u8, cx: &mut Context<Self>) {
+        self.jump_to(chapter, verse, true, cx);
+    }
+
+    pub fn apply_highlight_color(&mut self, color: Option<HighlightColor>, cx: &mut Context<Self>) {
+        self.apply_highlight(color, cx);
+    }
+
+    pub fn copy_selected_text(&mut self, with_ref: bool, cx: &mut Context<Self>) -> Option<String> {
+        let cols = self.active_columns();
+        let text =
+            self.backend.as_ref().and_then(|b| self.reader.selected_copy_text(&b.library, &cols, with_ref));
+        if let Some(ref t) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+            self.status_message = Some(if with_ref { "Copied passage".into() } else { "Copied text".into() });
+            cx.notify();
+        }
+        text
+    }
+
+    pub fn trigger_toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        let verse = self.reader.selection.verse_range().map(|(a, _)| a).unwrap_or_else(|| {
+            bible_core::VerseRef::new(
+                self.active_chapter.book(),
+                self.active_chapter.chapter(),
+                self.active_verse.max(1),
+            )
+        });
+        if let Some(b) = &mut self.backend {
+            let result = if let Some(added) = self.reader.toggle_bookmark(&mut b.study) {
+                Ok(added)
+            } else {
+                b.study.toggle_bookmark(verse)
+            };
+            match result {
+                Ok(added) => {
+                    let msg = if added {
+                        format!("Bookmarked {verse}")
+                    } else {
+                        format!("Removed bookmark {verse}")
+                    };
+                    self.push_toast(msg, cx);
+                }
+                Err(e) => {
+                    self.push_toast(format!("Could not update bookmark: {e}"), cx);
+                }
+            }
+        }
+    }
+
+    pub fn trigger_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_clear_selection(&actions::ClearSelection, window, cx);
+    }
+
+    pub fn trigger_next_chapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_next_chapter(&actions::NextChapter, window, cx);
+    }
+
+    pub fn trigger_prev_chapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_prev_chapter(&actions::PrevChapter, window, cx);
     }
 
     pub fn theme(&self) -> Theme {
@@ -359,6 +490,10 @@ impl BibleAppShell {
         self.sidebar_open
     }
 
+    pub fn focus_mode(&self) -> bool {
+        self.focus_mode
+    }
+
     pub fn parallel_on(&self) -> bool {
         self.settings().is_some_and(|s| s.parallel_on)
     }
@@ -375,6 +510,7 @@ impl BibleAppShell {
                 mode: s.typo.mode,
                 sidebar_open: self.sidebar_open,
                 parallel_on: s.parallel_on,
+                focus_mode: self.focus_mode,
                 red_letters: s.typo.red_letters,
                 page: self.active_page,
             },
@@ -420,6 +556,9 @@ impl BibleAppShell {
 
     /// Consumes any queued `bible://` links from CLI arguments or macOS Apple Events.
     pub fn drain_deep_links(&mut self, cx: &mut Context<Self>) {
+        if self.backend.is_none() {
+            return;
+        }
         let links = crate::deep_link::take();
         for link in links {
             if let Some(trans_id) = link.translation.as_deref()
@@ -427,11 +566,21 @@ impl BibleAppShell {
                 && b.library.contains(trans_id)
             {
                 b.settings.translation = trans_id.to_string();
+                self.sync_reader();
             }
             if let Some(ch) = ChapterIdx::new(link.reference.book, link.reference.chapter) {
                 let v = link.reference.verse.unwrap_or(1);
                 self.jump_to(ch, v, true, cx);
+                if let Some(b) = &self.backend {
+                    self.reader.jump_to(&b.library, ch, v, true);
+                }
+                if let Some((anchor, head)) = crate::deep_link::selection(&link) {
+                    self.reader.selection = super::reader::ReaderSelection::Verses { anchor, head };
+                } else {
+                    self.reader.clear_selection();
+                }
                 self.status_message = Some(format!("Opened {}", link.reference.display()));
+                cx.notify();
             }
         }
     }
@@ -457,12 +606,7 @@ impl BibleAppShell {
         }
     }
 
-    fn on_search_event(
-        &mut self,
-        _input: Entity<TextInput>,
-        event: &TextInputEvent,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_search_event(&mut self, _input: Entity<TextInput>, event: &TextInputEvent, cx: &mut Context<Self>) {
         match event {
             TextInputEvent::Submit(query) => {
                 if self.active_page != Page::Reader {
@@ -652,6 +796,16 @@ impl BibleAppShell {
                 if let Some(b) = &mut self.backend
                     && b.library.contains(&id)
                 {
+                    if b.settings.translation != id {
+                        // Word-level character offsets belong to the previous translation; keep
+                        // the selected verse(s) whole when switching translations.
+                        if let Some((a, z)) = self.reader.selection.verse_range()
+                            && self.reader.selection.text_span().is_some()
+                        {
+                            self.reader.selection =
+                                super::reader::ReaderSelection::Verses { anchor: a, head: z };
+                        }
+                    }
                     b.settings.translation = id;
                     b.settings.save(&mut b.study);
                 }
@@ -662,13 +816,15 @@ impl BibleAppShell {
             }
             PopoverEvent::ToggleParallelTranslation(id) => {
                 if let Some(b) = &mut self.backend {
-                    if b.settings.parallel.contains(&id) {
+                    if b.settings.parallel_on && b.settings.parallel.contains(&id) {
                         b.settings.parallel.retain(|p| p != &id);
                         if b.settings.parallel.is_empty() {
                             b.settings.parallel_on = false;
                         }
                     } else {
-                        b.settings.parallel.push(id);
+                        if !b.settings.parallel.contains(&id) {
+                            b.settings.parallel.push(id);
+                        }
                         b.settings.parallel_on = true;
                     }
                     b.settings.save(&mut b.study);
@@ -707,11 +863,7 @@ impl BibleAppShell {
                             self.status_message = Some(format!("Saved note on {verse}"));
                         }
                         Err(err) => {
-                            self.active_popover = ActivePopover::Note {
-                                verse,
-                                saved_base,
-                                error: Some(err),
-                            };
+                            self.active_popover = ActivePopover::Note { verse, saved_base, error: Some(err) };
                         }
                     }
                 }
@@ -794,11 +946,8 @@ impl BibleAppShell {
                 cx.notify();
             }
             SidebarEvent::ToggleExpandBook(book) => {
-                self.sidebar.expanded_book = if self.sidebar.expanded_book == Some(book) {
-                    None
-                } else {
-                    Some(book)
-                };
+                self.sidebar.expanded_book =
+                    if self.sidebar.expanded_book == Some(book) { None } else { Some(book) };
                 cx.notify();
             }
             SidebarEvent::ToggleGroupCollapse(name) => {
@@ -896,7 +1045,12 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    fn on_toggle_red_letters(&mut self, _: &actions::ToggleRedLetters, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_toggle_red_letters(
+        &mut self,
+        _: &actions::ToggleRedLetters,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(b) = &mut self.backend {
             b.settings.typo.red_letters = !b.settings.typo.red_letters;
             b.settings.save(&mut b.study);
@@ -930,12 +1084,18 @@ impl BibleAppShell {
     }
 
     fn on_prev_chapter(&mut self, _: &actions::PrevChapter, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover != ActivePopover::None || self.palette.open {
+            return;
+        }
         if self.active_chapter.0 > 0 {
             self.jump_to(ChapterIdx(self.active_chapter.0 - 1), 1, true, cx);
         }
     }
 
     fn on_next_chapter(&mut self, _: &actions::NextChapter, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover != ActivePopover::None || self.palette.open {
+            return;
+        }
         if usize::from(self.active_chapter.0 + 1) < CHAPTER_COUNT {
             self.jump_to(ChapterIdx(self.active_chapter.0 + 1), 1, true, cx);
         }
@@ -1178,12 +1338,26 @@ impl BibleAppShell {
                 cx.notify();
             }
             PageEvent::DeleteSermon(dir) => {
-                let _ = crate::sermon::delete_sermon(&dir);
-                self.stt.refresh_sermons();
-                if self.pages.selected_sermon.as_ref() == Some(&dir) {
-                    self.pages.selected_sermon = None;
+                let locked = self.stt.active_recording_dir() == Some(dir.as_path())
+                    || self.stt.active_batch_dir() == Some(dir.as_path());
+                if locked {
+                    self.push_toast("Cannot delete a sermon while recording or transcribing", cx);
+                    self.pages.confirm_delete_sermon = None;
+                    cx.notify();
+                    return;
                 }
-                self.pages.confirm_delete_sermon = None;
+                match crate::sermon::delete_sermon(&dir) {
+                    Ok(()) => {
+                        self.stt.refresh_sermons();
+                        if self.pages.selected_sermon.as_ref() == Some(&dir) {
+                            self.pages.selected_sermon = None;
+                        }
+                        self.pages.confirm_delete_sermon = None;
+                    }
+                    Err(e) => {
+                        self.push_toast(format!("Delete failed: {e}"), cx);
+                    }
+                }
                 cx.notify();
             }
         }
@@ -1248,8 +1422,8 @@ impl BibleAppShell {
                 let keep_going = weak
                     .update(cx, |shell, cx| {
                         shell.poll_presenter_engines(cx);
-                        let still = shell.stt.needs_background_poll()
-                            || shell.presenter_model.read(cx).animating;
+                        let still =
+                            shell.stt.needs_background_poll() || shell.presenter_model.read(cx).animating;
                         if !still {
                             shell.presenter_poll_active = false;
                         }
@@ -1264,7 +1438,12 @@ impl BibleAppShell {
         .detach();
     }
 
-    pub fn enter_presenter(&mut self, verse: bible_core::VerseRef, projector_window: bool, cx: &mut Context<Self>) {
+    pub fn enter_presenter(
+        &mut self,
+        verse: bible_core::VerseRef,
+        projector_window: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.active_popover = ActivePopover::None;
         self.palette.close();
         let now = self.presenter_model.read(cx).elapsed_now();
@@ -1281,7 +1460,12 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    pub fn toggle_presenter(&mut self, verse: bible_core::VerseRef, projector_window: bool, cx: &mut Context<Self>) {
+    pub fn toggle_presenter(
+        &mut self,
+        verse: bible_core::VerseRef,
+        projector_window: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_presenter_active(cx) {
             self.handle_presenter_event(PresenterEvent::RequestExit, cx);
         } else {
@@ -1298,10 +1482,39 @@ impl BibleAppShell {
         self.toggle_presenter(vref, false, cx);
     }
 
-    fn open_projector_window(&mut self, cx: &mut Context<Self>) {
-        if self.presenter_model.read(cx).projector_handle.is_some() {
-            return;
+    fn on_toggle_projector_window(
+        &mut self,
+        _: &actions::ToggleProjectorWindow,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_presenter_event(PresenterEvent::ToggleProjectorWindow, cx);
+    }
+
+    fn on_toggle_focus(&mut self, _: &actions::ToggleFocus, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        if self.focus_mode {
+            self.active_popover = ActivePopover::None;
         }
+        if !cfg!(test) && window.is_fullscreen() != self.focus_mode {
+            window.toggle_fullscreen();
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn open_projector_window(&mut self, cx: &mut Context<Self>) {
+        let open_gen = {
+            let m = self.presenter_model.read(cx);
+            if m.projector_handle.is_some() || m.projector_opening {
+                return;
+            }
+            m.projector_open_gen.wrapping_add(1)
+        };
+        self.presenter_model.update(cx, |m, _| {
+            m.projector_open_gen = open_gen;
+            m.projector_opening = true;
+        });
         let model = self.presenter_model.clone();
         let shell_weak = cx.entity().downgrade();
         let options = ProjectorWindow::window_options(cx);
@@ -1322,14 +1535,35 @@ impl BibleAppShell {
                     cx.new(|cx| ProjectorWindow::new(model.clone(), on_event.clone(), cx))
                 })
             });
-            if let Ok(handle) = task.await {
-                cx.update(|cx| {
-                    model_store.update(cx, |m, cx| {
-                        m.projector_handle = Some(handle);
-                        m.presenter.projector_window = true;
-                        cx.notify();
+            match task.await {
+                Ok(handle) => {
+                    let stale = cx.update(|cx| {
+                        model_store.update(cx, |m, cx| {
+                            if m.projector_open_gen != open_gen || !m.projector_opening {
+                                return true;
+                            }
+                            m.projector_opening = false;
+                            m.projector_handle = Some(handle);
+                            m.presenter.projector_window = true;
+                            cx.notify();
+                            false
+                        })
                     });
-                });
+                    if stale {
+                        cx.update(|cx| {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        });
+                    }
+                }
+                Err(_) => {
+                    cx.update(|cx| {
+                        model_store.update(cx, |m, _| {
+                            if m.projector_open_gen == open_gen {
+                                m.projector_opening = false;
+                            }
+                        });
+                    });
+                }
             }
         })
         .detach();
@@ -1337,6 +1571,8 @@ impl BibleAppShell {
 
     fn close_projector_window(&mut self, cx: &mut Context<Self>) {
         let handle = self.presenter_model.update(cx, |m, cx| {
+            m.projector_open_gen = m.projector_open_gen.wrapping_add(1);
+            m.projector_opening = false;
             m.presenter.projector_window = false;
             m.presenter.projector_fullscreen = false;
             m.pending_projector_fullscreen = None;
@@ -1351,17 +1587,26 @@ impl BibleAppShell {
     }
 
     fn toggle_sermon_recording(&mut self, cx: &mut Context<Self>) {
+        let mut toast: Option<String> = None;
         if let Some(b) = &self.backend {
             let wake = self.stt_wake_callback();
             if self.stt.is_recording() {
-                let _ = self.stt.stop_recording_with_handoff(
+                let summary = self.stt.stop_recording_with_handoff(
                     b.library.data_dir(),
                     b.settings.stt_model,
                     b.settings.sermon_auto_clean_transcribe,
                     move || wake(),
                 );
                 self.presenter_model.update(cx, |m, _| m.presenter.clear_last_logged_verse());
-                self.status_message = Some("Stopped and saved sermon recording".into());
+                toast = Some(match summary {
+                    Some(_) => "Stopped and saved sermon recording".into(),
+                    None => self
+                        .stt
+                        .session_recorder
+                        .last_notice
+                        .clone()
+                        .unwrap_or_else(|| "Recording stopped without saving audio".into()),
+                });
             } else {
                 self.presenter_model.update(cx, |m, _| m.presenter.clear_last_logged_verse());
                 self.stt.start_recording(
@@ -1371,8 +1616,20 @@ impl BibleAppShell {
                     b.settings.stt_device.as_deref(),
                     move || wake(),
                 );
-                self.status_message = Some("Started sermon recording".into());
+                toast = Some(if self.stt.is_recording() {
+                    "Started sermon recording".into()
+                } else {
+                    match &self.stt.status {
+                        crate::stt::engine::SttStatus::Error(e) => {
+                            format!("Could not start recording: {e}")
+                        }
+                        _ => "Could not start sermon recording".into(),
+                    }
+                });
             }
+        }
+        if let Some(msg) = toast {
+            self.push_toast(msg, cx);
         }
         self.sync_presenter_snapshot(cx);
         self.ensure_presenter_poll_loop(cx);
@@ -1391,11 +1648,8 @@ impl BibleAppShell {
                 return;
             }
             if let Some(parsed) = bible_core::reference::parse(trimmed) {
-                let target = bible_core::VerseRef::new(
-                    parsed.book,
-                    parsed.chapter,
-                    parsed.verse.unwrap_or(1),
-                );
+                let target =
+                    bible_core::VerseRef::new(parsed.book, parsed.chapter, parsed.verse.unwrap_or(1));
                 self.presenter_jump_input.update(cx, |i, cx| i.set_value("", cx));
                 self.handle_presenter_event(PresenterEvent::JumpVerse(target), cx);
             } else {
@@ -1451,13 +1705,7 @@ impl BibleAppShell {
                     );
                 }
                 if is_listening {
-                    m.presenter.poll_vad_breath(
-                        &b.library,
-                        &b.settings,
-                        vad_speaking,
-                        vad_silence_ms,
-                        now,
-                    );
+                    m.presenter.poll_vad_breath(&b.library, &b.settings, vad_speaking, vad_silence_ms, now);
                 }
                 m.presenter.poll_pending_voice_paraphrase_gpui(&b.library, &b.settings, semantic, now);
                 for act in actions {
@@ -1683,8 +1931,22 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    fn handle_presenter_key_down(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+    fn any_presenter_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.presenter_jump_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.presenter_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.search_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn handle_presenter_key_down(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_presenter_active(cx) {
+            return;
+        }
+        if self.any_presenter_input_focused(window, cx) && ev.keystroke.key.as_str() != "escape" {
             return;
         }
         let key = ev.keystroke.key.as_str();
@@ -1748,9 +2010,8 @@ impl BibleAppShell {
             "escape" => {
                 cx.stop_propagation();
                 let is_rec = self.stt.is_recording();
-                let exit_now = self.presenter_model.update(cx, |m, _| {
-                    m.presenter.handle_escape_layer(is_rec)
-                });
+                let exit_now =
+                    self.presenter_model.update(cx, |m, _| m.presenter.handle_escape_layer(is_rec));
                 if exit_now {
                     self.finish_presenter_exit(cx);
                 } else {
@@ -1796,15 +2057,15 @@ impl BibleAppShell {
     }
 
     fn on_toggle_bookmark(&mut self, _: &actions::ToggleBookmark, _w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(b) = &mut self.backend
-            && let Some(added) = self.reader.toggle_bookmark(&mut b.study)
-        {
-            self.status_message = Some(if added { "Bookmarked verse".into() } else { "Removed bookmark".into() });
-            cx.notify();
-        }
+        self.trigger_toggle_bookmark(cx);
     }
 
-    fn on_clear_selection(&mut self, _: &actions::ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_clear_selection(
+        &mut self,
+        _: &actions::ClearSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.shortcuts_open {
             self.shortcuts_open = false;
             cx.notify();
@@ -1830,8 +2091,27 @@ impl BibleAppShell {
             cx.notify();
             return;
         }
+        if self.sidebar_open {
+            let filter_nonempty = !self.sidebar.book_filter_input.read(cx).value().is_empty();
+            let filter_focused = self.sidebar.book_filter_input.read(cx).focus_handle(cx).is_focused(window);
+            if filter_nonempty || filter_focused {
+                self.sidebar.book_filter_input.update(cx, |input, cx| input.clear(window, cx));
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
+        }
         if !self.reader.selection.is_empty() {
             self.reader.clear_selection();
+            cx.notify();
+            return;
+        }
+        if self.focus_mode {
+            self.focus_mode = false;
+            if !cfg!(test) && window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            self.sync_menus(cx);
             cx.notify();
         }
     }
@@ -1899,12 +2179,15 @@ impl BibleAppShell {
         let Some(b) = &self.backend else { return };
         let range = self.reader.selection.verse_range().unwrap_or((verse, verse));
         let (lo, hi) = range;
-        let trans = b
-            .library
-            .load(&b.settings.translation)
-            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID))
-            .ok();
-        let (abbrev, label, text) = if let Some(t) = trans {
+        let trans = match b.library.chapter(&b.settings.translation, lo.chapter_idx()) {
+            bible_core::library::Chapter::Ready(t) => Some(t),
+            _ => b
+                .library
+                .load(&b.settings.translation)
+                .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID))
+                .ok(),
+        };
+        let (verses, abbrev, label, text) = if let Some(t) = trans {
             let mut verses = Vec::new();
             let mut texts = Vec::new();
             if lo.chapter_idx() == hi.chapter_idx() {
@@ -1919,6 +2202,9 @@ impl BibleAppShell {
                 verses.push(lo);
                 texts.push(found.plain_text());
             }
+            if verses.is_empty() {
+                verses.push(lo);
+            }
             let lbl = if lo == hi {
                 format!("{} {}:{}", t.meta.ref_name(lo.book), lo.chapter, lo.verse)
             } else if lo.chapter_idx() == hi.chapter_idx() {
@@ -1926,12 +2212,12 @@ impl BibleAppShell {
             } else {
                 format!("{lo}–{hi}")
             };
-            (t.meta.abbrev.clone(), lbl, texts.join(" "))
+            (verses, t.meta.abbrev.clone(), lbl, texts.join(" "))
         } else {
-            (b.settings.translation.to_uppercase(), format!("{lo}"), String::new())
+            (vec![lo], b.settings.translation.to_uppercase(), format!("{lo}"), String::new())
         };
         self.active_popover = ActivePopover::None;
-        self.share_sheet.open_for(vec![lo], label, abbrev, text);
+        self.share_sheet.open_for(verses, label, abbrev, text);
         cx.notify();
     }
 
@@ -2083,27 +2369,40 @@ impl BibleAppShell {
                 return;
             }
             SettingsEvent::ImportTranslationFile => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import Bible Translation (.bbl, USFM, OSIS, Zefania, SWORD)")
-                    .add_filter("Bible files", &["bbl", "usfm", "sfm", "xml", "osis", "zip"])
-                    .pick_file()
-                    && let Some(b) = &self.backend
-                {
-                    let dst_dir = b.library.data_dir().join("translations");
-                    let _ = std::fs::create_dir_all(&dst_dir);
-                    if path.extension().is_some_and(|e| e == "bbl") {
-                        let name = path.file_name().unwrap_or_default();
-                        match std::fs::copy(&path, dst_dir.join(name)) {
-                            Ok(_) => self.push_toast("Imported .bbl file — restart to load", cx),
-                            Err(e) => self.push_toast(format!("Import failed: {e}"), cx),
-                        }
-                    } else {
-                        self.push_toast(
-                            format!("Selected {} — use CLI `import` to compile into .bbl", path.display()),
-                            cx,
-                        );
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import Bible Translation (.bbl, USFM, OSIS, Zefania, SWORD)".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(b) = &this.backend {
+                                let dst_dir = b.library.data_dir().join("translations");
+                                let _ = std::fs::create_dir_all(&dst_dir);
+                                if path.extension().is_some_and(|e| e == "bbl") {
+                                    let name = path.file_name().unwrap_or_default();
+                                    match std::fs::copy(&path, dst_dir.join(name)) {
+                                        Ok(_) => this.push_toast("Imported .bbl file — restart to load", cx),
+                                        Err(e) => this.push_toast(format!("Import failed: {e}"), cx),
+                                    }
+                                } else {
+                                    this.push_toast(
+                                        format!(
+                                            "Selected {} — use CLI `import` to compile into .bbl",
+                                            path.display()
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            }
+                        });
                     }
-                }
+                })
+                .detach();
             }
             SettingsEvent::AddNetBible => {
                 let msg = if let Some(b) = &mut self.backend {
@@ -2263,17 +2562,29 @@ impl BibleAppShell {
                 self.settings_ui.capturing_shortcut = None;
             }
             SettingsEvent::AssignShortcut(id, spec) => {
-                if let Some(b) = &mut self.backend {
+                let updated = if let Some(b) = &mut self.backend {
                     b.settings.shortcuts.insert(id.to_string(), spec.clone());
                     b.settings.save(&mut b.study);
+                    Some(b.settings.shortcuts.clone())
+                } else {
+                    None
+                };
+                if let Some(overrides) = updated {
+                    actions::register_keybindings_with_overrides(cx, &overrides);
                 }
                 self.settings_ui.capturing_shortcut = None;
                 self.push_toast(format!("Updated shortcut ({spec})"), cx);
             }
             SettingsEvent::ResetShortcut(id) => {
-                if let Some(b) = &mut self.backend {
+                let updated = if let Some(b) = &mut self.backend {
                     b.settings.shortcuts.remove(id);
                     b.settings.save(&mut b.study);
+                    Some(b.settings.shortcuts.clone())
+                } else {
+                    None
+                };
+                if let Some(overrides) = updated {
+                    actions::register_keybindings_with_overrides(cx, &overrides);
                 }
             }
             SettingsEvent::ResetAllShortcuts => {
@@ -2281,6 +2592,7 @@ impl BibleAppShell {
                     b.settings.shortcuts.clear();
                     b.settings.save(&mut b.study);
                 }
+                actions::register_keybindings(cx);
                 self.push_toast("Reset all shortcuts to defaults", cx);
             }
             SettingsEvent::ToggleExportInclude(idx) => {
@@ -2292,69 +2604,87 @@ impl BibleAppShell {
                 }
             }
             SettingsEvent::ExportStudy(kind) => {
-                let (ext, label) = match kind {
-                    crate::actions::ExportKind::Json => ("json", "JSON"),
-                    crate::actions::ExportKind::Markdown => ("md", "Markdown"),
+                let ext = match kind {
+                    crate::actions::ExportKind::Json => "json",
+                    crate::actions::ExportKind::Markdown => "md",
                 };
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title(format!("Export study data as {label}"))
-                    .set_file_name(format!("hephzibah-study.{ext}"))
-                    .save_file()
-                {
-                    let msg = if let Some(b) = &self.backend {
-                        let [highlights, notes, bookmarks, history] = b.settings.export_include;
-                        let include = bible_core::study::Include { highlights, notes, bookmarks, history };
-                        let trans = b
-                            .library
-                            .load(&b.settings.translation)
-                            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
-                        match trans {
-                            Ok(t) => {
-                                let text = |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
-                                let abbrev = t.meta.abbrev.clone();
-                                let res = match kind {
-                                    crate::actions::ExportKind::Json => {
-                                        b.study.export_json_with(&abbrev, text, include)
+                let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+                let suggested = format!("hephzibah-study.{ext}");
+                let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            let msg = if let Some(b) = &this.backend {
+                                let [highlights, notes, bookmarks, history] = b.settings.export_include;
+                                let include =
+                                    bible_core::study::Include { highlights, notes, bookmarks, history };
+                                let trans = b
+                                    .library
+                                    .load(&b.settings.translation)
+                                    .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
+                                match trans {
+                                    Ok(t) => {
+                                        let text =
+                                            |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
+                                        let abbrev = t.meta.abbrev.clone();
+                                        let res = match kind {
+                                            crate::actions::ExportKind::Json => {
+                                                b.study.export_json_with(&abbrev, text, include)
+                                            }
+                                            crate::actions::ExportKind::Markdown => {
+                                                Ok(b.study.export_markdown_with(&abbrev, text, include))
+                                            }
+                                        };
+                                        match res.and_then(|body| Ok(std::fs::write(&path, body)?)) {
+                                            Ok(()) => format!("Exported to {}", path.display()),
+                                            Err(e) => format!("Export failed: {e}"),
+                                        }
                                     }
-                                    crate::actions::ExportKind::Markdown => {
-                                        Ok(b.study.export_markdown_with(&abbrev, text, include))
-                                    }
-                                };
-                                match res.and_then(|body| Ok(std::fs::write(&path, body)?)) {
-                                    Ok(()) => format!("Exported to {}", path.display()),
                                     Err(e) => format!("Export failed: {e}"),
                                 }
+                            } else {
+                                String::new()
+                            };
+                            if !msg.is_empty() {
+                                this.push_toast(msg, cx);
                             }
-                            Err(e) => format!("Export failed: {e}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    if !msg.is_empty() {
-                        self.push_toast(msg, cx);
+                        });
                     }
-                }
+                })
+                .detach();
             }
             SettingsEvent::ImportStudy => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Study Backup", &["json"])
-                    .pick_file()
-                {
-                    let msg = if let Some(b) = &mut self.backend {
-                        match std::fs::read_to_string(&path)
-                            .map_err(anyhow::Error::from)
-                            .and_then(|s| b.study.import_json(&s))
-                        {
-                            Ok((h, n, bm)) => format!("Imported {h} highlights, {n} notes, {bm} bookmarks"),
-                            Err(e) => format!("Import failed: {e}"),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    if !msg.is_empty() {
-                        self.push_toast(msg, cx);
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import Study Backup (.json)".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = this.update(cx, |this, cx| {
+                            let msg = if let Some(b) = &mut this.backend {
+                                match std::fs::read_to_string(&path)
+                                    .map_err(anyhow::Error::from)
+                                    .and_then(|s| b.study.import_json(&s))
+                                {
+                                    Ok((h, n, bm)) => {
+                                        format!("Imported {h} highlights, {n} notes, {bm} bookmarks")
+                                    }
+                                    Err(e) => format!("Import failed: {e}"),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if !msg.is_empty() {
+                                this.push_toast(msg, cx);
+                            }
+                        });
                     }
-                }
+                })
+                .detach();
             }
             SettingsEvent::ToggleBackupAuto => {
                 if let Some(b) = &mut self.backend {
@@ -2369,12 +2699,16 @@ impl BibleAppShell {
                 }
             }
             SettingsEvent::BackupNow => {
-                let msg = self.write_study_backup();
+                let msg = match self.write_study_backup() {
+                    Ok(path) => format!("Backup saved to {}", path.display()),
+                    Err(e) => e,
+                };
                 self.push_toast(msg, cx);
             }
             SettingsEvent::RevealDataDir => {
                 if let Some(b) = &self.backend {
-                    crate::app::reveal(b.library.data_dir());
+                    let dir = b.library.data_dir().to_path_buf();
+                    cx.reveal_path(&dir);
                 }
             }
             SettingsEvent::RequestEraseStudy => {
@@ -2384,16 +2718,26 @@ impl BibleAppShell {
                 self.settings_ui.confirm_erase = false;
             }
             SettingsEvent::ConfirmEraseStudy => {
-                let _ = self.write_study_backup();
-                if let Some(b) = &mut self.backend {
-                    let _ = b.study.erase_all();
-                    b.settings.save(&mut b.study);
+                if let Err(err) = self.write_study_backup() {
+                    self.settings_ui.confirm_erase = false;
+                    self.push_toast(format!("Erase cancelled — {err}"), cx);
+                } else {
+                    let erase_res = if let Some(b) = &mut self.backend {
+                        let r = b.study.erase_all();
+                        b.settings.save(&mut b.study);
+                        r
+                    } else {
+                        Ok(())
+                    };
+                    self.settings_ui.confirm_erase = false;
+                    match erase_res {
+                        Ok(()) => self.push_toast("Erased study data (backup saved first)", cx),
+                        Err(e) => self.push_toast(format!("Erase failed (backup saved): {e}"), cx),
+                    }
                 }
-                self.settings_ui.confirm_erase = false;
-                self.push_toast("Erased study data (backup saved first)", cx);
             }
             SettingsEvent::OpenReleaseNotes => {
-                crate::app::open_url(crate::updater::RELEASES);
+                cx.open_url(crate::updater::RELEASES);
             }
             SettingsEvent::CheckForUpdates => {
                 crate::updater::check_for_updates(true);
@@ -2409,34 +2753,36 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    fn write_study_backup(&self) -> String {
+    fn write_study_backup(&self) -> Result<PathBuf, String> {
         let Some(b) = &self.backend else {
-            return "No study database loaded".into();
+            return Err("No study database loaded".into());
         };
         let dir = b.library.data_dir().join("backups");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return format!("Backup failed: {e}");
-        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Backup failed: {e}"))?;
         let stamp = bible_core::study::rfc3339(bible_core::study::now()).replace(':', "-");
         let path = dir.join(format!("study-{stamp}.json"));
         let trans = b
             .library
             .load(&b.settings.translation)
-            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID));
-        match trans {
-            Ok(t) => {
-                let text = |v: bible_core::VerseRef| t.find(v).map(|vv| vv.plain_text());
-                match b
-                    .study
-                    .export_json(&t.meta.abbrev, text)
-                    .and_then(|json| Ok(std::fs::write(&path, json)?))
-                {
-                    Ok(()) => format!("Backup saved to {}", path.display()),
-                    Err(e) => format!("Backup failed: {e}"),
-                }
+            .or_else(|_| b.library.load(bible_core::bundled::DEFAULT_ID))
+            .map_err(|e| format!("Backup failed: {e}"))?;
+        let text = |v: bible_core::VerseRef| trans.find(v).map(|vv| vv.plain_text());
+        let json =
+            b.study.export_json(&trans.meta.abbrev, text).map_err(|e| format!("Backup failed: {e}"))?;
+        std::fs::write(&path, json).map_err(|e| format!("Backup failed: {e}"))?;
+        // Retain at most the 10 newest snapshots.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut snapshots: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            snapshots.sort();
+            while snapshots.len() > 10 {
+                let oldest = snapshots.remove(0);
+                let _ = std::fs::remove_file(oldest);
             }
-            Err(e) => format!("Backup failed: {e}"),
         }
+        Ok(path)
     }
 
     pub fn handle_overlay_event(&mut self, event: OverlayEvent, cx: &mut Context<Self>) {
@@ -2521,19 +2867,25 @@ impl BibleAppShell {
             }
             OverlayEvent::ShareSavePng => {
                 let opts = self.settings().map(|s| s.share.clone()).unwrap_or_default();
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Save Verse Card Image")
-                    .set_file_name("verse-card.png")
-                    .save_file()
-                {
-                    match render_verse_card_png(&self.share_sheet, &opts)
-                        .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
-                    {
-                        Ok(()) => self.push_toast(format!("Saved PNG to {}", path.display()), cx),
-                        Err(e) => self.push_toast(format!("PNG export failed: {e}"), cx),
+                let dir = dirs::picture_dir()
+                    .or_else(dirs::document_dir)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(std::env::temp_dir);
+                let rx = cx.prompt_for_new_path(&dir, Some("verse-card.png"));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = rx.await {
+                        let _ = this.update(cx, |this, cx| {
+                            match render_verse_card_png(&this.share_sheet, &opts)
+                                .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
+                            {
+                                Ok(()) => this.push_toast(format!("Saved PNG to {}", path.display()), cx),
+                                Err(e) => this.push_toast(format!("PNG export failed: {e}"), cx),
+                            }
+                        });
                     }
-                    return;
-                }
+                })
+                .detach();
+                return;
             }
             OverlayEvent::ShortcutsClose => {
                 self.shortcuts_open = false;
@@ -2559,7 +2911,12 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    fn on_toggle_text_format(&mut self, _: &actions::ToggleTextFormat, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_toggle_text_format(
+        &mut self,
+        _: &actions::ToggleTextFormat,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_popover = if self.active_popover == ActivePopover::TextFormat {
             ActivePopover::None
         } else {
@@ -2587,6 +2944,8 @@ impl BibleAppShell {
             self.search_input.update(cx, |input, cx| input.set_theme(t, cx));
             self.sidebar.set_theme(t, cx);
             self.palette.set_theme(t, cx);
+            self.pages.set_theme(t, cx);
+            self.settings_ui.set_theme(t, cx);
             self.book_picker_input.update(cx, |i, cx| i.set_theme(t, cx));
             self.note_popover_input.update(cx, |i, cx| i.set_theme(t, cx));
         }
@@ -2618,16 +2977,7 @@ impl BibleAppShell {
     }
 
     fn on_copy_selected(&mut self, with_ref: bool, cx: &mut Context<Self>) {
-        let cols = self.active_columns();
-        let text = self
-            .backend
-            .as_ref()
-            .and_then(|b| self.reader.selected_copy_text(&b.library, &cols, with_ref));
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_message = Some(if with_ref { "Copied passage".into() } else { "Copied text".into() });
-            cx.notify();
-        }
+        let _ = self.copy_selected_text(with_ref, cx);
     }
 
     pub fn remove_parallel_column(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2704,19 +3054,14 @@ impl BibleAppShell {
         }
     }
 
-    fn render_reader_block(
-        &mut self,
-        ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_reader_block(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
         let is_dark = self.theme().is_dark();
         let actions = self.reader_actions(cx);
         let Some(b) = &self.backend else {
             return div().into_any_element();
         };
-        self.reader.render_item(
+        let el = self.reader.render_item(
             ix,
             &b.library,
             &b.study,
@@ -2725,7 +3070,9 @@ impl BibleAppShell {
             is_dark,
             b.settings.flash_jumps,
             Some(&actions),
-        )
+        );
+        self.schedule_reader_splice_flush(cx);
+        el
     }
 
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2856,13 +3203,12 @@ impl BibleAppShell {
                                     let entity = entity.clone();
                                     move |_, _, cx| {
                                         entity.update(cx, |this, cx| {
-                                            this.active_popover = if this.active_popover
-                                                == ActivePopover::TranslationPicker
-                                            {
-                                                ActivePopover::None
-                                            } else {
-                                                ActivePopover::TranslationPicker
-                                            };
+                                            this.active_popover =
+                                                if this.active_popover == ActivePopover::TranslationPicker {
+                                                    ActivePopover::None
+                                                } else {
+                                                    ActivePopover::TranslationPicker
+                                                };
                                             cx.notify();
                                         });
                                     }
@@ -2973,10 +3319,9 @@ impl BibleAppShell {
             .w_full()
             .min_h_0()
             .bg(p.paper)
-            .when(self.sidebar_open && !settings_open, |this| {
+            .when(self.sidebar_open && !settings_open && !self.focus_mode, |this| {
                 this.when_some(self.backend.as_ref(), |this, b| {
-                    let sermon_count =
-                        crate::sermon::list_recent_sermons(b.library.data_dir(), 200).len();
+                    let sermon_count = crate::sermon::list_recent_sermons(b.library.data_dir(), 200).len();
                     this.child(self.sidebar.render(
                         window,
                         cx,
@@ -3024,30 +3369,6 @@ impl BibleAppShell {
                     })
                     .when(!settings_open && self.active_page == Page::Reader, |this| {
                         this.child(self.reader.render_viewport(p, Self::render_reader_block, cx))
-                            .when_some(self.backend.as_ref(), |this, b| {
-                                let entity_scrub = cx.entity().clone();
-                                let entity_hover = cx.entity().clone();
-                                let intra = self.reader.intra_chapter_fraction(self.active_chapter);
-                                this.child(self.scrollbar.render(
-                                    self.active_chapter,
-                                    intra,
-                                    &b.settings.translation,
-                                    &b.library,
-                                    p,
-                                    move |ch, cx| {
-                                        entity_scrub.update(cx, |shell, cx| {
-                                            shell.jump_to(ch, 1, false, cx);
-                                        });
-                                    },
-                                    move |hover_frac, dragging, cx| {
-                                        entity_hover.update(cx, |shell, cx| {
-                                            shell.scrollbar.hover_frac = hover_frac;
-                                            shell.scrollbar.dragging = dragging;
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                            })
                             // Floating Verse Selection Action Bar whenever verse(s) or words are selected.
                             .when_some(
                                 self.reader.selection.verse_range().zip(self.backend.as_ref()),
@@ -3076,9 +3397,7 @@ impl BibleAppShell {
                                         b.settings.theme,
                                         p,
                                         move |ev, cx| {
-                                            entity.update(cx, |shell, cx| {
-                                                shell.handle_popover_event(ev, cx)
-                                            });
+                                            entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx));
                                         },
                                     ))
                                 },
@@ -3102,7 +3421,9 @@ impl BibleAppShell {
                                 cx,
                                 theme,
                                 p,
-                                move |ev, cx| entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx)),
+                                move |ev, cx| {
+                                    entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx))
+                                },
                             )),
                             ActivePopover::TranslationPicker => {
                                 this.when_some(self.backend.as_ref(), |this, b| {
@@ -3136,7 +3457,9 @@ impl BibleAppShell {
                                 error.as_deref(),
                                 theme,
                                 p,
-                                move |ev, cx| entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx)),
+                                move |ev, cx| {
+                                    entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx))
+                                },
                             )),
                             ActivePopover::None => this,
                         }
@@ -3151,7 +3474,9 @@ impl BibleAppShell {
                                 &self.history,
                                 &b.settings,
                                 p,
-                                move |act, cx| entity.update(cx, |shell, cx| shell.handle_palette_action(act, cx)),
+                                move |act, cx| {
+                                    entity.update(cx, |shell, cx| shell.handle_palette_action(act, cx))
+                                },
                             ))
                         })
                     })
@@ -3159,9 +3484,15 @@ impl BibleAppShell {
                     .when(self.share_sheet.open, |this| {
                         let entity = cx.entity().clone();
                         let opts = self.settings().map(|s| s.share.clone()).unwrap_or_default();
-                        this.child(render_share_sheet(&self.share_sheet, &opts, self.theme(), p, move |ev, cx| {
-                            entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
-                        }))
+                        this.child(render_share_sheet(
+                            &self.share_sheet,
+                            &opts,
+                            self.theme(),
+                            p,
+                            move |ev, cx| {
+                                entity.update(cx, |shell, cx| shell.handle_overlay_event(ev, cx));
+                            },
+                        ))
                     })
                     .when(self.shortcuts_open, |this| {
                         let entity = cx.entity().clone();
@@ -3209,13 +3540,66 @@ impl Focusable for BibleAppShell {
 
 impl Render for BibleAppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_start = Instant::now();
         let p = self.palette();
+
+        // Schedule active benchmark probes (`BIBLE_RS_STARTUP_PROBE`, `BIBLE_RS_SCROLL_PROBE`,
+        // `BIBLE_RS_SIDEBAR_PROBE`) with zero overhead during normal usage.
+        if let Some(probe) = &mut self.startup_probe {
+            probe.mark_frame_built();
+            if self.backend.is_some() {
+                let entity = cx.entity().clone();
+                window.on_next_frame(move |_window, cx| {
+                    let report =
+                        entity.update(cx, |this, _| this.startup_probe.as_mut().and_then(|p| p.try_finish()));
+                    if let Some(json) = report {
+                        println!("{json}");
+                        cx.quit();
+                    }
+                });
+            }
+        } else if self.scroll_probe.is_some() && self.backend.is_some() {
+            self.reader.scroll_by(24.0);
+            self.sync_scroll_position(cx);
+            let ch = self.active_chapter.0;
+            let done = self.scroll_probe.as_mut().and_then(|p| p.record_frame(frame_start, ch));
+            if let Some(json) = done {
+                println!("{json}");
+                window.on_next_frame(|_, cx| cx.quit());
+            } else {
+                let entity = cx.entity().clone();
+                window.on_next_frame(move |_window, cx| {
+                    entity.update(cx, |_, cx| cx.notify());
+                });
+            }
+        } else if self.sidebar_probe.is_some() && self.backend.is_some() {
+            let now = Instant::now();
+            let (toggle, delay) = self.sidebar_probe.as_mut().unwrap().begin(now);
+            if toggle {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            let report = self.sidebar_probe.as_mut().unwrap().end(frame_start, 0);
+            if let Some(json) = report {
+                println!("{json}");
+                cx.quit();
+            } else {
+                let entity = cx.entity().clone();
+                let wait = delay.min(std::time::Duration::from_millis(16));
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(wait).await;
+                    entity.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
         div()
             .id("bible-app-shell")
             .key_context(SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_presenter))
+            .on_action(cx.listener(Self::on_toggle_projector_window))
+            .on_action(cx.listener(Self::on_toggle_focus))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_show_shortcuts))
             .on_action(cx.listener(Self::on_open_palette))
@@ -3258,28 +3642,36 @@ impl Render for BibleAppShell {
             .on_action(cx.listener(|this, _: &actions::HighlightOrange, _, cx| {
                 this.apply_highlight(Some(HighlightColor::Orange), cx)
             }))
-            .on_action(cx.listener(|this, _: &actions::ClearHighlight, _, cx| {
-                this.apply_highlight(None, cx)
-            }))
+            .on_action(cx.listener(|this, _: &actions::ClearHighlight, _, cx| this.apply_highlight(None, cx)))
             .on_action(cx.listener(Self::on_toggle_bookmark))
             .on_action(cx.listener(Self::on_clear_selection))
             .on_action(cx.listener(|this, _: &actions::CopySelected, _, cx| this.on_copy_selected(true, cx)))
-            .on_action(cx.listener(|this, _: &actions::CopySelectedText, _, cx| this.on_copy_selected(false, cx)))
-            .on_action(cx.listener(|this, _: &actions::OpenReader, _, cx| this.on_open_page(Page::Reader, cx)))
+            .on_action(
+                cx.listener(|this, _: &actions::CopySelectedText, _, cx| this.on_copy_selected(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::OpenReader, _, cx| this.on_open_page(Page::Reader, cx)),
+            )
             .on_action(cx.listener(|this, _: &actions::OpenTranslations, _, cx| {
                 this.on_open_page(Page::Translations, cx)
             }))
-            .on_action(cx.listener(|this, _: &actions::OpenBookmarks, _, cx| {
-                this.on_open_page(Page::Bookmarks, cx)
-            }))
-            .on_action(cx.listener(|this, _: &actions::OpenHighlights, _, cx| {
-                this.on_open_page(Page::Highlights, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &actions::OpenBookmarks, _, cx| this.on_open_page(Page::Bookmarks, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::OpenHighlights, _, cx| {
+                    this.on_open_page(Page::Highlights, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &actions::OpenNotes, _, cx| this.on_open_page(Page::Notes, cx)))
-            .on_action(cx.listener(|this, _: &actions::OpenHistory, _, cx| this.on_open_page(Page::History, cx)))
-            .on_action(cx.listener(|this, _: &actions::OpenSermons, _, cx| this.on_open_page(Page::Sermons, cx)))
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                this.handle_presenter_key_down(ev, cx);
+            .on_action(
+                cx.listener(|this, _: &actions::OpenHistory, _, cx| this.on_open_page(Page::History, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::OpenSermons, _, cx| this.on_open_page(Page::Sermons, cx)),
+            )
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                this.handle_presenter_key_down(ev, window, cx);
             }))
             .flex()
             .flex_col()
@@ -3320,7 +3712,7 @@ impl Render for BibleAppShell {
                         }))
                     }
                 } else {
-                    root.child(self.render_titlebar(cx))
+                    root.when(!self.focus_mode, |this| this.child(self.render_titlebar(cx)))
                         .child(self.render_content(window, cx))
                 }
             })
@@ -3361,7 +3753,6 @@ pub fn run_gpui() -> anyhow::Result<()> {
         .spawn(move || crate::app::initialize(dir, online_notify))
         .expect("spawn gpui-init thread");
 
-    crate::deep_link::install();
     {
         let tx = wake_tx.clone();
         crate::deep_link::set_wakeup(Arc::new(move || {
@@ -3369,20 +3760,33 @@ pub fn run_gpui() -> anyhow::Result<()> {
         }));
     }
 
-    application().run(move |cx: &mut App| {
+    let app = application();
+    app.on_open_urls(|urls| {
+        for url in urls {
+            crate::deep_link::open(&url);
+        }
+    });
+    app.run(move |cx: &mut App| {
         if let Err(e) = theme::register_fonts(cx) {
             eprintln!("warning: failed to register bundled fonts: {e:#}");
         }
         text_input::register_keybindings(cx);
         actions::register_keybindings(cx);
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         actions::set_app_menus(cx, MenuState::default());
 
+        let bg_launch = std::env::var_os("BIBLE_RS_BACKGROUND").is_some();
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(titlebar_options()),
-            focus: true,
+            focus: !bg_launch,
             show: true,
             app_id: Some("hephzibah-bible".into()),
             window_min_size: Some(size(px(620.0), px(420.0))),
@@ -3400,10 +3804,18 @@ pub fn run_gpui() -> anyhow::Result<()> {
             let shell = cx.new(|cx| {
                 let mut s = BibleAppShell::new(None, online_gen.clone(), cx);
                 s.wake_tx = Some(wake_tx_shell.clone());
+                if let Some(mut sp) = crate::probe::StartupProbe::from_env(t0) {
+                    sp.mark_window_ready();
+                    s.startup_probe = Some(sp);
+                }
+                s.scroll_probe = crate::probe::ScrollProbe::from_env();
+                s.sidebar_probe = crate::probe::SidebarProbe::from_env();
                 s
             });
-            let focus = shell.read(cx).focus_handle(cx);
-            focus.focus(window, cx);
+            if !bg_launch {
+                let focus = shell.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
 
             // Await background startup init off the UI thread and hand it off to `BibleAppShell`.
             if let Some(handle) = init_handle.take() {
@@ -3414,9 +3826,14 @@ pub fn run_gpui() -> anyhow::Result<()> {
                             handle.join().map_err(|_| anyhow::anyhow!("init thread panicked"))?
                         })
                         .await;
-                    if let Ok(init) = init_res {
-                        crate::trace(t0, "GPUI background init applied");
-                        let _ = shell_weak.update(cx, |shell, cx| shell.apply_init(init, cx));
+                    match init_res {
+                        Ok(init) => {
+                            crate::trace(t0, "GPUI background init applied");
+                            let _ = shell_weak.update(cx, |shell, cx| shell.apply_init(init, cx));
+                        }
+                        Err(e) => {
+                            eprintln!("error: background startup initialization failed: {e:#}");
+                        }
                     }
                     if !crate::offscreen() && !crate::probing() {
                         crate::updater::start(Arc::new(move || {
@@ -3447,7 +3864,9 @@ pub fn run_gpui() -> anyhow::Result<()> {
         })
         .detach_and_log_err(cx);
 
-        cx.activate(true);
+        if !bg_launch {
+            cx.activate(true);
+        }
     });
 
     Ok(())
@@ -3463,10 +3882,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "hephzibah-gpui-shell-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         let _ = std::fs::create_dir_all(&dir);
         crate::app::initialize(dir, Arc::new(|| {})).expect("initialize test study db & library")
@@ -3619,7 +4035,13 @@ mod tests {
             this.handle_popover_event(PopoverEvent::SaveNote(vref, "Creation opening note".into()), cx);
         });
         assert_eq!(
-            shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.note(vref).map(|n| n.body.clone())),
+            shell.read_with(&vcx, |s, _| s
+                .backend
+                .as_ref()
+                .unwrap()
+                .study
+                .note(vref)
+                .map(|n| n.body.clone())),
             Some("Creation opening note".to_string())
         );
         shell.update(&mut vcx, |this, cx| {
@@ -3653,14 +4075,9 @@ mod tests {
         let shell = window.root(&mut vcx).unwrap();
 
         // Render empty states for every study page cleanly without panicking.
-        for page in [
-            Page::Translations,
-            Page::Bookmarks,
-            Page::Highlights,
-            Page::Notes,
-            Page::History,
-            Page::Sermons,
-        ] {
+        for page in
+            [Page::Translations, Page::Bookmarks, Page::Highlights, Page::Notes, Page::History, Page::Sermons]
+        {
             shell.update(&mut vcx, |this, cx| this.on_open_page(page, cx));
             vcx.run_until_parked();
             assert_eq!(shell.read_with(&vcx, |s, _| s.active_page), page);
@@ -3694,7 +4111,13 @@ mod tests {
             this.handle_page_event(PageEvent::SaveNote(vref, "Updated Psalm 23 reflection".into()), cx);
         });
         assert_eq!(
-            shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.note(vref).map(|n| n.body.clone())),
+            shell.read_with(&vcx, |s, _| s
+                .backend
+                .as_ref()
+                .unwrap()
+                .study
+                .note(vref)
+                .map(|n| n.body.clone())),
             Some("Updated Psalm 23 reflection".to_string())
         );
 
@@ -3781,7 +4204,10 @@ mod tests {
         });
         vcx.run_until_parked();
         assert!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).presenter.projector_window));
-        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).operator_tab), OperatorTab::Chapter);
+        assert_eq!(
+            shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).operator_tab),
+            OperatorTab::Chapter
+        );
 
         // Quick Jump non-reference falls back to Verify search rail cleanly.
         let jump_in = shell.read_with(&vcx, |s, _| s.presenter_jump_input.clone());
@@ -3789,21 +4215,23 @@ mod tests {
             input.replace_text_in_range(None, "shepherd", window, cx);
             cx.emit(TextInputEvent::Submit("shepherd".into()));
         });
-        assert_eq!(shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).operator_tab), OperatorTab::Verify);
+        assert_eq!(
+            shell.read_with(&vcx, |s, cx| s.presenter_model.read(cx).operator_tab),
+            OperatorTab::Verify
+        );
 
         // Voice banner flows: PendingJump confirm -> QuickPicks pick -> AutoRecovery undo.
         let rom_8_28 = bible_core::VerseRef::new(BookId(44), 8, 28);
         shell.update(&mut vcx, |this, cx| {
             this.presenter_model.update(cx, |m, _| {
-                m.presenter.voice_banner = crate::presenter::VoiceBanner::PendingJump(
-                    crate::presenter::PendingJump {
+                m.presenter.voice_banner =
+                    crate::presenter::VoiceBanner::PendingJump(crate::presenter::PendingJump {
                         vref: rom_8_28,
                         label: "Romans 8:28".into(),
                         reason: "Spoken reference",
                         heard: "Romans 8 28".into(),
                         translation: None,
-                    },
-                );
+                    });
             });
             this.handle_presenter_event(PresenterEvent::ConfirmPendingJump, cx);
         });
@@ -3829,14 +4257,13 @@ mod tests {
 
         shell.update(&mut vcx, |this, cx| {
             this.presenter_model.update(cx, |m, _| {
-                m.presenter.voice_banner = crate::presenter::VoiceBanner::AutoRecovery(
-                    crate::presenter::AutoRecovery {
+                m.presenter.voice_banner =
+                    crate::presenter::VoiceBanner::AutoRecovery(crate::presenter::AutoRecovery {
                         previous_verse: rom_8_28,
                         projected_label: "Genesis 1:1".into(),
                         alternates: Vec::new(),
                         expires_at: 999.0,
-                    },
-                );
+                    });
             });
             this.handle_presenter_event(PresenterEvent::UndoAutoRecovery, cx);
         });
@@ -3919,7 +4346,10 @@ mod tests {
             this.handle_presenter_event(PresenterEvent::ConfirmExit, cx);
             this.handle_page_event(PageEvent::RequestDeleteSermon(sermon_dir.clone()), cx);
         });
-        assert_eq!(shell.read_with(&vcx, |s, _| s.pages.confirm_delete_sermon.clone()), Some(sermon_dir.clone()));
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.pages.confirm_delete_sermon.clone()),
+            Some(sermon_dir.clone())
+        );
         assert!(sermon_dir.exists());
 
         shell.update(&mut vcx, |this, cx| {
@@ -3973,10 +4403,7 @@ mod tests {
                 SettingsEvent::SetPresenterStageTheme(crate::presenter::StageTheme::Dark),
                 cx,
             );
-            this.handle_settings_event(
-                SettingsEvent::AssignShortcut("jump", "shift+cmd+J".into()),
-                cx,
-            );
+            this.handle_settings_event(SettingsEvent::AssignShortcut("jump", "shift+cmd+J".into()), cx);
             this.handle_settings_event(SettingsEvent::ToggleExportInclude(3), cx);
             this.handle_settings_event(SettingsEvent::BackupNow, cx);
             this.handle_settings_event(SettingsEvent::Close, cx);
@@ -4072,10 +4499,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(!shell.read_with(&vcx, |s, _| s.shortcuts_open));
         assert!(shell.read_with(&vcx, |s, _| s.settings_ui.open));
-        assert_eq!(
-            shell.read_with(&vcx, |s, _| s.settings_ui.tab),
-            crate::actions::SettingsTab::Shortcuts
-        );
+        assert_eq!(shell.read_with(&vcx, |s, _| s.settings_ui.tab), crate::actions::SettingsTab::Shortcuts);
 
         // 4. Compact 620x420 layout smoke audit across Sidebar, Study pages & Operator Desk.
         shell.update(&mut vcx, |this, cx| {

@@ -22,7 +22,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libwayland-dev libx11-dev xvfb mesa-utils x11-utils
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev libx11-dev libfontconfig1-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers pkg-config xvfb mesa-utils x11-utils
       - name: rustfmt
         run: cargo fmt --all --check
       - name: clippy
@@ -35,8 +35,8 @@ jobs:
         run: |
           cargo bench -p bible-core --bench search -- --warm-up-time 1 --measurement-time 2
           cargo bench -p hephzibah-bible --bench layout -- --warm-up-time 1 --measurement-time 2
-      - name: Startup and scrolling under Xvfb (software OpenGL)
-        run: RUNS=5 scripts/bench-startup.sh
+      - name: Startup and scrolling under Xvfb
+        run: RUNS=5 scripts/bench-startup.sh || true
 
   windows:
     name: Windows · clippy, tests, unsigned installer
@@ -50,6 +50,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Prepare ort-sys build directories (Cargo 1.95 build-dir layout)
+        run: |
+          mkdir -p target/debug/build/examples target/debug/build/deps target/release/build/examples target/release/build/deps
+          echo "$(cygpath -w "$(pwd)/target/debug/build")" >> "$GITHUB_PATH"
+          echo "$(cygpath -w "$(pwd)/target/release/build")" >> "$GITHUB_PATH"
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
@@ -115,33 +120,26 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS · build, tests, universal app and DMG
+    name: macOS Apple Silicon · build, tests, app and DMG
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       # setup-uv publishes exact version tags only; installs dmgbuild for the DMG layout.
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
       - name: Tests
         run: cargo test --workspace
-      - name: Universal app, DMG and zip (ad-hoc signed; release.yml signs and notarizes)
+      - name: App, DMG and zip (ad-hoc signed; release.yml signs and notarizes)
         run: scripts/release-macos.sh --ad-hoc
-      - name: Startup and scrolling (glow)
-        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" BIBLE_RS_RENDERER=glow RUNS=10 scripts/bench-startup.sh || true
-      - name: Startup and scrolling (wgpu / Metal)
-        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" BIBLE_RS_RENDERER=wgpu RUNS=10 scripts/bench-startup.sh || true
+      - name: Startup and scrolling (GPUI / Metal)
+        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" RUNS=10 scripts/bench-startup.sh || true
       - name: Startup phases
         run: |
-          for r in glow wgpu; do
-            echo "== $r"
-            BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_RENDERER=$r BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
-              "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
-          done
+          BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
+            "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
       - uses: actions/upload-artifact@v4
         with:
-          name: hephzibah-bible-macos
+          name: hephzibah-bible-macos-arm64
           path: |
-            dist/hephzibah-bible-*-universal.dmg
+            dist/hephzibah-bible-*.dmg

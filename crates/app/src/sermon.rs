@@ -540,11 +540,11 @@ impl SermonRecorder {
     }
 
     fn append_event(&mut self, ev: SermonEvent) {
-        if let Some(f) = self.events_file.as_mut() {
-            if let Ok(line) = serde_json::to_string(&ev) {
-                let _ = writeln!(f, "{line}");
-                let _ = f.flush();
-            }
+        if let Some(f) = self.events_file.as_mut()
+            && let Ok(line) = serde_json::to_string(&ev)
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
         }
         self.events.push(ev);
     }
@@ -1481,7 +1481,9 @@ mod tests {
             .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.4)
             .collect();
         let soft_breath: Vec<f32> = (0..(VAD_FRAME_SAMPLES * 5))
-            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.011)
+            .map(|i| {
+                (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.011
+            })
             .collect();
         let loud_3s: Vec<f32> = (0..(TARGET_SAMPLE_RATE as usize * 3))
             .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.4)
