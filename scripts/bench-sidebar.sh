@@ -63,10 +63,10 @@ run() {
   printf '{"translation":"kjv",%s}' "$fields" >"$home/settings.json"
   sqlite3 "$home/study.sqlite" \
     "INSERT OR REPLACE INTO settings(key, value) VALUES('app', CAST(readfile('$home/settings.json') AS TEXT));"
-  probe "$home" "size:$size;$demo" "$WORK/out" "$WORK/err"
-  printf '%-18s %s\n' "$name" "$(tail -1 "$WORK/out")"
+  probe "$home" "size:$size;$demo" "$home/out" "$home/err"
+  printf '%-18s %s\n' "$name" "$(tail -1 "$home/out")"
   if [[ -n "${TRACE:-}" ]]; then
-    grep '^toggle' "$WORK/err" >"$name.trace" || true
+    grep '^toggle' "$home/err" >"$name.trace" || true
   fi
 }
 
