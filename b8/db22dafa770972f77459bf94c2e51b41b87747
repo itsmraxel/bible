@@ -1,0 +1,22 @@
+crates/app/src/gpui_ui/actions.rs
+  h_f2e9db15305491 34,37-40,110-120,177
+crates/app/src/gpui_ui/reader/format_popover.rs
+  h_f2e9db15305491 1-343
+crates/app/src/gpui_ui/reader/mod.rs
+  h_f2e9db15305491 10-11,109-114,118-122,229-243
+crates/app/src/gpui_ui/reader/scrollbar.rs
+  h_f2e9db15305491 1-221
+crates/app/src/gpui_ui/shell.rs
+  h_f2e9db15305491 27-28,97,99-101,125,127-129,195-198,200-215,532-536,543-592,836-849,909-950,978-982,1241-1251
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b8db22dafa770972f77459bf94c2e51b41b87747",
+  "prompts": {},
+  "humans": {
+    "h_f2e9db15305491": {
+      "author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
