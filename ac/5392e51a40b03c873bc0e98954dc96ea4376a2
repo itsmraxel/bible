@@ -1,0 +1,21 @@
+crates/app/src/gpui_ui/shell.rs
+  s_4e0e4590b813a5::t_2777c68c9b0cb8 2254-2273
+crates/app/src/probe.rs
+  s_4e0e4590b813a5::t_f14a9659f85cf3 77,91,101-109,129,131,233
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ac5392e51a40b03c873bc0e98954dc96ea4376a2",
+  "prompts": {},
+  "sessions": {
+    "s_4e0e4590b813a5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2752a-e743-7993-8e3b-27ce25fab00a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
