@@ -296,15 +296,25 @@ Measured with `cargo bench -p hephzibah-bible --bench layout` on Apple Silicon:
 | Materialize Psalm 119 blocks (176 verses, single column) | **36.5 µs** |
 | Materialize Psalm 119 blocks (176 verses, KJV + WEB parallel) | **71.6 µs** |
 
-Measure real startup, 900-frame scroll, and sidebar toggle timings on your machine with:
+Build the release binary before measuring startup, scrolling or sidebar toggles. Keep the window visible during each run.
 
 ```sh
 cargo bench -p bible-core                # search, decoding, references, SQLite
 cargo bench -p hephzibah-bible           # GPUI 1,189-chapter BibleIndex & Psalm 119 block build
-scripts/bench-startup.sh                 # GPUI launch → first frame & 900-frame scroll probe
+cargo build --release --locked -p hephzibah-bible
+RUNS=3 scripts/bench-startup.sh           # temporary profile and 900 scroll frames
+PROFILE=populated RUNS=3 scripts/bench-startup.sh  # 10,000 notes and 200 synthetic recordings
 scripts/bench-sidebar.sh                 # sidebar open/close frame pacing probe
 hephzibah-bible search "love one another"
 ```
+
+The startup report separates background database and translation work from elapsed time to the next GPUI frame callback. The callback approximates when the frame is visible. The scroll report measures shell construction, intervals between render starts and process peak resident memory. Layout and painting happen after shell construction. Set `FRAMES=60` for a short smoke test. The default run advances one reader block per frame after layout and counts chapters observed at the top of the viewport. This synthetic workload differs from wheel scrolling. A redraw retry after a 250 ms stall increments `redraw_retries` and leaves the delay in the interval data. It does not traverse the entire Bible.
+
+## Study recovery
+
+With automatic backups enabled, Hephzibah checks at startup and hourly while running. A snapshot is due 24 hours or seven days after the most recent managed backup, depending on the selected frequency. **Backup Now** creates one on demand. The app keeps the latest ten managed JSON snapshots under `backups/` in the data folder. Copy important backups to a separate device for protection against drive loss.
+
+Recovery snapshots include notes, highlights, bookmarks and reading history. Recordings, translations, credentials and preferences are separate. The app verifies each snapshot by importing it into a temporary in-memory database. Erasure stops if that check fails or if the study data changes during backup. Import a snapshot through Data settings to merge its contents into the current library. For a complete recovery check use an empty profile.
 
 ## Building
 

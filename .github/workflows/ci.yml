@@ -36,7 +36,7 @@ jobs:
           cargo bench -p bible-core --bench search -- --warm-up-time 1 --measurement-time 2
           cargo bench -p hephzibah-bible --bench layout -- --warm-up-time 1 --measurement-time 2
       - name: Startup and scrolling under Xvfb
-        run: RUNS=5 scripts/bench-startup.sh || true
+        run: timeout 180 env RUNS=5 scripts/bench-startup.sh
 
   windows:
     name: Windows · clippy, tests, unsigned installer

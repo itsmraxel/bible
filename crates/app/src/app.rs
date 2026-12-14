@@ -162,10 +162,12 @@ impl Settings {
         study.setting("app").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
     }
 
-    pub fn save(&self, study: &mut StudyStore) {
-        if let Ok(s) = serde_json::to_string(self) {
-            let _ = study.set_setting("app", &s);
+    pub fn save(&self, study: &mut StudyStore) -> Result<()> {
+        let json = serde_json::to_string(self)?;
+        if study.setting("app") != Some(&json) {
+            study.set_setting("app", &json)?;
         }
+        Ok(())
     }
 }
 
@@ -247,10 +249,29 @@ pub fn backups_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("backups")
 }
 
+pub fn is_backup(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("study-"))
+        .and_then(|s| s.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    let pattern = match name.len() {
+        20 => "0000-00-00T00-00-00Z",
+        30 => "0000-00-00T00-00-00Z-000000000",
+        _ => return false,
+    };
+    name.bytes().zip(pattern.bytes()).all(|(v, p)| if p == b'0' { v.is_ascii_digit() } else { p == v })
+}
+
 pub fn last_backup(data_dir: &Path) -> Option<(i64, u64)> {
     std::fs::read_dir(backups_dir(data_dir))
         .ok()?
-        .filter_map(|e| e.ok()?.metadata().ok())
+        .flatten()
+        .filter(|e| is_backup(&e.path()))
+        .filter_map(|e| e.metadata().ok())
         .filter(|m| m.is_file())
         .filter_map(|m| {
             let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
@@ -264,6 +285,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retention_only_manages_snapshot_names() {
+        for name in ["study-2026-01-01T01-02-03Z.json", "study-2026-01-01T01-02-03Z-012345678.json"] {
+            assert!(is_backup(Path::new(name)));
+        }
+        for name in ["study-2026-notes.json", "manual.json", "study-2026-01-01T01-02-03Z.tmp"] {
+            assert!(!is_backup(Path::new(name)));
+        }
+    }
+
+    #[test]
     fn pinned_books_keep_their_order_and_survive_a_restart() {
         let mut study = StudyStore::open_in_memory().unwrap();
         let mut s = Settings::default();
@@ -271,7 +302,7 @@ mod tests {
         s.pin_book(BookId(42)); // John
         s.pin_book(BookId::PSALMS); // already pinned
         assert_eq!(s.pinned(), vec![BookId::PSALMS, BookId(42)]);
-        s.save(&mut study);
+        s.save(&mut study).unwrap();
 
         let loaded = Settings::load(&study);
         assert_eq!(loaded.pinned(), vec![BookId::PSALMS, BookId(42)]);
