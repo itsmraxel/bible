@@ -1,0 +1,20 @@
+crates/core/src/online/mod.rs
+  s_5621b1eda14199::t_6ce0c10c916d1f 115-117,119,121,133,169,216,237-239,309,312-313,325-327,333,340-342,346,351-359,364,368,372-373,379,381,384,760-808
+  s_5621b1eda14199::t_3793a1b85dce0b 809-810
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1520d6a5a9ee5d86710b52301e1f69c9437eb5fe",
+  "prompts": {},
+  "sessions": {
+    "s_5621b1eda14199": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2758b-bba8-7d21-892c-ff0c37769ecd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "seedofmany <rm.axel@proton.me>"
+    }
+  }
+}
