@@ -129,17 +129,12 @@ jobs:
         run: cargo test --workspace
       - name: Universal app, DMG and zip (ad-hoc signed; release.yml signs and notarizes)
         run: scripts/release-macos.sh --ad-hoc
-      - name: Startup and scrolling (glow)
-        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" BIBLE_RS_RENDERER=glow RUNS=10 scripts/bench-startup.sh || true
-      - name: Startup and scrolling (wgpu / Metal)
-        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" BIBLE_RS_RENDERER=wgpu RUNS=10 scripts/bench-startup.sh || true
+      - name: Startup and scrolling (GPUI / Metal)
+        run: BIN="dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" RUNS=10 scripts/bench-startup.sh || true
       - name: Startup phases
         run: |
-          for r in glow wgpu; do
-            echo "== $r"
-            BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_RENDERER=$r BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
-              "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
-          done
+          BIBLE_RS_HOME="$(mktemp -d)" BIBLE_RS_TRACE_STARTUP=1 BIBLE_RS_STARTUP_PROBE=1 \
+            "dist/Hephzibah Bible.app/Contents/MacOS/Hephzibah Bible" 2>&1 | tail -20 || true
       - uses: actions/upload-artifact@v4
         with:
           name: hephzibah-bible-macos

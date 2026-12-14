@@ -1,36 +1,134 @@
-//! `BIBLE_RS_SIDEBAR_PROBE=<toggles>`: opens and closes the sidebar on a timer, records how the
-//! frames around each change were paced and what they cost, then prints the numbers as JSON and
-//! quits (`scripts/bench-sidebar.sh`).
-//!
-//! The toggle goes through the same action as the toolbar button and ⌘B. A frame belongs to a
-//! toggle while it starts within [`WINDOW`] of it; frames outside every window are counted as
-//! idle frames, which shows whether the app stops drawing once a change is over.
-//! `BIBLE_RS_SIDEBAR_PROBE_TRACE=1` also prints every frame of every window to stderr.
+//! Pure-Rust benchmark probes (`BIBLE_RS_STARTUP_PROBE`, `BIBLE_RS_SCROLL_PROBE`,
+//! `BIBLE_RS_SIDEBAR_PROBE`) printing JSON timing metrics for GPUI verification.
 
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Longer than any sidebar transition.
 const WINDOW: Duration = Duration::from_millis(450);
-/// From one toggle to the next.
 const PERIOD: Duration = Duration::from_millis(900);
-/// Before the first toggle: startup and the first chapters' layout are done by then.
-const SETTLE: Duration = Duration::from_millis(1500);
+const SETTLE: Duration = Duration::from_millis(400);
 
+fn epoch_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// Measures startup latency (window open, background init, first paint) and emits JSON.
+pub struct StartupProbe {
+    started_at: Instant,
+    window_ready_ms: Option<f64>,
+    init_applied_ms: Option<f64>,
+    first_frame_built_ms: Option<f64>,
+    printed: bool,
+}
+
+impl StartupProbe {
+    pub fn from_env(started_at: Instant) -> Option<Self> {
+        std::env::var_os("BIBLE_RS_STARTUP_PROBE")?;
+        Some(Self {
+            started_at,
+            window_ready_ms: None,
+            init_applied_ms: None,
+            first_frame_built_ms: None,
+            printed: false,
+        })
+    }
+
+    pub fn mark_window_ready(&mut self) {
+        if self.window_ready_ms.is_none() {
+            self.window_ready_ms = Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    pub fn mark_init_applied(&mut self) {
+        if self.init_applied_ms.is_none() {
+            self.init_applied_ms = Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    pub fn mark_frame_built(&mut self) {
+        if self.init_applied_ms.is_some() && self.first_frame_built_ms.is_none() {
+            self.first_frame_built_ms = Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    /// Returns JSON report once both background init and the first painted frame have completed.
+    pub fn try_finish(&mut self) -> Option<String> {
+        if self.printed {
+            return None;
+        }
+        let init_ms = self.init_applied_ms?;
+        let built_ms = self.first_frame_built_ms?;
+        let win_ms = self.window_ready_ms.unwrap_or(0.0);
+        let presented_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        let now_epoch = epoch_ms();
+        self.printed = true;
+        Some(format!(
+            "{{\"engine\":\"gpui\",\"window_ready_ms\":{win_ms:.2},\"init_ms\":{init_ms:.2},\"first_frame_built_ms\":{built_ms:.2},\"first_frame_presented_ms\":{presented_ms:.2},\"first_frame_ms\":{presented_ms:.2},\"epoch_ms\":{now_epoch:.2}}}"
+        ))
+    }
+}
+
+/// Measures continuous scrolling across consecutive chapters (`BIBLE_RS_SCROLL_PROBE`).
+pub struct ScrollProbe {
+    target_frames: u32,
+    frames_done: u32,
+    last_frame: Option<Instant>,
+    ui_ms: Vec<f64>,
+    intervals_ms: Vec<f64>,
+    chapters: HashSet<u16>,
+}
+
+impl ScrollProbe {
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("BIBLE_RS_SCROLL_PROBE").ok()?;
+        let target_frames = raw.parse::<u32>().ok().filter(|&n| n >= 10).unwrap_or(900);
+        Some(Self {
+            target_frames,
+            frames_done: 0,
+            last_frame: None,
+            ui_ms: Vec::with_capacity(target_frames as usize),
+            intervals_ms: Vec::with_capacity(target_frames as usize),
+            chapters: HashSet::new(),
+        })
+    }
+
+    pub fn record_frame(&mut self, frame_start: Instant, chapter_idx: u16) -> Option<String> {
+        let ui_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        self.ui_ms.push(ui_ms);
+        if let Some(prev) = self.last_frame {
+            self.intervals_ms.push(frame_start.duration_since(prev).as_secs_f64() * 1000.0);
+        }
+        self.last_frame = Some(frame_start);
+        self.chapters.insert(chapter_idx);
+        self.frames_done += 1;
+        (self.frames_done >= self.target_frames).then(|| self.report())
+    }
+
+    fn report(&mut self) -> String {
+        let (mean, p50, p95, p99, max) = stats(&mut self.ui_ms);
+        let (imean, ip50, ip95, _, imax) = stats(&mut self.intervals_ms);
+        format!(
+            "{{\"engine\":\"gpui\",\"frames\":{},\"chapters_crossed\":{},\"ui_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}}}}",
+            self.frames_done,
+            self.chapters.len(),
+        )
+    }
+}
+
+/// Measures sidebar toggle pacing and frame costs (`BIBLE_RS_SIDEBAR_PROBE=<n>`).
 pub struct SidebarProbe {
     toggles_left: u32,
     next: Instant,
-    /// When the current window's toggle happened.
     toggled: Option<Instant>,
-    /// When the previous frame inside the current window started.
     last: Option<Instant>,
-    /// Chapter layouts counted at the previous frame's end.
     layouts_seen: u64,
     ui_ms: Vec<f64>,
     intervals: Vec<f64>,
     frames_per_toggle: Vec<u32>,
     layouts_per_toggle: Vec<u64>,
     idle_frames: u32,
-    trace: bool,
 }
 
 impl SidebarProbe {
@@ -47,13 +145,11 @@ impl SidebarProbe {
             frames_per_toggle: Vec::new(),
             layouts_per_toggle: Vec::new(),
             idle_frames: 0,
-            trace: std::env::var("BIBLE_RS_SIDEBAR_PROBE_TRACE").is_ok_and(|v| !v.is_empty()),
         })
     }
 
-    /// At the start of a frame: whether to toggle the sidebar now. Schedules the next wake-up
-    /// itself, so it never keeps the app drawing.
-    pub fn begin(&mut self, ctx: &eframe::egui::Context, now: Instant) -> bool {
+    /// Returns `(should_toggle_now, delay_until_next_wake)`.
+    pub fn begin(&mut self, now: Instant) -> (bool, Duration) {
         let toggle = self.toggles_left > 0 && now >= self.next;
         if toggle {
             self.toggles_left -= 1;
@@ -63,30 +159,18 @@ impl SidebarProbe {
             self.frames_per_toggle.push(0);
             self.layouts_per_toggle.push(0);
         }
-        ctx.request_repaint_after(self.next.saturating_duration_since(now));
-        toggle
+        (toggle, self.next.saturating_duration_since(now))
     }
 
-    /// At the end of the frame that started at `start`, with the reader's running count of
-    /// chapter layouts and how far out the sidebar was drawn. Returns the report once every
-    /// toggle's window is over.
-    pub fn end(&mut self, start: Instant, layouts: u64, open: f32) -> Option<String> {
+    pub fn end(&mut self, start: Instant, layouts: u64) -> Option<String> {
         let new_layouts = layouts - self.layouts_seen.min(layouts);
         self.layouts_seen = layouts;
         match self.toggled.filter(|t| start.duration_since(*t) < WINDOW) {
-            Some(toggled) => {
+            Some(_) => {
                 let ui_ms = start.elapsed().as_secs_f64() * 1000.0;
                 self.ui_ms.push(ui_ms);
                 let interval = self.last.map(|last| start.duration_since(last).as_secs_f64() * 1000.0);
                 self.intervals.extend(interval);
-                if self.trace {
-                    eprintln!(
-                        "toggle {} at {:7.2} ms  ui {ui_ms:6.3} ms  interval {:6.2} ms  layouts {new_layouts}  open {open:.4}",
-                        self.frames_per_toggle.len(),
-                        start.duration_since(toggled).as_secs_f64() * 1000.0,
-                        interval.unwrap_or(0.0),
-                    );
-                }
                 self.last = Some(start);
                 if let (Some(f), Some(l)) =
                     (self.frames_per_toggle.last_mut(), self.layouts_per_toggle.last_mut())
@@ -98,7 +182,6 @@ impl SidebarProbe {
             None if self.toggled.is_some() => self.idle_frames += 1,
             None => {}
         }
-        // Done once every toggle's window is over; at once when there was nothing to toggle.
         let done = self.toggles_left == 0 && self.toggled.is_none_or(|t| t.elapsed() >= WINDOW);
         done.then(|| self.report())
     }
@@ -106,10 +189,9 @@ impl SidebarProbe {
     fn report(&mut self) -> String {
         let (mean, p50, p95, p99, max) = stats(&mut self.ui_ms);
         let (imean, ip50, ip95, _, imax) = stats(&mut self.intervals);
-        // A frame that took over one and a half refresh periods missed at least one.
         let long = self.intervals.iter().filter(|i| **i > ip50 * 1.5).count();
         format!(
-            "{{\"toggles\":{},\"frames_per_toggle\":{:?},\"chapter_layouts_per_toggle\":{:?},\"ui_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}},\"long_intervals\":{long},\"idle_frames\":{}}}",
+            "{{\"engine\":\"gpui\",\"toggles\":{},\"frames_per_toggle\":{:?},\"chapter_layouts_per_toggle\":{:?},\"ui_ms\":{{\"mean\":{mean:.3},\"p50\":{p50:.3},\"p95\":{p95:.3},\"p99\":{p99:.3},\"max\":{max:.3}}},\"frame_interval_ms\":{{\"mean\":{imean:.3},\"p50\":{ip50:.3},\"p95\":{ip95:.3},\"max\":{imax:.3}}},\"long_intervals\":{long},\"idle_frames\":{}}}",
             self.frames_per_toggle.len(),
             self.frames_per_toggle,
             self.layouts_per_toggle,
@@ -119,7 +201,7 @@ impl SidebarProbe {
 }
 
 /// Mean, median, 95th and 99th percentiles and maximum (zeros when empty).
-fn stats(v: &mut [f64]) -> (f64, f64, f64, f64, f64) {
+pub fn stats(v: &mut [f64]) -> (f64, f64, f64, f64, f64) {
     if v.is_empty() {
         return (0.0, 0.0, 0.0, 0.0, 0.0);
     }

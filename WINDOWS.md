@@ -86,10 +86,10 @@ says that it can't.
 1. Install [Rust](https://rustup.rs) (the default MSVC toolchain), and the Visual Studio Build
    Tools with "Desktop development with C++" (the linker and `rc.exe`, which puts the icon and
    version information into the executable).
-2. `cargo build --release -p bible-rs` builds `target\release\bible-rs.exe`.
+2. `cargo build --release -p hephzibah-bible` builds `target\release\hephzibah-bible.exe`.
 3. For the installer, install [NSIS](https://nsis.sourceforge.io) 3 (`choco install nsis`) and, in
-   Git Bash: `BIN=target/release/bible-rs.exe scripts/package-windows.sh`. It writes
-   `dist/bible-rs-<version>-windows-x64-setup.exe` and `dist/bible-rs-<version>-windows-x64-SHA256SUMS.txt`.
+   Git Bash: `BIN=target/release/hephzibah-bible.exe scripts/package-windows.sh`. It writes
+   `dist/hephzibah-bible-<version>-windows-x64-setup.exe` and `dist/hephzibah-bible-<version>-windows-x64-SHA256SUMS.txt`.
 
 `cargo test --workspace` and `cargo clippy --workspace --all-targets` work as on the other
 platforms. `.cargo/config.toml` links the C runtime statically, so the app doesn't need the
@@ -102,8 +102,8 @@ rustup target add x86_64-pc-windows-msvc
 cargo install cargo-xwin            # downloads the Windows SDK headers and libraries on first use
 brew install llvm lld makensis      # llvm-rc and lld-link; makensis builds the installer
 export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
-cargo xwin build --release -p bible-rs --target x86_64-pc-windows-msvc
-BIN=target/x86_64-pc-windows-msvc/release/bible-rs.exe scripts/package-windows.sh
+cargo xwin build --release -p hephzibah-bible --target x86_64-pc-windows-msvc
+BIN=target/x86_64-pc-windows-msvc/release/hephzibah-bible.exe scripts/package-windows.sh
 ```
 
 `cargo check --target x86_64-pc-windows-gnu` also works with MinGW (`brew install mingw-w64`).

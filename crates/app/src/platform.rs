@@ -2,24 +2,28 @@
 //! keys are kept. The macOS words are the design's.
 
 /// "this Mac" ("this PC" on Windows), as a literal for `concat!`.
+#[allow(unused_macros)]
 #[cfg(target_os = "macos")]
 macro_rules! this_computer {
     () => {
         "this Mac"
     };
 }
+#[allow(unused_macros)]
 #[cfg(windows)]
 macro_rules! this_computer {
     () => {
         "this PC"
     };
 }
+#[allow(unused_macros)]
 #[cfg(not(any(target_os = "macos", windows)))]
 macro_rules! this_computer {
     () => {
         "this computer"
     };
 }
+#[allow(unused_imports)]
 pub(crate) use this_computer;
 
 /// The button that opens the data folder.

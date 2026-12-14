@@ -13,7 +13,7 @@ use bible_core::library::Library;
 use bible_core::study::{HighlightColor, StudyStore};
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    IntoElement, Platform, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    IntoElement, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     point, prelude::*, px, size,
 };
 
@@ -56,31 +56,9 @@ enum WakeEvent {
     Stt,
 }
 
-/// Creates a GPUI [`Application`] wired to the current desktop OS backend.
-///
-/// Uses the official desktop platform crates directly during M1–M5 while `eframe 0.37` coexists,
-/// and collapses into `gpui_platform::application()` in M6 (`RUC-267`).
+/// Creates a GPUI [`Application`] wired to the current desktop OS backend via `gpui_platform`.
 pub fn application() -> Application {
-    let platform: Rc<dyn Platform> = current_desktop_platform(false);
-    Application::with_platform(platform)
-}
-
-fn current_desktop_platform(headless: bool) -> Rc<dyn Platform> {
-    #[cfg(target_os = "macos")]
-    {
-        Rc::new(gpui_platform_macos::MacPlatform::new(headless))
-    }
-    #[cfg(windows)]
-    {
-        Rc::new(
-            gpui_platform_windows::WindowsPlatform::new(headless)
-                .expect("failed to initialize Windows GPUI platform"),
-        )
-    }
-    #[cfg(target_os = "linux")]
-    {
-        gpui_platform_linux::current_platform(headless)
-    }
+    gpui_platform::application()
 }
 
 /// Returns GPUI [`TitlebarOptions`] matching `design-tokens.json` titlebar geometry:
@@ -138,6 +116,9 @@ pub struct BibleAppShell {
     online_gen: Arc<AtomicU64>,
     status_message: Option<String>,
     init_elapsed_ms: Option<f64>,
+    startup_probe: Option<crate::probe::StartupProbe>,
+    scroll_probe: Option<crate::probe::ScrollProbe>,
+    sidebar_probe: Option<crate::probe::SidebarProbe>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -230,6 +211,9 @@ impl BibleAppShell {
             online_gen,
             status_message: None,
             init_elapsed_ms: None,
+            startup_probe: None,
+            scroll_probe: None,
+            sidebar_probe: None,
             _subscriptions: subscriptions,
         };
         let shell_weak = cx.entity().downgrade();
@@ -263,8 +247,11 @@ impl BibleAppShell {
         self.presenter_search_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
-        if !init.settings.onboarded && !cfg!(test) {
+        if !init.settings.onboarded && !cfg!(test) && !crate::offscreen() && !crate::probing() {
             self.onboarding.open_first_launch();
+        }
+        if let Some(probe) = &mut self.startup_probe {
+            probe.mark_init_applied();
         }
         self.presenter_model.update(cx, |m, _| {
             m.presenter = crate::presenter::Presenter::from_settings(&init.settings);
@@ -284,7 +271,7 @@ impl BibleAppShell {
         cx.notify();
     }
 
-    fn active_columns(&self) -> Vec<String> {
+    pub fn active_columns(&self) -> Vec<String> {
         let Some(b) = &self.backend else {
             return vec![bible_core::bundled::DEFAULT_ID.into()];
         };
@@ -335,8 +322,126 @@ impl BibleAppShell {
         }
     }
 
-    fn settings(&self) -> Option<&Settings> {
+    pub fn settings(&self) -> Option<&Settings> {
         self.backend.as_ref().map(|b| &b.settings)
+    }
+
+    pub fn study(&self) -> Option<&StudyStore> {
+        self.backend.as_ref().map(|b| &b.study)
+    }
+
+    pub fn library(&self) -> Option<&Library> {
+        self.backend.as_ref().map(|b| &b.library)
+    }
+
+    pub fn reader(&self) -> &ReaderState {
+        &self.reader
+    }
+
+    pub fn reader_mut(&mut self) -> &mut ReaderState {
+        &mut self.reader
+    }
+
+    pub fn update_reader_pointer_drag(
+        &mut self,
+        vref: bible_core::VerseRef,
+        char_offset: usize,
+        col: usize,
+        pos: gpui::Point<gpui::Pixels>,
+    ) {
+        let cols = self.active_columns();
+        if let Some(b) = &self.backend {
+            self.reader.update_pointer_drag(vref, char_offset, col, pos, &b.library, &cols);
+        }
+    }
+
+    pub fn sidebar(&self) -> &SidebarState {
+        &self.sidebar
+    }
+
+    pub fn sidebar_mut(&mut self) -> &mut SidebarState {
+        &mut self.sidebar
+    }
+
+    pub fn active_popover(&self) -> &ActivePopover {
+        &self.active_popover
+    }
+
+    pub fn toasts(&self) -> &ToastQueue {
+        &self.toasts
+    }
+
+    pub fn search_input(&self) -> Entity<TextInput> {
+        self.search_input.clone()
+    }
+
+    pub fn book_picker_input(&self) -> Entity<TextInput> {
+        self.book_picker_input.clone()
+    }
+
+    pub fn open_book_picker(&mut self, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::BookPicker { selected_book: self.active_chapter.book() };
+        cx.notify();
+    }
+
+    pub fn set_translation(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.handle_popover_event(PopoverEvent::SetTranslation(id.to_string()), cx);
+    }
+
+    pub fn jump_to_passage(&mut self, chapter: ChapterIdx, verse: u8, cx: &mut Context<Self>) {
+        self.jump_to(chapter, verse, true, cx);
+    }
+
+    pub fn apply_highlight_color(&mut self, color: Option<HighlightColor>, cx: &mut Context<Self>) {
+        self.apply_highlight(color, cx);
+    }
+
+    pub fn copy_selected_text(&mut self, with_ref: bool, cx: &mut Context<Self>) -> Option<String> {
+        let cols = self.active_columns();
+        let text = self
+            .backend
+            .as_ref()
+            .and_then(|b| self.reader.selected_copy_text(&b.library, &cols, with_ref));
+        if let Some(ref t) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+            self.status_message = Some(if with_ref { "Copied passage".into() } else { "Copied text".into() });
+            cx.notify();
+        }
+        text
+    }
+
+    pub fn trigger_toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        let verse = self
+            .reader
+            .selection
+            .verse_range()
+            .map(|(a, _)| a)
+            .unwrap_or_else(|| bible_core::VerseRef::new(self.active_chapter.book(), self.active_chapter.chapter(), self.active_verse.max(1)));
+        if let Some(b) = &mut self.backend {
+            let added = if let Some(added) = self.reader.toggle_bookmark(&mut b.study) {
+                added
+            } else {
+                b.study.toggle_bookmark(verse).unwrap_or(false)
+            };
+            let msg = if added {
+                format!("Bookmarked {verse}")
+            } else {
+                format!("Removed bookmark {verse}")
+            };
+            self.push_toast(msg, cx);
+        }
+    }
+
+    pub fn trigger_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_clear_selection(&actions::ClearSelection, window, cx);
+    }
+
+    pub fn trigger_next_chapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_next_chapter(&actions::NextChapter, window, cx);
+    }
+
+    pub fn trigger_prev_chapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_prev_chapter(&actions::PrevChapter, window, cx);
     }
 
     pub fn theme(&self) -> Theme {
@@ -427,11 +532,21 @@ impl BibleAppShell {
                 && b.library.contains(trans_id)
             {
                 b.settings.translation = trans_id.to_string();
+                self.sync_reader();
             }
             if let Some(ch) = ChapterIdx::new(link.reference.book, link.reference.chapter) {
                 let v = link.reference.verse.unwrap_or(1);
                 self.jump_to(ch, v, true, cx);
+                if let Some(b) = &self.backend {
+                    self.reader.jump_to(&b.library, ch, v, true);
+                }
+                if let Some((anchor, head)) = crate::deep_link::selection(&link) {
+                    self.reader.selection = super::reader::ReaderSelection::Verses { anchor, head };
+                } else {
+                    self.reader.clear_selection();
+                }
                 self.status_message = Some(format!("Opened {}", link.reference.display()));
+                cx.notify();
             }
         }
     }
@@ -652,6 +767,18 @@ impl BibleAppShell {
                 if let Some(b) = &mut self.backend
                     && b.library.contains(&id)
                 {
+                    if b.settings.translation != id {
+                        // Word-level character offsets belong to the previous translation; keep
+                        // the selected verse(s) whole when switching translations.
+                        if let Some((a, z)) = self.reader.selection.verse_range()
+                            && self.reader.selection.text_span().is_some()
+                        {
+                            self.reader.selection = super::reader::ReaderSelection::Verses {
+                                anchor: a,
+                                head: z,
+                            };
+                        }
+                    }
                     b.settings.translation = id;
                     b.settings.save(&mut b.study);
                 }
@@ -662,13 +789,15 @@ impl BibleAppShell {
             }
             PopoverEvent::ToggleParallelTranslation(id) => {
                 if let Some(b) = &mut self.backend {
-                    if b.settings.parallel.contains(&id) {
+                    if b.settings.parallel_on && b.settings.parallel.contains(&id) {
                         b.settings.parallel.retain(|p| p != &id);
                         if b.settings.parallel.is_empty() {
                             b.settings.parallel_on = false;
                         }
                     } else {
-                        b.settings.parallel.push(id);
+                        if !b.settings.parallel.contains(&id) {
+                            b.settings.parallel.push(id);
+                        }
                         b.settings.parallel_on = true;
                     }
                     b.settings.save(&mut b.study);
@@ -930,12 +1059,18 @@ impl BibleAppShell {
     }
 
     fn on_prev_chapter(&mut self, _: &actions::PrevChapter, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover != ActivePopover::None || self.palette.open {
+            return;
+        }
         if self.active_chapter.0 > 0 {
             self.jump_to(ChapterIdx(self.active_chapter.0 - 1), 1, true, cx);
         }
     }
 
     fn on_next_chapter(&mut self, _: &actions::NextChapter, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.active_popover != ActivePopover::None || self.palette.open {
+            return;
+        }
         if usize::from(self.active_chapter.0 + 1) < CHAPTER_COUNT {
             self.jump_to(ChapterIdx(self.active_chapter.0 + 1), 1, true, cx);
         }
@@ -1796,15 +1931,10 @@ impl BibleAppShell {
     }
 
     fn on_toggle_bookmark(&mut self, _: &actions::ToggleBookmark, _w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(b) = &mut self.backend
-            && let Some(added) = self.reader.toggle_bookmark(&mut b.study)
-        {
-            self.status_message = Some(if added { "Bookmarked verse".into() } else { "Removed bookmark".into() });
-            cx.notify();
-        }
+        self.trigger_toggle_bookmark(cx);
     }
 
-    fn on_clear_selection(&mut self, _: &actions::ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_clear_selection(&mut self, _: &actions::ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
         if self.shortcuts_open {
             self.shortcuts_open = false;
             cx.notify();
@@ -1829,6 +1959,16 @@ impl BibleAppShell {
             self.active_popover = ActivePopover::None;
             cx.notify();
             return;
+        }
+        if self.sidebar_open {
+            let filter_nonempty = !self.sidebar.book_filter_input.read(cx).value().is_empty();
+            let filter_focused = self.sidebar.book_filter_input.read(cx).focus_handle(cx).is_focused(window);
+            if filter_nonempty || filter_focused {
+                self.sidebar.book_filter_input.update(cx, |input, cx| input.clear(window, cx));
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
         }
         if !self.reader.selection.is_empty() {
             self.reader.clear_selection();
@@ -2618,16 +2758,7 @@ impl BibleAppShell {
     }
 
     fn on_copy_selected(&mut self, with_ref: bool, cx: &mut Context<Self>) {
-        let cols = self.active_columns();
-        let text = self
-            .backend
-            .as_ref()
-            .and_then(|b| self.reader.selected_copy_text(&b.library, &cols, with_ref));
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_message = Some(if with_ref { "Copied passage".into() } else { "Copied text".into() });
-            cx.notify();
-        }
+        let _ = self.copy_selected_text(with_ref, cx);
     }
 
     pub fn remove_parallel_column(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -3209,7 +3340,66 @@ impl Focusable for BibleAppShell {
 
 impl Render for BibleAppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_start = Instant::now();
         let p = self.palette();
+
+        // Schedule active benchmark probes (`BIBLE_RS_STARTUP_PROBE`, `BIBLE_RS_SCROLL_PROBE`,
+        // `BIBLE_RS_SIDEBAR_PROBE`) with zero overhead during normal usage.
+        if let Some(probe) = &mut self.startup_probe {
+            probe.mark_frame_built();
+            if self.backend.is_some() {
+                let entity = cx.entity().clone();
+                window.on_next_frame(move |_window, cx| {
+                    let report = entity.update(cx, |this, _| {
+                        this.startup_probe.as_mut().and_then(|p| p.try_finish())
+                    });
+                    if let Some(json) = report {
+                        println!("{json}");
+                        cx.quit();
+                    }
+                });
+            }
+        } else if self.scroll_probe.is_some() && self.backend.is_some() {
+            let entity = cx.entity().clone();
+            window.on_next_frame(move |_window, cx| {
+                let done = entity.update(cx, |this, cx| {
+                    this.reader.scroll_by(24.0);
+                    this.sync_scroll_position(cx);
+                    let ch = this.active_chapter.0;
+                    let report = this
+                        .scroll_probe
+                        .as_mut()
+                        .and_then(|p| p.record_frame(frame_start, ch));
+                    if report.is_none() {
+                        cx.notify();
+                    }
+                    report
+                });
+                if let Some(json) = done {
+                    println!("{json}");
+                    cx.quit();
+                }
+            });
+        } else if self.sidebar_probe.is_some() && self.backend.is_some() {
+            let now = Instant::now();
+            let (toggle, delay) = self.sidebar_probe.as_mut().unwrap().begin(now);
+            if toggle {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            let report = self.sidebar_probe.as_mut().unwrap().end(frame_start, 0);
+            if let Some(json) = report {
+                println!("{json}");
+                cx.quit();
+            } else {
+                let entity = cx.entity().clone();
+                let wait = delay.min(std::time::Duration::from_millis(16));
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(wait).await;
+                    entity.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
         div()
             .id("bible-app-shell")
             .key_context(SHELL_KEY_CONTEXT)
@@ -3378,11 +3568,12 @@ pub fn run_gpui() -> anyhow::Result<()> {
         cx.on_action(|_: &actions::Quit, cx| cx.quit());
         actions::set_app_menus(cx, MenuState::default());
 
+        let bg_launch = std::env::var_os("BIBLE_RS_BACKGROUND").is_some();
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(titlebar_options()),
-            focus: true,
+            focus: !bg_launch,
             show: true,
             app_id: Some("hephzibah-bible".into()),
             window_min_size: Some(size(px(620.0), px(420.0))),
@@ -3400,10 +3591,18 @@ pub fn run_gpui() -> anyhow::Result<()> {
             let shell = cx.new(|cx| {
                 let mut s = BibleAppShell::new(None, online_gen.clone(), cx);
                 s.wake_tx = Some(wake_tx_shell.clone());
+                if let Some(mut sp) = crate::probe::StartupProbe::from_env(t0) {
+                    sp.mark_window_ready();
+                    s.startup_probe = Some(sp);
+                }
+                s.scroll_probe = crate::probe::ScrollProbe::from_env();
+                s.sidebar_probe = crate::probe::SidebarProbe::from_env();
                 s
             });
-            let focus = shell.read(cx).focus_handle(cx);
-            focus.focus(window, cx);
+            if !bg_launch {
+                let focus = shell.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
 
             // Await background startup init off the UI thread and hand it off to `BibleAppShell`.
             if let Some(handle) = init_handle.take() {
@@ -3447,7 +3646,9 @@ pub fn run_gpui() -> anyhow::Result<()> {
         })
         .detach_and_log_err(cx);
 
-        cx.activate(true);
+        if !bg_launch {
+            cx.activate(true);
+        }
     });
 
     Ok(())

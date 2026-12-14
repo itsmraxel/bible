@@ -1,79 +1,97 @@
-//! A `bible://` link opens its passage in the middle of the reader, wherever the reader was.
-//! Its own test binary because it sets `BIBLE_RS_OFFSCREEN` (no macOS menu bar, which needs the
-//! main thread) before anything else runs.
+//! Deep links (`bible://`) in the running GPUI app: cold links queued before startup and warm
+//! links received while running jump to the passage, select verse ranges, clear stale selections on
+//! chapter links, ignore out-of-bounds single verses, and clamp ranges to the chapter's end.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx, VerseRef};
-use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
-use hephzibah_bible::{deep_link, theme};
-use eframe::egui;
-use egui_kittest::Harness;
+use gpui::{AppContext, Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size};
+use hephzibah_bible::app::{initialize, online_counter};
+use hephzibah_bible::deep_link;
+use hephzibah_bible::gpui_ui::actions::{self, MenuState};
+use hephzibah_bible::gpui_ui::shell::BibleAppShell;
+use hephzibah_bible::gpui_ui::{text_input, theme};
 
 const ROMANS: BookId = BookId(44);
 const FIRST_CORINTHIANS: BookId = BookId(45);
-/// Tall enough that a verse placed near the top, as other jumps place it, is well off centre.
-const HEIGHT: f32 = 1100.0;
-/// The reader's toolbar, floating over its top edge.
-const TOOLBAR: f32 = 44.0;
 
-#[test]
-fn a_link_centres_its_passage_on_a_cold_and_a_warm_open() {
-    // SAFETY: the only test in this binary, so nothing else reads the environment meanwhile.
-    unsafe { std::env::set_var("BIBLE_RS_OFFSCREEN", "1") };
-    let dir = std::env::temp_dir().join(format!("bible-rs-deep-link-{}", std::process::id()));
+#[gpui::test]
+async fn deep_links_open_and_select_passages_on_cold_and_warm_open(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("bible-rs-gpui-deep-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut init = initialize(dir.clone(), Arc::new(|| {})).expect("loading data");
+
+    let mut init = initialize(dir.clone(), Arc::new(|| {})).expect("initialize test data");
     init.settings.onboarded = true;
+    init.settings.translation = "kjv".into();
     init.settings.chapter = ChapterIdx::new(FIRST_CORINTHIANS, 13).unwrap().0;
-    let startup =
-        Startup { t0: Instant::now(), probe: false, init: Duration::ZERO, first_ui: None, frames: 0 };
-    // Cold: the link is waiting before the first frame, as when it launched the app.
+    let online_gen = online_counter();
+
+    // Cold link queued before the shell initializes.
     assert!(deep_link::open("bible://1co.13.4-7"));
-    let mut harness = Harness::builder().with_size(egui::vec2(1280.0, HEIGHT)).build_eframe(|cc| {
-        cc.egui_ctx.set_fonts(theme::font_definitions());
-        BibleApp::new(cc, init, online_counter(), startup)
-    });
-    harness.run_steps(6);
+
+    let window = cx
+        .update(|cx| {
+            theme::register_fonts(cx).unwrap();
+            text_input::register_keybindings(cx);
+            actions::register_keybindings(cx);
+            actions::set_app_menus(cx, MenuState::default());
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(900.0)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            cx.open_window(opts, |_w, cx| cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx)))
+        })
+        .await
+        .unwrap();
+
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let shell = window.root(&mut vcx).unwrap();
+    vcx.refresh().unwrap();
+
     let v = |n| VerseRef::new(FIRST_CORINTHIANS, 13, n);
-    assert_eq!(harness.state().reader.selection, Some((v(4), v(7))));
-    assert_centred(&harness, "cold");
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.active_chapter()),
+        ChapterIdx::new(FIRST_CORINTHIANS, 13).unwrap()
+    );
+    assert_eq!(shell.read_with(&vcx, |s, _| s.reader().selection.verse_range()), Some((v(4), v(7))));
 
-    // Warm: scrolled elsewhere in the chapter, then the same link again.
-    harness.state_mut().reader.set_selection(None);
-    harness.state_mut().reader.jump(ChapterIdx::new(FIRST_CORINTHIANS, 13).unwrap(), None, false);
-    harness.run_steps(4);
+    // Warm link while running: clear selection, navigate away, then reopen 1 Cor 13:4-7.
+    shell.update(&mut vcx, |s, cx| {
+        s.reader_mut().clear_selection();
+        s.jump_to_passage(ChapterIdx::new(BookId(0), 1).unwrap(), 1, cx);
+    });
     assert!(deep_link::open("bible://1co.13.4-7"));
-    harness.run_steps(6);
-    assert_eq!(harness.state().reader.selection, Some((v(4), v(7))));
-    assert_centred(&harness, "warm");
+    shell.update(&mut vcx, |s, cx| s.drain_deep_links(cx));
+    vcx.refresh().unwrap();
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.active_chapter()),
+        ChapterIdx::new(FIRST_CORINTHIANS, 13).unwrap()
+    );
+    assert_eq!(shell.read_with(&vcx, |s, _| s.reader().selection.verse_range()), Some((v(4), v(7))));
 
-    // A chapter link drops the selection the last link made, so N, B and 1–6 can't act on a
-    // passage that is no longer on screen.
+    // A chapter-only link jumps and clears the previous verse selection.
     assert!(deep_link::open("bible://rom.8"));
-    harness.run_steps(6);
-    assert_eq!(harness.state().reader.location.0, ChapterIdx::new(ROMANS, 8).unwrap());
-    assert_eq!(harness.state().reader.selection, None);
+    shell.update(&mut vcx, |s, cx| s.drain_deep_links(cx));
+    assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter()), ChapterIdx::new(ROMANS, 8).unwrap());
+    assert_eq!(shell.read_with(&vcx, |s, _| s.reader().selection.verse_range()), None);
 
-    // A verse past the chapter's end is no passage: nothing opens, nothing is selected.
+    // Verses past the end of Romans 8 (39 verses) are rejected without changing state.
     assert!(!deep_link::open("bible://rom.8.40"));
     assert!(!deep_link::open("bible://rom8:99"));
-    harness.run_steps(4);
-    assert_eq!(harness.state().reader.location.0, ChapterIdx::new(ROMANS, 8).unwrap());
-    assert_eq!(harness.state().reader.selection, None);
+    shell.update(&mut vcx, |s, cx| s.drain_deep_links(cx));
+    assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter()), ChapterIdx::new(ROMANS, 8).unwrap());
+    assert_eq!(shell.read_with(&vcx, |s, _| s.reader().selection.verse_range()), None);
 
-    // A range running past the end selects up to the last verse (Romans 8 has 39).
+    // A range extending past the chapter end clamps to Romans 8:38-39.
     assert!(deep_link::open("bible://rom8:38-99"));
-    harness.run_steps(6);
+    shell.update(&mut vcx, |s, cx| s.drain_deep_links(cx));
     let r = |n| VerseRef::new(ROMANS, 8, n);
-    assert_eq!(harness.state().reader.selection, Some((r(38), r(39))));
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert_eq!(shell.read_with(&vcx, |s, _| s.reader().selection.verse_range()), Some((r(38), r(39))));
 
-/// The selection's middle is the middle of the view below the toolbar (within half a line).
-fn assert_centred(harness: &Harness<'_, BibleApp>, when: &str) {
-    let sel = harness.state().reader.selection_rect.expect("the selection is on screen");
-    let middle = (TOOLBAR + HEIGHT) / 2.0;
-    assert!((sel.center().y - middle).abs() < 16.0, "{when}: selection {sel:?}, view middle {middle}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

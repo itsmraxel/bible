@@ -1,77 +1,84 @@
-//! The book picker in the running app: while it's open the reader's single-key shortcuts (the
-//! arrows, escape) go to the picker, and the copy chords still copy the selected verses. This is
-//! its own test binary because it sets `BIBLE_RS_OFFSCREEN` (no macOS menu bar, which needs the
-//! main thread) before anything else runs.
+//! Book picker inside the running GPUI app: while open, chapter navigation keys do not move the
+//! reader behind the picker, copying still copies the selected verse, and Escape closes the picker
+//! before clearing the verse selection.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use bible_core::books::{BookId, ChapterIdx, VerseRef};
-use hephzibah_bible::app::{BibleApp, Startup, initialize, online_counter};
-use hephzibah_bible::{book_picker, theme};
-use eframe::egui::{self, Key, Modifiers, OutputCommand};
-use egui_kittest::Harness;
+use gpui::{AppContext, Bounds, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, px, size};
+use hephzibah_bible::app::{initialize, online_counter};
+use hephzibah_bible::gpui_ui::actions::{self, MenuState};
+use hephzibah_bible::gpui_ui::popovers::ActivePopover;
+use hephzibah_bible::gpui_ui::shell::BibleAppShell;
+use hephzibah_bible::gpui_ui::{text_input, theme};
 
 const JOHN: BookId = BookId(42);
 
-#[test]
-fn in_the_app_the_picker_takes_single_keys_but_copying_still_works() {
-    // SAFETY: the only test in this binary, so nothing else reads the environment meanwhile.
-    unsafe { std::env::set_var("BIBLE_RS_OFFSCREEN", "1") };
-    let dir = std::env::temp_dir().join(format!("bible-rs-book-picker-{}", std::process::id()));
+#[gpui::test]
+async fn in_the_app_the_picker_guards_chapter_keys_and_escape_while_copying_works(
+    cx: &mut TestAppContext,
+) {
+    let dir = std::env::temp_dir().join(format!("bible-rs-gpui-book-picker-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut init = initialize(dir.clone(), Arc::new(|| {})).expect("loading data");
+
+    let john1 = ChapterIdx::new(JOHN, 1).unwrap();
+    let mut init = initialize(dir.clone(), Arc::new(|| {})).expect("initialize test data");
     init.settings.onboarded = true;
-    init.settings.chapter = ChapterIdx::new(JOHN, 1).unwrap().0;
-    let startup =
-        Startup { t0: Instant::now(), probe: false, init: Duration::ZERO, first_ui: None, frames: 0 };
-    let mut harness = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|cc| {
-        cc.egui_ctx.set_fonts(theme::font_definitions());
-        BibleApp::new(cc, init, online_counter(), startup)
+    init.settings.translation = "kjv".into();
+    init.settings.chapter = john1.0;
+    let online_gen = online_counter();
+
+    let window = cx
+        .update(|cx| {
+            theme::register_fonts(cx).unwrap();
+            text_input::register_keybindings(cx);
+            actions::register_keybindings(cx);
+            actions::set_app_menus(cx, MenuState::default());
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(800.0)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            cx.open_window(opts, |_w, cx| cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx)))
+        })
+        .await
+        .unwrap();
+
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let shell = window.root(&mut vcx).unwrap();
+
+    // Select John 1:1 and open the book picker.
+    let v1 = VerseRef::new(JOHN, 1, 1);
+    shell.update(&mut vcx, |s, cx| {
+        s.reader_mut().select_verse_click(v1, false);
+        s.open_book_picker(cx);
     });
-    harness.run_steps(4);
-    harness.state_mut().reader.set_selection(Some(VerseRef::new(JOHN, 1, 1)));
-    egui::Popup::open_id(&harness.ctx, egui::Id::unique("book-picker"));
-    harness.run_steps(2);
-    assert!(book_picker::is_open(&harness.ctx));
-    // Presses a chord in one frame and says whether that frame copied text.
-    let copies = |harness: &mut Harness<'_, BibleApp>, modifiers: Modifiers| {
-        harness.event(egui::Event::Key {
-            key: Key::C,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers,
-        });
-        harness.step();
-        let copied =
-            harness.output().platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(_)));
-        harness.event(egui::Event::Key {
-            key: Key::C,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers,
-        });
-        harness.step();
-        copied
-    };
+    vcx.refresh().unwrap();
+    assert_eq!(
+        shell.read_with(&vcx, |s, _| s.active_popover().clone()),
+        ActivePopover::BookPicker { selected_book: JOHN }
+    );
 
-    // Arrows move the picker's highlight, not the reader to the next chapter.
-    harness.key_press(Key::ArrowRight);
-    harness.run_steps(2);
-    assert_eq!(harness.state().reader.location.0, ChapterIdx::new(JOHN, 1).unwrap(), "the reader stays");
-    assert!(book_picker::is_open(&harness.ctx));
+    // Chapter navigation actions do not move the reader behind the open picker.
+    shell.update_in(&mut vcx, |s, w, cx| s.trigger_next_chapter(w, cx));
+    assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter()), john1);
+    assert!(matches!(shell.read_with(&vcx, |s, _| s.active_popover().clone()), ActivePopover::BookPicker { .. }));
 
-    // ⌘C and the copy-with-reference chord still copy the selected verse.
-    assert!(copies(&mut harness, Modifiers::COMMAND), "⌘C copies with the picker open");
-    assert!(copies(&mut harness, Modifiers::COMMAND | Modifiers::SHIFT), "⇧⌘C copies with the picker open");
-    assert!(book_picker::is_open(&harness.ctx));
+    // Copying (plain text and with reference) still works while the picker is open.
+    let plain = shell.update(&mut vcx, |s, cx| s.copy_selected_text(false, cx));
+    let with_ref = shell.update(&mut vcx, |s, cx| s.copy_selected_text(true, cx));
+    assert!(plain.as_deref().is_some_and(|t| t.contains("In the beginning was the Word")));
+    assert!(with_ref.as_deref().is_some_and(|t| t.contains("John 1:1")));
+    assert!(matches!(shell.read_with(&vcx, |s, _| s.active_popover().clone()), ActivePopover::BookPicker { .. }));
 
-    // Escape reaches the picker rather than clearing the selection.
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
-    assert!(!book_picker::is_open(&harness.ctx), "escape closes the picker");
-    assert!(!harness.state().reader.selected_refs().is_empty(), "the verse stays selected");
+    // Escape closes the picker first without dropping the selected verse.
+    shell.update_in(&mut vcx, |s, w, cx| s.trigger_escape(w, cx));
+    assert_eq!(shell.read_with(&vcx, |s, _| s.active_popover().clone()), ActivePopover::None);
+    assert_eq!(shell.read_with(&vcx, |s, _| s.reader().selection.verse_range()), Some((v1, v1)));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

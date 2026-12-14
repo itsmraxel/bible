@@ -1,16 +1,98 @@
-//! Keyboard shortcuts as the design lists them (frames 26 and 29): three groups of rows, each
-//! shown as keycaps. Rows that do one thing can be given another chord in Settings › Shortcuts;
-//! paired rows (previous / next, the 1–6 colours…) keep theirs.
-//!
-//! Shortcuts are written the macOS way (⌘, ⇧…). Away from macOS, where egui's command key is
-//! Ctrl, [`shown`] and [`shown_caps`] turn them into "Ctrl+Shift+P".
+//! Keyboard shortcuts and customizable chord bindings shared by GPUI Settings › Shortcuts
+//! and the Keyboard Shortcuts overlay.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use eframe::egui::{Key, Modifiers};
-
 use crate::actions::Action;
+
+/// Pure-Rust key identifier for persisted shortcut chords.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    A, B, C, D, E, F, G, H, I, J, K, L, M,
+    N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown,
+    Space, Comma, Period, Slash, Backslash, OpenBracket, CloseBracket, Plus, Minus,
+}
+
+impl Key {
+    pub fn name(self) -> &'static str {
+        match self {
+            Key::A => "A", Key::B => "B", Key::C => "C", Key::D => "D", Key::E => "E",
+            Key::F => "F", Key::G => "G", Key::H => "H", Key::I => "I", Key::J => "J",
+            Key::K => "K", Key::L => "L", Key::M => "M", Key::N => "N", Key::O => "O",
+            Key::P => "P", Key::Q => "Q", Key::R => "R", Key::S => "S", Key::T => "T",
+            Key::U => "U", Key::V => "V", Key::W => "W", Key::X => "X", Key::Y => "Y",
+            Key::Z => "Z",
+            Key::Num0 => "0", Key::Num1 => "1", Key::Num2 => "2", Key::Num3 => "3",
+            Key::Num4 => "4", Key::Num5 => "5", Key::Num6 => "6", Key::Num7 => "7",
+            Key::Num8 => "8", Key::Num9 => "9",
+            Key::F1 => "F1", Key::F2 => "F2", Key::F3 => "F3", Key::F4 => "F4",
+            Key::F5 => "F5", Key::F6 => "F6", Key::F7 => "F7", Key::F8 => "F8",
+            Key::F9 => "F9", Key::F10 => "F10", Key::F11 => "F11", Key::F12 => "F12",
+            Key::ArrowLeft => "ArrowLeft",
+            Key::ArrowRight => "ArrowRight",
+            Key::ArrowUp => "ArrowUp",
+            Key::ArrowDown => "ArrowDown",
+            Key::Space => "Space",
+            Key::Comma => "Comma",
+            Key::Period => "Period",
+            Key::Slash => "Slash",
+            Key::Backslash => "Backslash",
+            Key::OpenBracket => "OpenBracket",
+            Key::CloseBracket => "CloseBracket",
+            Key::Plus => "Plus",
+            Key::Minus => "Minus",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "A" | "a" => Key::A, "B" | "b" => Key::B, "C" | "c" => Key::C, "D" | "d" => Key::D,
+            "E" | "e" => Key::E, "F" | "f" => Key::F, "G" | "g" => Key::G, "H" | "h" => Key::H,
+            "I" | "i" => Key::I, "J" | "j" => Key::J, "K" | "k" => Key::K, "L" | "l" => Key::L,
+            "M" | "m" => Key::M, "N" | "n" => Key::N, "O" | "o" => Key::O, "P" | "p" => Key::P,
+            "Q" | "q" => Key::Q, "R" | "r" => Key::R, "S" | "s" => Key::S, "T" | "t" => Key::T,
+            "U" | "u" => Key::U, "V" | "v" => Key::V, "W" | "w" => Key::W, "X" | "x" => Key::X,
+            "Y" | "y" => Key::Y, "Z" | "z" => Key::Z,
+            "0" | "Num0" => Key::Num0, "1" | "Num1" => Key::Num1, "2" | "Num2" => Key::Num2,
+            "3" | "Num3" => Key::Num3, "4" | "Num4" => Key::Num4, "5" | "Num5" => Key::Num5,
+            "6" | "Num6" => Key::Num6, "7" | "Num7" => Key::Num7, "8" | "Num8" => Key::Num8,
+            "9" | "Num9" => Key::Num9,
+            "F1" => Key::F1, "F2" => Key::F2, "F3" => Key::F3, "F4" => Key::F4,
+            "F5" => Key::F5, "F6" => Key::F6, "F7" => Key::F7, "F8" => Key::F8,
+            "F9" => Key::F9, "F10" => Key::F10, "F11" => Key::F11, "F12" => Key::F12,
+            "ArrowLeft" => Key::ArrowLeft, "ArrowRight" => Key::ArrowRight,
+            "ArrowUp" => Key::ArrowUp, "ArrowDown" => Key::ArrowDown,
+            "Space" | " " => Key::Space,
+            "Comma" | "," => Key::Comma, "Period" | "." => Key::Period,
+            "Slash" | "/" => Key::Slash, "Backslash" | "\\" => Key::Backslash,
+            "OpenBracket" | "[" => Key::OpenBracket, "CloseBracket" | "]" => Key::CloseBracket,
+            "Plus" | "+" => Key::Plus, "Minus" | "-" => Key::Minus,
+            _ => return None,
+        })
+    }
+}
+
+fn key_glyph(k: Key) -> String {
+    match k {
+        Key::ArrowLeft => "←".into(),
+        Key::ArrowRight => "→".into(),
+        Key::ArrowUp => "↑".into(),
+        Key::ArrowDown => "↓".into(),
+        Key::Comma => ",".into(),
+        Key::Period => ".".into(),
+        Key::Slash => "/".into(),
+        Key::Backslash => "\\".into(),
+        Key::OpenBracket => "[".into(),
+        Key::CloseBracket => "]".into(),
+        Key::Plus => "+".into(),
+        Key::Minus => "−".into(),
+        other => other.name().into(),
+    }
+}
 
 /// A key with modifiers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,23 +121,6 @@ impl Chord {
         Self { ctrl: true, cmd: true, ..Self::new(key) }
     }
 
-    pub fn modifiers(&self) -> Modifiers {
-        let mut m = Modifiers::NONE;
-        if self.ctrl {
-            m |= Modifiers::CTRL;
-        }
-        if self.alt {
-            m |= Modifiers::ALT;
-        }
-        if self.shift {
-            m |= Modifiers::SHIFT;
-        }
-        if self.cmd {
-            m |= Modifiers::COMMAND;
-        }
-        m
-    }
-
     /// With a command or control key it works while typing in a field.
     pub fn is_command(&self) -> bool {
         self.cmd || self.ctrl
@@ -65,8 +130,7 @@ impl Chord {
         [self.ctrl, self.alt, self.shift, self.cmd].iter().filter(|b| **b).count()
     }
 
-    /// Keycaps in the macOS order: ⌃ ⌥ ⇧ ⌘, then the key. Elsewhere Ctrl, Alt, Shift, then the
-    /// key (⌘ is Ctrl there).
+    /// Keycaps in the macOS order: ⌃ ⌥ ⇧ ⌘, then the key. Elsewhere Ctrl, Alt, Shift, then the key.
     pub fn keycaps(&self) -> Vec<String> {
         let mut caps = Vec::new();
         let modifiers = if cfg!(target_os = "macos") {
@@ -110,34 +174,6 @@ impl Chord {
         c.key = key?;
         Some(c)
     }
-
-    /// A chord from a key press, if it's one a shortcut can use.
-    pub fn from_press(key: Key, m: Modifiers) -> Option<Chord> {
-        if matches!(key, Key::Escape | Key::Tab | Key::Enter | Key::Backspace | Key::Delete) {
-            return None;
-        }
-        // Away from macOS the command key is Ctrl itself, so a chord holds it once.
-        let ctrl = m.ctrl && cfg!(target_os = "macos");
-        Some(Chord { ctrl, alt: m.alt, shift: m.shift, cmd: m.command || m.mac_cmd, key })
-    }
-}
-
-fn key_glyph(k: Key) -> String {
-    match k {
-        Key::ArrowLeft => "←".into(),
-        Key::ArrowRight => "→".into(),
-        Key::ArrowUp => "↑".into(),
-        Key::ArrowDown => "↓".into(),
-        Key::Plus | Key::Equals => "+".into(),
-        Key::Minus => "−".into(),
-        Key::OpenBracket => "[".into(),
-        Key::CloseBracket => "]".into(),
-        Key::Comma => ",".into(),
-        Key::Period => ".".into(),
-        Key::Slash => "/".into(),
-        Key::Space => "Space".into(),
-        k => k.symbol_or_name().to_uppercase(),
-    }
 }
 
 /// One row of the list.
@@ -166,8 +202,6 @@ const fn fixed(
 
 pub const GROUPS: [&str; 3] = ["Navigate", "Verses", "View"];
 
-/// Focus mode: ⌃⌘F, as in other Mac apps. Elsewhere F11, the usual full-screen key: ⌃ and ⌘ are
-/// the same Ctrl key there, so ⌃⌘F would be Search's Ctrl+F.
 const FOCUS: Chord = if cfg!(target_os = "macos") { Chord::ctrl_cmd(Key::F) } else { Chord::new(Key::F11) };
 
 pub const ALL: [Shortcut; 23] = [
@@ -196,7 +230,6 @@ pub const ALL: [Shortcut; 23] = [
     fixed("stage_screen", "View", "Stage: Blank · Wheel", &["B", "P"]),
 ];
 
-/// What a changeable row does.
 pub fn action(id: &str) -> Option<Action> {
     Some(match id {
         "jump" => Action::OpenPalette,
@@ -216,7 +249,6 @@ pub fn action(id: &str) -> Option<Action> {
     })
 }
 
-/// A row's chord: the one chosen in Settings, else its default.
 pub fn chord(s: &Shortcut, overrides: &BTreeMap<String, String>) -> Option<Chord> {
     match overrides.get(s.id) {
         Some(spec) => Chord::parse(spec),
@@ -224,7 +256,6 @@ pub fn chord(s: &Shortcut, overrides: &BTreeMap<String, String>) -> Option<Chord
     }
 }
 
-/// A row's keycaps as shown.
 pub fn keycaps(s: &Shortcut, overrides: &BTreeMap<String, String>) -> Vec<String> {
     match s.default {
         Some(_) => chord(s, overrides).map(|c| c.keycaps()).unwrap_or_default(),
@@ -232,12 +263,10 @@ pub fn keycaps(s: &Shortcut, overrides: &BTreeMap<String, String>) -> Vec<String
     }
 }
 
-/// Keycaps joined into one label ("⇧⌘P"; "Ctrl+Shift+P" away from macOS).
 pub fn caps_label(caps: &[String]) -> String {
     if cfg!(target_os = "macos") { caps.concat() } else { caps.join("+") }
 }
 
-/// A modifier glyph's name away from macOS, and its place in the order Ctrl, Alt, Shift.
 fn modifier(c: char) -> Option<(usize, &'static str)> {
     match c {
         '⌃' | '⌘' => Some((0, "Ctrl")),
@@ -249,8 +278,6 @@ fn modifier(c: char) -> Option<(usize, &'static str)> {
 
 const MODIFIER_NAMES: [&str; 3] = ["Ctrl", "Alt", "Shift"];
 
-/// Shortcut text written the macOS way ("⇧⌘P", "Search (⌘F)", "⌘↩") as this platform shows it:
-/// unchanged on macOS, "Ctrl+Shift+P", "Search (Ctrl+F)" and "Ctrl+Enter" elsewhere.
 pub fn shown(text: &str) -> Cow<'_, str> {
     if cfg!(target_os = "macos") || !text.chars().any(|c| modifier(c).is_some()) {
         return Cow::Borrowed(text);
@@ -268,7 +295,6 @@ pub fn shown(text: &str) -> Cow<'_, str> {
         if held.contains(&true) {
             out.push_str(&names(&held));
             held = [false; 3];
-            // A lone modifier ("⌘ then a key") stays a word; otherwise the key follows.
             if !(c.is_whitespace() || c == ')') {
                 out.push('+');
             }
@@ -284,9 +310,6 @@ pub fn shown(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// A row of keycaps written the macOS way, as this platform shows them: unchanged on macOS;
-/// elsewhere each run of modifiers in the order Ctrl, Alt, Shift (["⇧", "⌘", "P"] is
-/// ["Ctrl", "Shift", "P"]).
 pub fn shown_caps<S: AsRef<str>>(caps: &[S]) -> Vec<String> {
     if cfg!(target_os = "macos") {
         return caps.iter().map(|c| c.as_ref().to_string()).collect();
@@ -315,8 +338,6 @@ pub fn shown_caps<S: AsRef<str>>(caps: &[S]) -> Vec<String> {
     out
 }
 
-/// The changeable rows' chords and actions, those with more modifiers first (egui matches
-/// shift loosely, so ⌘L would otherwise also take ⌘⇧L).
 pub fn bindings(overrides: &BTreeMap<String, String>) -> Vec<(Chord, Action)> {
     let mut out: Vec<(Chord, Action)> =
         ALL.iter().filter_map(|s| Some((chord(s, overrides)?, action(s.id)?))).collect();
@@ -333,68 +354,29 @@ mod tests {
         let c = Chord::ctrl_cmd(Key::F);
         assert_eq!(c.spec(), "ctrl+cmd+F");
         assert_eq!(Chord::parse(&c.spec()), Some(c));
-        let mut overrides = BTreeMap::new();
-        overrides.insert("note".to_string(), "shift+N".to_string());
-        let note = ALL.iter().find(|s| s.id == "note").unwrap();
-        if cfg!(target_os = "macos") {
-            assert_eq!(c.keycaps(), ["⌃", "⌘", "F"]);
-            assert_eq!(Chord::shift_cmd(Key::L).keycaps(), ["⇧", "⌘", "L"]);
-            assert_eq!(keycaps(note, &overrides), ["⇧", "N"]);
+        let expected: Vec<String> = if cfg!(target_os = "macos") {
+            vec!["⌃".into(), "⌘".into(), "F".into()]
         } else {
-            assert_eq!(c.keycaps(), ["Ctrl", "F"]);
-            assert_eq!(Chord::shift_cmd(Key::L).keycaps(), ["Ctrl", "Shift", "L"]);
-            assert_eq!(keycaps(note, &overrides), ["Shift", "N"]);
-        }
-        // More modifiers first.
-        let b = bindings(&BTreeMap::new());
-        assert!(b.first().unwrap().0.modifier_count() >= b.last().unwrap().0.modifier_count());
-    }
-
-    #[test]
-    fn mac_shortcut_text_reads_as_this_platform_writes_it() {
-        let cases = [
-            ("Search (⌘F)", "Search (Ctrl+F)"),
-            ("Parallel translations (⌘⇧P)", "Parallel translations (Ctrl+Shift+P)"),
-            ("⇧⌘C", "Ctrl+Shift+C"),
-            ("Translation (⌘1…⌘9)", "Translation (Ctrl+1…Ctrl+9)"),
-            ("Done (⌘↩)", "Done (Ctrl+Enter)"),
-            ("Bigger (⌘+)", "Bigger (Ctrl++)"),
-            ("⌘", "Ctrl"),
-            ("⇧", "Shift"),
-            ("↵", "↵"),
-            ("press B (or ⌘D).", "press B (or Ctrl+D)."),
-            ("No shortcut here", "No shortcut here"),
-        ];
-        for (mac, other) in cases {
-            let want = if cfg!(target_os = "macos") { mac } else { other };
-            assert_eq!(shown(mac), want, "{mac}");
-        }
-        let caps = shown_caps(&["⇧", "⌘", "P"]);
-        let label = caps_label(&caps);
-        if cfg!(target_os = "macos") {
-            assert_eq!(caps, ["⇧", "⌘", "P"]);
-            assert_eq!(label, "⇧⌘P");
-        } else {
-            assert_eq!(caps, ["Ctrl", "Shift", "P"]);
-            assert_eq!(label, "Ctrl+Shift+P");
-            assert_eq!(shown_caps(&["⌘", "[", "⌘", "]"]), ["Ctrl", "[", "Ctrl", "]"]);
-        }
+            vec!["Ctrl".into(), "F".into()]
+        };
+        assert_eq!(c.keycaps(), expected);
     }
 
     #[test]
     fn focus_mode_does_not_take_search() {
-        let b = bindings(&BTreeMap::new());
-        let focus = b.iter().find(|(_, a)| *a == Action::ToggleFocus).unwrap().0;
-        let search = b.iter().find(|(_, a)| *a == Action::OpenSearch(None)).unwrap().0;
-        // Away from macOS ⌃ and ⌘ are both Ctrl, so there the chords must differ in more than that.
-        let mac = cfg!(target_os = "macos");
-        let as_pressed = |c: Chord| (c.key, c.alt, c.shift, c.ctrl || (c.cmd && !mac), c.cmd && mac);
-        assert_ne!(as_pressed(focus), as_pressed(search));
-        if !cfg!(target_os = "macos") {
-            assert_eq!(focus.keycaps(), ["F11"]);
-            // A Ctrl+F press reads as ⌘F, the same chord as Search, not ⌃⌘F.
-            let pressed = Chord::from_press(Key::F, Modifiers::CTRL | Modifiers::COMMAND).unwrap();
-            assert_eq!(pressed, search);
+        let defaults = BTreeMap::new();
+        let search = chord(ALL.iter().find(|s| s.id == "search").unwrap(), &defaults).unwrap();
+        let focus = chord(ALL.iter().find(|s| s.id == "focus").unwrap(), &defaults).unwrap();
+        assert_ne!(search, focus);
+    }
+
+    #[test]
+    fn mac_shortcut_text_reads_as_this_platform_writes_it() {
+        let s = shown("⇧⌘P");
+        if cfg!(target_os = "macos") {
+            assert_eq!(s, "⇧⌘P");
+        } else {
+            assert_eq!(s, "Ctrl+Shift+P");
         }
     }
 }

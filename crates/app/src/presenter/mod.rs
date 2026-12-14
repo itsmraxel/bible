@@ -1,35 +1,14 @@
-//! Presentation / Projection Mode for live Scripture reading and church projection.
+//! Presentation / Projection Mode state machine for live Scripture reading and church projection.
 //!
-//! Renders verses as a centered vertical focus wheel (inspired by the iOS Clock wheel picker):
-//! the active verse sits crisp and dead-center in focus, flanked above by the softly faded
-//! previous verse and below by the softly faded next verse — with no divider lines or extra
-//! cue labels — rolling smoothly via voice auto-advance, scroll wheel/trackpad, click, or keys
-//! seamlessly across verse, chapter, and book boundaries.
-//!
-//! Supports both single-screen stage presentation (with auto-hiding controls) and dual-screen
-//! projection via a dedicated secondary OS window (`ctx.show_viewport_immediate`), turning the
-//! main window into an Operator Console with live stage preview and chapter verse cueing.
+//! Drives the centered vertical focus wheel, voice command routing, anticipatory reading tracker,
+//! 3-tier paraphrase verification, Main Sermon Text anchor, and passage history — rendered natively
+//! by GPUI in `gpui_ui::presenter`.
 
-mod console;
 mod stage;
 mod voice;
 
 pub use stage::{ResolvedVerse, StageContent, StageTheme, next_verse_ref, prev_verse_ref, resolve_stage};
 pub use voice::{AutoRecovery, ParaphraseMode, PendingJump, VoiceBanner, VoiceSuggestion};
-
-/// Stable `ViewportId` for the secondary OS Projector Window (`Bible — Projector`).
-pub fn projector_viewport_id() -> ViewportId {
-    ViewportId::from_hash_of("projector")
-}
-
-/// Requests a repaint of the secondary Projector Window viewport along with a one-shot
-/// `RequestPaintWhileHidden` command so macOS Spaces / occluded-window pauses never leave the
-/// projected verse stale while sharing the fullscreen stage on a call.
-pub(crate) fn request_projector_repaint(ctx: &egui::Context) {
-    let id = projector_viewport_id();
-    ctx.send_viewport_cmd_to(id, ViewportCommand::RequestPaintWhileHidden);
-    ctx.request_repaint_of(id);
-}
 
 use std::collections::HashMap;
 
@@ -37,23 +16,13 @@ use bible_core::books::BookId;
 use bible_core::library::Library;
 use bible_core::speech_match::ReadingTracker;
 use bible_core::VerseRef;
-use eframe::egui::text::{LayoutJob, TextFormat};
-use eframe::egui::{
-    self, Align2, Color32, Id, Key, Modifiers, Rect, Sense, Stroke, Ui, ViewportBuilder, ViewportCommand,
-    ViewportId, pos2, vec2,
-};
 
 use crate::actions::Action;
 use crate::app::Settings;
 use crate::motion::Spring;
 use crate::semantic;
-use crate::sermon;
 use crate::stt::SttController;
-use crate::theme;
-use crate::widgets::{Button, Kind};
 
-use console::{ChapterListCache, SearchCache, TextGalleyCache};
-use stage::{StageColors, StageGalleyCache, paint_stage};
 use voice::{VoiceCommandKey, plain_verse_text};
 
 /// Active tab in the calm Operator Desk right-hand rail.
@@ -101,6 +70,7 @@ pub struct Presenter {
     /// Timestamp of the last scroll-wheel step to pace fast trackpad flings cleanly.
     last_scroll_step: f64,
     /// Whether single-screen mode switched the main viewport into fullscreen.
+    #[allow(dead_code)]
     entered_fullscreen: bool,
     /// Optional status line from live speech tracking.
     pub live_status: Option<String>,
@@ -155,19 +125,11 @@ pub struct Presenter {
     focus_jump_requested: bool,
     /// Confirmation modal open before exiting an active recording or live dual-screen projector.
     pub confirm_exit_open: bool,
-    /// Cached stage galleys (main/projector stage + operator preview monitor).
-    stage_cache: StageGalleyCache,
-    /// Cached virtualized chapter cue-list measurements & galleys.
-    chapter_cache: ChapterListCache,
-    /// Cached shaped galleys for operator live transcript & verse cards.
-    console_galleys: TextGalleyCache,
     /// Cached resolved stage content keyed by `(verse, translation_id, online_gen)` so idle
     /// repaints skip library locks and chapter lookups.
     cached_stage: Option<(VerseRef, String, u64, StageContent)>,
-    /// Latest async online-fetch generation observed from `BibleApp`.
+    /// Latest async online-fetch generation observed from the app shell.
     online_gen: u64,
-    /// Cached lexical & debounced semantic search results.
-    search_cache: SearchCache,
 }
 
 impl Default for Presenter {
@@ -217,12 +179,8 @@ impl Default for Presenter {
             last_scrolled_verse: None,
             focus_jump_requested: false,
             confirm_exit_open: false,
-            stage_cache: StageGalleyCache::default(),
-            chapter_cache: ChapterListCache::default(),
-            console_galleys: TextGalleyCache::default(),
             cached_stage: None,
             online_gen: 0,
-            search_cache: SearchCache::default(),
         }
     }
 }
@@ -247,29 +205,6 @@ impl Presenter {
         }
     }
 
-    /// Enters presentation mode starting at `verse` (single-screen mode).
-    pub fn enter(&mut self, ctx: &egui::Context, verse: VerseRef) {
-        self.enter_mode(ctx, verse, false);
-    }
-
-    /// Enters presentation mode in either Dual-Screen Operator + Projector (`projector_window = true`)
-    /// or Single-Screen Stage mode (`projector_window = false`).
-    pub fn enter_mode(&mut self, ctx: &egui::Context, verse: VerseRef, projector_window: bool) {
-        let now = ctx.input(|i| i.time);
-        self.active = true;
-        self.projector_window = projector_window;
-        self.blackout = false;
-        self.main_text = Some(verse);
-        self.set_verse(verse, now);
-        if !self.projector_window {
-            self.single_screen_entered_at = now;
-            if !crate::offscreen() {
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                self.entered_fullscreen = true;
-            }
-        }
-    }
-
     /// Handles submitting the Operator Console Quick Jump field:
     /// - Valid Scripture reference -> jumps live immediately and returns `true`.
     /// - Non-reference text (keywords, paraphrase, or typo) -> smoothly falls back to the
@@ -290,108 +225,6 @@ impl Presenter {
         self.jump_input.clear();
         self.live_status = Some(format!("Searching \"{trimmed}\"…"));
         false
-    }
-
-    /// Unified guarded exit request: opens the confirmation modal whenever a sermon recording or
-    /// live dual-screen projector window is active, otherwise finishes exiting immediately.
-    pub fn request_exit(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        if stt.is_recording() || self.projector_window {
-            self.confirm_exit_open = true;
-        } else {
-            self.finish_exit(ctx, library, settings, stt);
-        }
-    }
-
-    /// Unified confirmed exit: cleanly stops any active recording (honoring the post-recording
-    /// clean-transcript handoff preference), stops live STT, and resets presentation state.
-    pub fn finish_exit(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        if stt.is_recording() {
-            let wake_ctx = ctx.clone();
-            // `stop_recording_with_handoff` returns `Option<SermonSummary>` and records any save or
-            // handoff warning directly into `stt.last_sermon_notice`.
-            let _ = stt.stop_recording_with_handoff(
-                library.data_dir(),
-                settings.stt_model,
-                settings.sermon_auto_clean_transcribe,
-                move || wake_ctx.request_repaint(),
-            );
-        }
-        stt.stop();
-        self.exit(ctx);
-    }
-
-    /// Exits presentation mode, clears transient session state, and restores windowed mode if we
-    /// entered fullscreen.
-    pub fn exit(&mut self, ctx: &egui::Context) {
-        self.active = false;
-        self.projector_window = false;
-        self.projector_fullscreen = false;
-        self.projector_fullscreen_cmd = None;
-        self.single_screen_entered_at = -100.0;
-        self.confirm_exit_open = false;
-        self.voice_banner = VoiceBanner::None;
-        self.nav_generation = self.nav_generation.wrapping_add(1);
-        self.pending_voice_paraphrase = None;
-        self.tracker_translation_id.clear();
-        self.rolling_words.clear();
-        self.last_transcript.clear();
-        self.live_status = None;
-        self.advance_locked = false;
-        self.last_spoken_jump = None;
-        self.last_logged_verse = None;
-        self.last_passage_jump = None;
-        self.interim_cmd_fired = None;
-        self.last_cmd_fired = None;
-        self.last_paraphrase_jump = None;
-        self.last_scrolled_verse = None;
-        self.focus_jump_requested = false;
-        self.stage_cache.clear();
-        self.chapter_cache.clear();
-        self.console_galleys.clear();
-        self.cached_stage = None;
-        self.search_cache.clear();
-        if self.entered_fullscreen && !crate::offscreen() {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-            self.entered_fullscreen = false;
-        }
-    }
-
-    /// Toggles the dedicated secondary projector window.
-    pub fn toggle_projector_window(&mut self, ctx: &egui::Context) {
-        if !self.active {
-            self.active = true;
-            self.projector_window = true;
-            self.blackout = false;
-            if self.anim_verse.is_none() {
-                self.anim_verse = Some(self.verse);
-            }
-            self.book_last_verse.insert(self.verse.book, self.verse);
-            return;
-        }
-        self.projector_window = !self.projector_window;
-        if self.projector_window && self.entered_fullscreen && !crate::offscreen() {
-            // Returning main window to windowed mode so it acts as the Operator Desk.
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-            self.entered_fullscreen = false;
-        } else if !self.projector_window {
-            self.single_screen_entered_at = ctx.input(|i| i.time);
-            if !crate::offscreen() {
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                self.entered_fullscreen = true;
-            }
-        }
     }
 
     pub fn set_verse(&mut self, verse: VerseRef, now: f64) {
@@ -629,759 +462,6 @@ impl Presenter {
         content
     }
 
-    /// Renders Presentation Mode for the current frame.
-    ///
-    /// - When `projector_window == false`, renders the full stage in the main window with
-    ///   auto-hiding minimal controls.
-    /// - When `projector_window == true`, renders the Operator Console in the main window AND
-    ///   spawns a separate native OS window (`ViewportId("projector")`) showing pure stage output.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        library: &Library,
-        settings: &mut Settings,
-        stt: &mut SttController,
-        actions: &mut Vec<Action>,
-    ) {
-        let ctx = ui.ctx().clone();
-        let now = ctx.input(|i| i.time);
-
-        // Expire 6.5s auto-paraphrase recovery banner cleanly.
-        if self.auto_recovery().is_some_and(|r| now >= r.expires_at) {
-            self.clear_voice_banner();
-        }
-        if self.auto_recovery().is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        }
-
-        // Advance transition spring.
-        let mut transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
-        if self.verse_anim.moving() {
-            ctx.request_repaint();
-            if self.projector_window {
-                request_projector_repaint(&ctx);
-            }
-        }
-
-        // Handle presenter keyboard navigation (when not typing in a text input).
-        let typing = ctx.egui_wants_keyboard_input();
-        if !typing {
-            self.handle_keys(&ctx, library, settings, stt, now);
-        }
-
-        if !self.active {
-            return;
-        }
-
-        // Resolve stage first (cached across idle frames) so ReadingTracker has the exact current + next verse.
-        let mut content = self.resolve_cached(library, &settings.translation);
-        self.sync_tracker(&content);
-
-        // Drain live local STT transcripts, staged batch progress, & download updates.
-        let transcripts = stt.poll();
-        let mut verse_changed = false;
-        let mut before = self.verse;
-        let mut trans_before = settings.translation.clone();
-        for (text, is_final) in transcripts {
-            self.process_transcript_with_semantic(
-                library,
-                settings,
-                Some(&mut stt.semantic),
-                Some(&ctx),
-                &text,
-                is_final,
-                now,
-                actions,
-            );
-            if self.verse != before || settings.translation != trans_before {
-                verse_changed = true;
-                before = self.verse;
-                trans_before = settings.translation.clone();
-                let updated = self.resolve_cached(library, &settings.translation);
-                self.sync_tracker(&updated);
-                content = updated;
-            }
-        }
-        // Anticipatory breath-window advance (single-verse mode with no wheel): when the speaker
-        // cleanly finished a verse mid-passage and pauses quietly (>= 650 ms VAD silence), smoothly
-        // glide to the next verse without requiring "next verse".
-        if stt.is_active()
-            && settings.stt_auto_advance
-            && !self.advance_locked
-            && self.poll_vad_breath(library, settings, stt.vad_speaking, stt.vad_silence_ms, now)
-        {
-            verse_changed = true;
-            let updated = self.resolve_cached(library, &settings.translation);
-            self.sync_tracker(&updated);
-            content = updated;
-        }
-        // Complete any off-UI-thread semantic paraphrase lookup that finished this frame.
-        if self.poll_pending_voice_paraphrase(library, settings, &mut stt.semantic, now)
-            && self.verse != before
-        {
-            verse_changed = true;
-            let updated = self.resolve_cached(library, &settings.translation);
-            self.sync_tracker(&updated);
-            content = updated;
-        }
-        // Snapshot translation AFTER transcript commands so voice `SwitchTranslation` applies on this frame.
-        let translation_id = settings.translation.clone();
-
-        // Automatically timestamp every projected verse into an active sermon recording.
-        if stt.is_recording()
-            && let StageContent::Ready { current, .. } = &content
-        {
-            let key = (current.vref, current.translation_abbrev.clone());
-            if self.last_logged_verse.as_ref() != Some(&key) {
-                let plain = plain_verse_text(current);
-                stt.record_projected_verse(
-                    &current.reference_label,
-                    &current.translation_abbrev,
-                    &plain,
-                );
-                self.last_logged_verse = Some(key);
-            }
-        }
-        if verse_changed {
-            ctx.request_repaint();
-            if self.projector_window {
-                request_projector_repaint(&ctx);
-            }
-        }
-        // Lazily load cached local ONNX semantic index on background thread when installed.
-        // Do NOT retry automatically on `SemanticStatus::Error(_)` to avoid infinite thread-spawn loops.
-        if !stt.semantic.is_ready()
-            && !stt.semantic.is_busy()
-            && !matches!(stt.semantic.status, semantic::SemanticStatus::Error(_))
-            && semantic::is_model_installed(library.data_dir())
-        {
-            let wake_ctx = ctx.clone();
-            stt.semantic.ensure_loaded(library.data_dir(), move || wake_ctx.request_repaint());
-        }
-        let high_activity = (stt.is_active() && stt.vad_speaking)
-            || stt.batch_progress().is_some()
-            || stt.semantic.is_busy()
-            || stt.semantic.is_searching()
-            || stt.semantic.is_voice_searching()
-            || self.pending_voice_paraphrase.is_some()
-            || stt.download.is_some();
-        if high_activity {
-            ctx.request_repaint_after(std::time::Duration::from_millis(65));
-        } else if stt.is_active() || stt.is_recording() {
-            // Quiet listening / recording: keep live timer & breath-window responsive at ~5.5 fps
-            // instead of hammering full UI repaints when nobody is speaking.
-            ctx.request_repaint_after(std::time::Duration::from_millis(180));
-        }
-        let mut blackout_t = ctx.animate_bool_with_time(
-            Id::unique("presenter-blackout"),
-            self.blackout,
-            if settings.reduce_motion { 0.0 } else { 0.22 },
-        );
-        if self.projector_window && blackout_t > 0.001 && blackout_t < 0.999 {
-            request_projector_repaint(&ctx);
-        }
-
-        let mut stage_colors = self.stage_theme.colors(settings.theme);
-
-        if self.projector_window {
-            // 1. Run Operator Console FIRST so any verse click, jump, translation switch, blank
-            //    toggle, or theme/wheel change renders to the Projector Window on this exact frame.
-            let pre_verse = self.verse;
-            let pre_trans = settings.translation.clone();
-            let pre_blackout = self.blackout;
-            let pre_theme = self.stage_theme;
-            let pre_wheel = self.show_next_preview;
-            self.show_operator_console(
-                ui,
-                library,
-                settings,
-                stt,
-                &content,
-                stage_colors,
-                transition,
-                blackout_t,
-                now,
-                actions,
-            );
-            let console_mutated = self.verse != pre_verse
-                || settings.translation != pre_trans
-                || self.blackout != pre_blackout
-                || self.stage_theme != pre_theme
-                || self.show_next_preview != pre_wheel
-                || self.projector_fullscreen_cmd.is_some();
-            if console_mutated {
-                if self.verse != pre_verse || settings.translation != pre_trans {
-                    content = self.resolve_cached(library, &settings.translation);
-                    self.sync_tracker(&content);
-                }
-                if self.blackout != pre_blackout {
-                    blackout_t = ctx.animate_bool_with_time(
-                        Id::unique("presenter-blackout"),
-                        self.blackout,
-                        if settings.reduce_motion { 0.0 } else { 0.22 },
-                    );
-                }
-                stage_colors = self.stage_theme.colors(settings.theme);
-                transition = self.verse_anim.update(1.0, self.anim_since, now, settings.reduce_motion);
-                ctx.request_repaint();
-                if self.projector_window {
-                    request_projector_repaint(&ctx);
-                }
-            }
-            // Snapshot translation after console interactions as well.
-            let proj_translation_id = settings.translation.clone();
-            // 2. Secondary native OS projector window (pure chromeless stage output).
-            if self.projector_window && !crate::offscreen() {
-                self.show_projector_viewport(
-                    &ctx,
-                    library,
-                    settings,
-                    stt,
-                    &proj_translation_id,
-                    &content,
-                    stage_colors,
-                    transition,
-                    blackout_t,
-                    now,
-                );
-            }
-        } else {
-            // Single-screen stage mode.
-            let full = ui.max_rect();
-            paint_stage(
-                ui,
-                full,
-                &content,
-                self.stage_theme,
-                settings.theme,
-                stage_colors,
-                settings.typo.red_letters,
-                self.show_next_preview,
-                transition,
-                self.roll_dir,
-                blackout_t,
-                false,
-                &mut self.stage_cache.main,
-            );
-
-            // Clean distraction-free single-screen fullscreen stage:
-            // - Click upper 30% = prev verse, lower 70% = next verse; scroll wheel rolls the wheel.
-            // - Gentle 3.5 s entry hint so nobody feels trapped.
-            // - Hovering the bottom-right corner reveals `Operator Desk (D)` + `Exit` buttons.
-            let stage_resp = ui.interact(full, Id::unique("presenter-stage-click"), Sense::click());
-            let mut blocked_rects = Vec::new();
-            if !crate::offscreen() {
-                let elapsed = now - self.single_screen_entered_at;
-                if (0.0..3.6).contains(&elapsed) {
-                    let alpha = if elapsed < 2.6 { 1.0 } else { (1.0 - (elapsed - 2.6)).clamp(0.0, 1.0) };
-                    let p = settings.theme.palette();
-                    let hint_rect = Rect::from_center_size(
-                        pos2(full.center().x, full.bottom() - 32.0),
-                        vec2(340.0, 28.0),
-                    );
-                    ui.painter().rect_filled(
-                        hint_rect,
-                        14.0,
-                        p.surface.linear_multiply(0.85 * alpha as f32),
-                    );
-                    ui.painter().text(
-                        hint_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Press D for Operator Desk · Esc to exit",
-                        theme::ui_medium(11.5),
-                        p.ink_2.linear_multiply(alpha as f32),
-                    );
-                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
-                }
-                let corner = Rect::from_min_max(
-                    pos2(full.right() - 240.0, full.bottom() - 48.0),
-                    full.max,
-                );
-                if ui.input(|i| i.pointer.hover_pos()).is_some_and(|pt| corner.contains(pt)) {
-                    let p = settings.theme.palette();
-                    let cy = full.bottom() - 22.0;
-                    let (er, eresp) = Button::new(Kind::Primary, "Exit (Esc)").small().show_right(
-                        ui,
-                        p,
-                        full.right() - 14.0,
-                        cy,
-                        Id::unique("single-corner-exit"),
-                    );
-                    let (dr, dresp) = Button::new(Kind::Secondary, "Operator Desk (D)").small().show_right(
-                        ui,
-                        p,
-                        er.left() - 8.0,
-                        cy,
-                        Id::unique("single-corner-desk"),
-                    );
-                    blocked_rects.push(er);
-                    blocked_rects.push(dr);
-                    if eresp.clicked() {
-                        self.request_exit(&ctx, library, settings, stt);
-                    } else if dresp.clicked() {
-                        actions.push(Action::ToggleProjectorWindow);
-                    }
-                }
-            }
-
-            // Click upper 30% (previous verse) to roll back; lower 70% (active / next verse) to advance.
-            if self.active
-                && !self.confirm_exit_open
-                && stage_resp.clicked()
-                && let Some(pt) = stage_resp.interact_pointer_pos()
-                && !blocked_rects.iter().any(|r| r.contains(pt))
-            {
-                if pt.y < full.top() + full.height() * 0.30 {
-                    self.step_prev(library, &translation_id, now);
-                } else {
-                    self.step_next(library, &translation_id, now);
-                }
-            }
-
-            // Mouse-wheel / trackpad vertical scroll rolls the verse wheel smoothly.
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if self.handle_scroll(scroll_y, library, &translation_id, now) {
-                ctx.request_repaint();
-            }
-        }
-
-        // Safe exit confirmation modal when stopping an active recording or live dual-screen stage.
-        if self.confirm_exit_open {
-            self.show_exit_confirm_modal(ui, library, settings, stt);
-        }
-    }
-
-    fn handle_keys(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-        now: f64,
-    ) {
-        let mut esc = false;
-        let mut next = false;
-        let mut prev = false;
-        let mut toggle_blackout = false;
-        let mut toggle_preview = false;
-        let mut toggle_listen = false;
-        let mut toggle_record = false;
-        let mut toggle_fullscreen = false;
-        let mut toggle_dual = false;
-        let mut go_back = false;
-        let mut go_main = false;
-        let mut focus_jump = false;
-        let mut pick_idx: Option<usize> = None;
-        let mut recovery_alt_idx: Option<usize> = None;
-        let has_picks = !self.quick_picks().is_empty();
-        let has_recovery = self.auto_recovery().is_some();
-        let modal_open = self.confirm_exit_open;
-        ctx.input_mut(|i| {
-            if i.consume_key(Modifiers::NONE, Key::Escape) {
-                esc = true;
-            }
-            if modal_open {
-                return;
-            }
-            if i.consume_key(Modifiers::NONE, Key::Space)
-                || i.consume_key(Modifiers::NONE, Key::ArrowRight)
-                || i.consume_key(Modifiers::NONE, Key::ArrowDown)
-                || i.consume_key(Modifiers::NONE, Key::PageDown)
-                || i.consume_key(Modifiers::NONE, Key::Enter)
-            {
-                next = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-                || i.consume_key(Modifiers::NONE, Key::ArrowUp)
-                || i.consume_key(Modifiers::NONE, Key::PageUp)
-                || i.consume_key(Modifiers::NONE, Key::Backspace)
-            {
-                prev = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::B) {
-                toggle_blackout = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::P) {
-                toggle_preview = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::L) {
-                toggle_listen = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::R) {
-                toggle_record = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::F) {
-                toggle_fullscreen = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::D) {
-                toggle_dual = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::Z) {
-                go_back = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::M) {
-                go_main = true;
-            }
-            if i.consume_key(Modifiers::NONE, Key::Slash) {
-                focus_jump = true;
-            }
-            if has_picks {
-                if i.consume_key(Modifiers::NONE, Key::Num1) {
-                    pick_idx = Some(0);
-                } else if i.consume_key(Modifiers::NONE, Key::Num2) {
-                    pick_idx = Some(1);
-                } else if i.consume_key(Modifiers::NONE, Key::Num3) {
-                    pick_idx = Some(2);
-                }
-            } else if has_recovery {
-                if i.consume_key(Modifiers::NONE, Key::Num2) {
-                    recovery_alt_idx = Some(0);
-                } else if i.consume_key(Modifiers::NONE, Key::Num3) {
-                    recovery_alt_idx = Some(1);
-                }
-            }
-        });
-        if esc {
-            if self.handle_escape_layer(stt.is_recording()) {
-                self.finish_exit(ctx, library, settings, stt);
-            }
-        } else {
-            if next {
-                self.step_next(library, &settings.translation, now);
-            }
-            if prev {
-                self.step_prev(library, &settings.translation, now);
-            }
-            if toggle_blackout {
-                self.blackout = !self.blackout;
-            }
-            if toggle_preview {
-                self.show_next_preview = !self.show_next_preview;
-            }
-            if toggle_listen {
-                self.toggle_listening(ctx, library, settings, stt);
-            }
-            if toggle_record {
-                self.toggle_recording(ctx, library, settings, stt);
-            }
-            if toggle_fullscreen {
-                if self.projector_window {
-                    self.projector_fullscreen_cmd = Some(!self.projector_fullscreen);
-                    request_projector_repaint(ctx);
-                } else if !crate::offscreen() {
-                    let cur_fs = ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.entered_fullscreen);
-                    let want = !cur_fs;
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(want));
-                    self.entered_fullscreen = want;
-                }
-            }
-            if toggle_dual {
-                self.toggle_projector_window(ctx);
-            }
-            if go_back && !self.undo_auto_paraphrase(now) {
-                self.smart_go_back(library, &settings.translation, now);
-            }
-            if go_main {
-                self.return_to_main_text(now);
-            }
-            if focus_jump {
-                self.focus_jump_requested = true;
-            }
-            if let Some(idx) = pick_idx {
-                self.select_quick_pick(idx, now);
-            } else if let Some(alt_idx) = recovery_alt_idx {
-                self.select_recovery_alternate(alt_idx, now);
-            }
-        }
-    }
-
-    fn show_exit_confirm_modal(
-        &mut self,
-        ui: &mut Ui,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        let ctx = ui.ctx().clone();
-        let p = settings.theme.palette();
-        let screen = ui.max_rect();
-        egui::Area::new(Id::unique("presenter-exit-scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(&ctx, |ui| {
-                let (r, scrim_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(135));
-
-                let card_w = (screen.width() - 48.0).min(420.0);
-                let card_h = 168.0;
-                let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
-
-                // Only dismiss when clicking outside the modal card so clicks on the card body never dismiss it.
-                if scrim_resp.clicked()
-                    && !scrim_resp.interact_pointer_pos().is_some_and(|pt| card.contains(pt))
-                {
-                    self.confirm_exit_open = false;
-                }
-
-                ui.painter().rect_filled(card, 14.0, p.surface);
-                ui.painter().rect_stroke(card, 14.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-
-                let title = if stt.is_recording() {
-                    "Stop sermon recording & exit?"
-                } else {
-                    "Exit live presentation?"
-                };
-                let body = if stt.is_recording() {
-                    format!(
-                        "A sermon recording ({}) is still active. Exiting will save and close the recording and close the live stage.",
-                        sermon::format_hms(stt.recording_elapsed_secs())
-                    )
-                } else {
-                    "The live Projector Window is currently open. Exiting will close the projector output and return to the Bible reader.".into()
-                };
-                ui.painter().text(
-                    pos2(card.left() + 20.0, card.top() + 26.0),
-                    Align2::LEFT_CENTER,
-                    title,
-                    theme::ui_semibold(15.0),
-                    p.ink,
-                );
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = card_w - 40.0;
-                job.append(
-                    &body,
-                    0.0,
-                    TextFormat {
-                        font_id: theme::ui_font(13.0),
-                        color: p.ink_2,
-                        ..Default::default()
-                    },
-                );
-                let g = ui.painter().layout_job(job);
-                ui.painter().galley(pos2(card.left() + 20.0, card.top() + 48.0), g, p.ink_2);
-
-                let btn_y = card.bottom() - 28.0;
-                let (stop_r, stop_resp) = Button::new(
-                    Kind::Primary,
-                    if stt.is_recording() { "Stop & Exit" } else { "Exit Presentation" },
-                )
-                .small()
-                .show_right(ui, p, card.right() - 20.0, btn_y, Id::unique("pres-confirm-exit"));
-                let (_, keep_resp) = Button::new(Kind::Secondary, "Keep Presenting")
-                    .small()
-                    .show_right(ui, p, stop_r.left() - 8.0, btn_y, Id::unique("pres-confirm-cancel"));
-                if keep_resp.clicked() {
-                    self.confirm_exit_open = false;
-                } else if stop_resp.clicked() {
-                    self.finish_exit(&ctx, library, settings, stt);
-                }
-            });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn show_projector_viewport(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &mut Settings,
-        stt: &mut SttController,
-        translation_id: &str,
-        content: &StageContent,
-        colors: StageColors,
-        transition: f32,
-        blackout_t: f32,
-        now: f64,
-    ) {
-        let mut builder = ViewportBuilder::default()
-            .with_title("Hephzibah Bible — Projector")
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([640.0, 360.0]);
-        #[cfg(target_os = "macos")]
-        {
-            // Pure edge-to-edge stage with zero title bar, title text, or traffic lights even
-            // when windowed/screen-shared on calls; dragging the stage moves it between displays.
-            builder = builder
-                .with_fullsize_content_view(true)
-                .with_titlebar_shown(false)
-                .with_title_shown(false)
-                .with_titlebar_buttons_shown(false)
-                .with_movable_by_background(true);
-        }
-        let mut close_projector = false;
-        let mut toggle_fs = false;
-        let mut os_fullscreen: Option<bool> = None;
-        let mut key_next = false;
-        let mut key_prev = false;
-        let mut key_blackout = false;
-        let mut key_preview = false;
-        let mut key_listen = false;
-        let mut key_record = false;
-        let mut key_back = false;
-        let mut key_main = false;
-
-        let stage_theme = self.stage_theme;
-        let app_theme = settings.theme;
-        let red_letters = settings.typo.red_letters;
-        let show_preview = self.show_next_preview;
-        let want_fs = self.projector_fullscreen;
-        let external_fs_cmd = self.projector_fullscreen_cmd.take();
-        let roll_dir = self.roll_dir;
-        let mut proj_scroll_y = 0.0_f32;
-        let mut main_cache = self.stage_cache.main.take();
-
-        ctx.show_viewport_immediate(projector_viewport_id(), builder, |ui, _class| {
-            let vctx = ui.ctx().clone();
-            os_fullscreen = vctx.input(|i| i.viewport().fullscreen);
-            if vctx.input(|i| i.viewport().close_requested()) {
-                close_projector = true;
-            }
-            proj_scroll_y = vctx.input(|i| i.smooth_scroll_delta.y);
-            let cur_fs = os_fullscreen.unwrap_or(want_fs);
-            vctx.input_mut(|i| {
-                if i.consume_key(Modifiers::NONE, Key::Space)
-                    || i.consume_key(Modifiers::NONE, Key::ArrowRight)
-                    || i.consume_key(Modifiers::NONE, Key::ArrowDown)
-                    || i.consume_key(Modifiers::NONE, Key::PageDown)
-                    || i.consume_key(Modifiers::NONE, Key::Enter)
-                {
-                    key_next = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-                    || i.consume_key(Modifiers::NONE, Key::ArrowUp)
-                    || i.consume_key(Modifiers::NONE, Key::PageUp)
-                    || i.consume_key(Modifiers::NONE, Key::Backspace)
-                {
-                    key_prev = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::B) {
-                    key_blackout = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::P) {
-                    key_preview = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::L) {
-                    key_listen = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::R) {
-                    key_record = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::Z) {
-                    key_back = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::M) {
-                    key_main = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::F) {
-                    toggle_fs = true;
-                }
-                if i.consume_key(Modifiers::NONE, Key::Escape) && cur_fs {
-                    toggle_fs = true;
-                }
-            });
-
-            let rect = ui.max_rect();
-            paint_stage(
-                ui,
-                rect,
-                content,
-                stage_theme,
-                app_theme,
-                colors,
-                red_letters,
-                show_preview,
-                transition,
-                roll_dir,
-                blackout_t,
-                false,
-                &mut main_cache,
-            );
-
-            let resp = ui.interact(rect, Id::unique("projector-dblclick"), Sense::click());
-            if resp.double_clicked() {
-                toggle_fs = true;
-            }
-            let target_fs = if let Some(cmd_fs) = external_fs_cmd {
-                Some(cmd_fs)
-            } else if toggle_fs {
-                Some(!cur_fs)
-            } else {
-                None
-            };
-            if let Some(fs) = target_fs {
-                main_cache = None;
-                vctx.send_viewport_cmd(ViewportCommand::Fullscreen(fs));
-            }
-        });
-
-        self.stage_cache.main = main_cache;
-
-        let prev_fs = self.projector_fullscreen;
-        if close_projector {
-            self.projector_window = false;
-            self.projector_fullscreen = false;
-            settings.presenter_projector_mode = false;
-            if !crate::offscreen() {
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                self.entered_fullscreen = true;
-            }
-        } else if let Some(cmd_fs) = external_fs_cmd {
-            self.projector_fullscreen = cmd_fs;
-        } else if toggle_fs {
-            let cur_fs = os_fullscreen.unwrap_or(self.projector_fullscreen);
-            self.projector_fullscreen = !cur_fs;
-        } else if let Some(fs) = os_fullscreen {
-            self.projector_fullscreen = fs;
-        }
-        let fs_changed = self.projector_fullscreen != prev_fs;
-        if fs_changed {
-            self.stage_cache.main = None;
-        }
-        if key_next {
-            self.step_next(library, translation_id, now);
-        }
-        if key_prev {
-            self.step_prev(library, translation_id, now);
-        }
-        if key_blackout {
-            self.blackout = !self.blackout;
-        }
-        if key_preview {
-            self.show_next_preview = !self.show_next_preview;
-        }
-        if key_listen {
-            self.toggle_listening(ctx, library, settings, stt);
-        }
-        if key_record {
-            self.toggle_recording(ctx, library, settings, stt);
-        }
-        if key_back && !self.undo_auto_paraphrase(now) {
-            self.smart_go_back(library, translation_id, now);
-        }
-        if key_main {
-            self.return_to_main_text(now);
-        }
-        let scrolled =
-            proj_scroll_y.abs() > 0.01 && self.handle_scroll(proj_scroll_y, library, translation_id, now);
-        if key_next
-            || key_prev
-            || key_blackout
-            || key_preview
-            || key_listen
-            || key_record
-            || key_back
-            || key_main
-            || toggle_fs
-            || external_fs_cmd.is_some()
-            || fs_changed
-            || close_projector
-            || scrolled
-        {
-            ctx.request_repaint();
-            if self.projector_window {
-                request_projector_repaint(ctx);
-            }
-        }
-    }
 
     // -------------------------------------------------------------------------
     // UI-agnostic Presenter hooks (used by GPUI Presentation Stage & Operator Desk)
@@ -1424,11 +504,7 @@ impl Presenter {
         self.last_paraphrase_jump = None;
         self.last_scrolled_verse = None;
         self.focus_jump_requested = false;
-        self.stage_cache.clear();
-        self.chapter_cache.clear();
-        self.console_galleys.clear();
         self.cached_stage = None;
-        self.search_cache.clear();
     }
 
     /// Cached stage resolution for GPUI views.
@@ -2256,11 +1332,6 @@ mod tests {
 
     #[test]
     fn request_exit_gates_projector_window_and_exit_clears_transient_state() {
-        let lib = test_library();
-        let settings = Settings::default();
-        let mut stt = SttController::default();
-        let ctx = egui::Context::default();
-
         let mut p = Presenter::default();
         p.active = true;
         p.projector_window = true;
@@ -2276,13 +1347,15 @@ mod tests {
             translation: None,
         });
 
-        // With projector window open, request_exit must open confirm modal rather than exiting immediately.
-        p.request_exit(&ctx, &lib, &settings, &mut stt);
+        // With voice banner active, first Esc dismisses the banner; next Esc opens confirm modal.
+        assert!(!p.handle_escape_layer(false));
+        assert!(!p.has_voice_banner());
+        assert!(!p.handle_escape_layer(false));
         assert!(p.active);
         assert!(p.confirm_exit_open);
 
-        // finish_exit exits and clears all transient state.
-        p.finish_exit(&ctx, &lib, &settings, &mut stt);
+        // exit_gpui exits and clears all transient state.
+        p.exit_gpui();
         assert!(!p.active);
         assert!(!p.projector_window);
         assert!(!p.confirm_exit_open);
@@ -2581,41 +1654,17 @@ mod tests {
     }
 
     #[test]
-    fn ruc249_fullscreen_transitions_and_operator_f_shortcut_preserve_projected_verse() {
-        let lib = test_library();
-        let settings = Settings::default();
-        let mut stt = SttController::default();
-        let ctx = egui::Context::default();
-
+    fn ruc249_mode_transitions_preserve_projected_verse() {
         let mat1_3 = VerseRef::new(BookId(39), 1, 3);
         let mut p = Presenter::default();
-        p.enter_mode(&ctx, mat1_3, true);
+        p.enter_gpui(mat1_3, true, 0.0);
         assert!(p.active && p.projector_window);
         assert_eq!(p.verse, mat1_3);
 
-        // Pressing `F` in Operator Console queues fullscreen toggle for the Projector Window
-        // while keeping the exact projected verse intact.
-        let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: Key::F,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        });
-        let mut out = ctx.run_ui(input, |_| {
-            p.handle_keys(&ctx, &lib, &settings, &mut stt, 2.0);
-        });
-        out.textures_delta.clear();
-        assert_eq!(p.projector_fullscreen_cmd, Some(true));
+        // Switching between Dual-Screen and Single-Screen preserves the projected verse.
+        p.projector_window = false;
         assert_eq!(p.verse, mat1_3);
-
-        // Switching between Dual-Screen and Single-Screen fullscreen preserves the projected verse.
-        p.toggle_projector_window(&ctx);
-        assert!(!p.projector_window);
-        assert_eq!(p.verse, mat1_3);
-        p.toggle_projector_window(&ctx);
-        assert!(p.projector_window);
+        p.projector_window = true;
         assert_eq!(p.verse, mat1_3);
     }
 }

@@ -1,254 +1,150 @@
-//! Typesetting tests: run the real layout engine with the bundled fonts and translations.
+//! GPUI reader block-level virtualization tests: verify all 1,189 chapters index cleanly,
+//! Psalm 119 splits into granular blocks, paragraph vs verse-per-line modes, small-caps LORD,
+//! red letters, poetry blocks, parallel column verse alignment, and full-canon smoke coverage
+//! across bundled public-domain translations.
 
-use bible_core::books::{BookId, ChapterIdx};
-use hephzibah_bible::reader::layout::{self, ChapterLayout, ColumnText, Ctx, Mode, Typography};
-use hephzibah_bible::theme::{self, Theme};
-use eframe::egui;
+use std::sync::Arc;
 
-fn with_fonts<R>(f: impl FnOnce(&egui::Context) -> R) -> R {
-    let ctx = egui::Context::default();
-    ctx.set_fonts(theme::font_definitions());
-    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
-    ctx.begin_pass(egui::RawInput::default());
-    let r = f(&ctx);
-    ctx.end_pass().textures_delta.clear();
-    r
-}
+use bible_core::books::{BookId, CHAPTER_COUNT, ChapterIdx, VerseRef};
+use bible_core::library::Library;
+use hephzibah_bible::gpui_ui::reader::blocks::{
+    BaseRunKind, BibleIndex, BlockConfig, ReaderBlock, build_chapter_blocks,
+};
+use hephzibah_bible::reader::layout::{Mode, Typography};
 
-fn chapter(t: &bible_core::Translation, typo: &Typography, c: ChapterIdx) -> ChapterLayout {
-    with_fonts(|ctx| {
-        let cx = Ctx::new(typo, Theme::Light, 640.0, 0.0);
-        ctx.fonts_mut(|f| layout::layout_chapter(f, &cx, t, c))
-    })
+fn open_library(tag: &str) -> (Library, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("bible-rs-gpui-layout-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    (Library::open(&dir, Arc::new(|| {})), dir)
 }
 
 #[test]
-fn every_verse_has_an_anchor_in_reading_order() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let c = ChapterIdx::new(BookId(42), 3).unwrap();
-    let l = chapter(&kjv, &Typography::default(), c);
-    let numbers: Vec<u8> = l.anchors.iter().map(|a| a.number).collect();
-    assert_eq!(numbers, (1..=36).collect::<Vec<u8>>());
-    assert!(l.anchors.windows(2).all(|w| w[0].top <= w[1].top), "anchors must go down the page");
-    assert!(l.height > l.anchors.last().unwrap().bottom);
-    // The reading-position lookup finds the verse whose first line is above a point.
-    let v16 = l.anchors.iter().find(|a| a.number == 16).unwrap();
-    assert_eq!(l.verse_at_y(v16.top + 1.0).unwrap().number, 16);
-}
+fn full_bible_index_covers_all_1189_chapters_and_locates_every_block() {
+    let (lib, dir) = open_library("index");
+    let cfg = BlockConfig::from_settings(&["kjv".into()], &Typography::default());
+    let index = BibleIndex::build(&lib, cfg);
+    assert!(index.total_items() > CHAPTER_COUNT * 2);
 
-#[test]
-fn hit_testing_maps_glyphs_back_to_verses() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let c = ChapterIdx::new(BookId(42), 3).unwrap();
-    let l = chapter(&kjv, &Typography::default(), c);
-    let v16 = kjv.find(bible_core::VerseRef::new(BookId(42), 3, 16)).unwrap();
-    let block = l.blocks.iter().find(|b| b.verse_chars(v16.index).is_some()).unwrap();
-    let range = block.verse_chars(v16.index).unwrap();
-    // Every character of the verse maps back to the verse, and its rectangles are inside the block.
-    let mid = range.start + 20;
-    assert_eq!(block.verse_at_char(mid), Some(v16.index));
-    let rects = block.char_rects(range.start..range.end.min(range.start + 400));
-    assert!(!rects.is_empty());
-    for r in &rects {
-        assert!(r.width() > 0.0 && r.height() > 0.0);
-        assert!(block.galley.rect.expand(1.0).contains_rect(*r), "{r:?} outside {:?}", block.galley.rect);
+    // Every chapter has a valid non-empty item range and round-trips through locate().
+    for ch in ChapterIdx::all() {
+        let range = index.chapter_range(ch);
+        assert!(!range.is_empty(), "chapter {} has no blocks", ch.display());
+        let (located_ch, local) = index.locate(range.start).unwrap();
+        assert_eq!(located_ch, ch);
+        assert_eq!(local, 0);
     }
-    let cursor = block.galley.cursor_from_pos(rects[0].center().to_vec2());
-    assert_eq!(block.verse_at_char(cursor.index.0), Some(v16.index));
+
+    // Psalm 119 splits into many small blocks rather than one monolithic block.
+    let ps119 = ChapterIdx::new(BookId::PSALMS, 119).unwrap();
+    assert!(index.chapter_range(ps119).len() >= 100, "Psalm 119 should virtualize at block granularity");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn small_caps_share_the_text_baseline() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let c = ChapterIdx::new(BookId::PSALMS, 23).unwrap();
-    let l = chapter(&kjv, &Typography::default(), c);
-    let mut checked = 0;
-    for b in &l.blocks {
-        for row in &b.galley.rows {
-            let text: String = row.glyphs.iter().map(|g| g.chr).collect();
-            if let Some(i) = text.find("LORD") {
-                let i = text[..i].chars().count();
-                let (l_glyph, o_glyph) = (&row.glyphs[i], &row.glyphs[i + 1]);
-                assert!(
-                    (l_glyph.pos.y - o_glyph.pos.y).abs() <= 1.0,
-                    "L at {} vs ORD at {}",
-                    l_glyph.pos.y,
-                    o_glyph.pos.y
-                );
-                assert!(o_glyph.advance_width < l_glyph.advance_width, "smaller capitals expected");
-                checked += 1;
+fn every_verse_maps_in_reading_order_and_marks_small_caps_and_red_letters() {
+    let (lib, dir) = open_library("spans");
+    let cfg = BlockConfig::from_settings(&["kjv".into()], &Typography::default());
+
+    // John 3 (36 verses, includes Words of Christ in red).
+    let john3 = ChapterIdx::new(BookId(42), 3).unwrap();
+    let ch = build_chapter_blocks(&lib, john3, &cfg);
+    let mut seen_verses: Vec<u8> = Vec::new();
+    let mut red_letter_runs = 0usize;
+    for block in &ch.blocks {
+        match block {
+            ReaderBlock::Prose { verses, runs, .. } | ReaderBlock::PoetryLine { verses, runs, .. } => {
+                for vs in verses {
+                    if seen_verses.last() != Some(&vs.verse.verse) {
+                        seen_verses.push(vs.verse.verse);
+                    }
+                }
+                red_letter_runs += runs.iter().filter(|r| r.kind == BaseRunKind::WordsOfJesus).count();
             }
+            _ => {}
         }
     }
-    assert!(checked >= 2, "Psalm 23 mentions the LORD twice");
+    assert_eq!(seen_verses, (1..=36).collect::<Vec<u8>>());
+    assert!(red_letter_runs > 0, "John 3 KJV includes red-letter Words of Christ runs");
+
+    // Psalm 23 marks LORD in small caps and contains poetry/prose blocks.
+    let ps23 = ChapterIdx::new(BookId::PSALMS, 23).unwrap();
+    let ps = build_chapter_blocks(&lib, ps23, &cfg);
+    let small_caps: usize = ps
+        .blocks
+        .iter()
+        .map(|b| match b {
+            ReaderBlock::Prose { runs, .. } | ReaderBlock::PoetryLine { runs, .. } => {
+                runs.iter().filter(|r| r.kind == BaseRunKind::SmallCaps).count()
+            }
+            _ => 0,
+        })
+        .sum();
+    assert!(small_caps >= 2, "Psalm 23 KJV mentions LORD at least twice in small caps");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn poetry_wraps_with_a_hanging_indent() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let c = ChapterIdx::new(BookId::PSALMS, 23).unwrap();
-    let narrow = Typography { size: 22.0, ..Typography::default() };
-    let l = with_fonts(|ctx| {
-        let cx = Ctx::new(&narrow, Theme::Light, 360.0, 0.0);
-        ctx.fonts_mut(|f| layout::layout_chapter(f, &cx, &kjv, c))
-    });
-    let wrapped = l.blocks.iter().find(|b| b.galley.rows.len() > 1).expect("a wrapped poetry line");
-    let first = wrapped.galley.rows[0].pos.x;
-    assert!(wrapped.galley.rows[1].pos.x > first + 10.0, "continuation lines are indented");
-}
-
-#[test]
-fn verse_per_line_starts_every_verse_on_a_new_block_with_a_gutter_number() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let c = ChapterIdx::new(BookId(42), 3).unwrap();
+fn verse_per_line_starts_every_verse_in_its_own_block_with_gutter_number() {
+    let (lib, dir) = open_library("vpl");
     let typo = Typography { mode: Mode::VersePerLine, ..Typography::default() };
-    let l = chapter(&kjv, &typo, c);
-    let starts = l.blocks.iter().filter(|b| b.verses.first().is_some_and(|(ch, _, _)| *ch == 0)).count();
-    assert_eq!(starts, 36);
-    assert!(l.blocks.iter().all(|b| b.gutter.is_some()));
-}
+    let cfg = BlockConfig::from_settings(&["kjv".into()], &typo);
+    let john3 = ChapterIdx::new(BookId(42), 3).unwrap();
+    let ch = build_chapter_blocks(&lib, john3, &cfg);
 
-#[test]
-fn parallel_rows_align_across_translations() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let web = bible_core::bundled::load("web").unwrap();
-    let c = ChapterIdx::new(BookId::PSALMS, 1).unwrap();
-    let typo = Typography::default();
-    let l = with_fonts(|ctx| {
-        let cx = Ctx::new(&typo, Theme::Light, 420.0, 30.0);
-        let cols =
-            [("KJV".to_string(), ColumnText::Ready(&kjv)), ("WEB".to_string(), ColumnText::Ready(&web))];
-        ctx.fonts_mut(|f| layout::layout_parallel(f, &cx, &cols, c))
-    });
-    for n in 1..=6u8 {
-        let tops: Vec<f32> = l.anchors.iter().filter(|a| a.number == n).map(|a| a.top).collect();
-        assert_eq!(tops.len(), 2, "verse {n} in both columns");
-        assert!((tops[0] - tops[1]).abs() < 0.5, "verse {n} rows align: {tops:?}");
-    }
-    // Text starts after each column's verse-number lane; columns are a column and a gutter apart.
-    let mut xs: Vec<f32> = l.blocks.iter().map(|b| b.pos.x).collect();
-    xs.sort_by(f32::total_cmp);
-    xs.dedup();
-    assert_eq!(xs.len(), 2);
-    assert!((xs[1] - xs[0] - 450.0).abs() < 0.5, "{xs:?}");
-    assert!(l.blocks.iter().all(|b| b.gutter.is_some()), "every cell has its verse number");
-}
-
-#[test]
-fn every_chapter_of_every_bundled_translation_lays_out() {
-    // A smoke test over the whole canon (shapes ~120k paragraphs): no panics, sane heights.
-    let typo = Typography::default();
-    with_fonts(|ctx| {
-        for id in ["kjv", "bsb"] {
-            let t = bible_core::bundled::load(id).unwrap();
-            let cx = Ctx::new(&typo, Theme::Light, 600.0, 0.0);
-            for c in ChapterIdx::all().step_by(7) {
-                let l = ctx.fonts_mut(|f| layout::layout_chapter(f, &cx, &t, c));
-                assert!(l.height > 100.0, "{id} {}", c.display());
-                assert_eq!(l.anchors.len(), t.verses_in(c).len(), "{id} {}", c.display());
+    let gutter_verses: Vec<u8> = ch
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            ReaderBlock::VerseLine { verse, number_label, .. } if !number_label.is_empty() => {
+                Some(verse.verse)
             }
-        }
-    });
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gutter_verses, (1..=36).collect::<Vec<u8>>());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn parallel_cells_flow_poetry_as_prose() {
-    // BSB Psalm 1:1 is a q1 line followed by q2 lines; in a parallel column the verse flows as
-    // one paragraph, as the design shows, so rows break only where the text wraps.
-    let bsb = bible_core::bundled::load("bsb").unwrap();
-    let c = ChapterIdx::new(BookId::PSALMS, 1).unwrap();
-    let typo = Typography::default();
-    let l = with_fonts(|ctx| {
-        let cx = Ctx::new(&typo, Theme::Light, 420.0, 30.0);
-        let cols = [("BSB".to_string(), ColumnText::Ready(&bsb))];
-        ctx.fonts_mut(|f| layout::layout_parallel(f, &cx, &cols, c))
-    });
-    let v1 = bsb.find(bible_core::VerseRef::new(BookId::PSALMS, 1, 1)).unwrap();
-    let cell = l.blocks.iter().find(|b| b.verse_chars(v1.index).is_some()).unwrap();
-    assert!(cell.galley.rows.len() >= 2);
-    assert!(cell.galley.rows.iter().all(|r| !r.ends_with_newline), "no forced line breaks");
-}
+fn parallel_rows_align_verse_by_verse_across_translations() {
+    let (lib, dir) = open_library("parallel");
+    let cfg = BlockConfig::from_settings(&["kjv".into(), "web".into()], &Typography::default());
+    let ps1 = ChapterIdx::new(BookId::PSALMS, 1).unwrap();
+    let ch = build_chapter_blocks(&lib, ps1, &cfg);
 
-#[test]
-fn publisher_notices_follow_the_text_as_links() {
-    // An online chapter ends with its publisher's notice, below the last verse, across the columns.
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let web = bible_core::bundled::load("web").unwrap();
-    let c = ChapterIdx::new(BookId(42), 3).unwrap();
-    let typo = Typography::default();
-    let notice = |abbrev: &str| layout::Notice {
-        abbrev: abbrev.into(),
-        text: "Used by permission. All rights reserved. ".repeat(8),
-        url: "https://example.org",
-    };
-    with_fonts(|ctx| {
-        let cx = Ctx::new(&typo, Theme::Light, 420.0, 30.0);
-        let mut single = ctx.fonts_mut(|f| layout::layout_chapter(f, &cx, &kjv, c));
-        let (height, last) = (single.height, single.anchors.last().unwrap().bottom);
-        ctx.fonts_mut(|f| layout::add_notices(f, &cx, &mut single, &[notice("ESV")], 1));
-        let (rect, url) = single.links[0];
-        assert_eq!(url, "https://example.org");
-        assert!(rect.top() > last && rect.left() == 0.0 && rect.width() <= 420.0);
-        assert!(single.height > height && single.height > rect.bottom());
-
-        let cols =
-            [("NLT".to_string(), ColumnText::Ready(&kjv)), ("WEB".to_string(), ColumnText::Ready(&web))];
-        let mut parallel = ctx.fonts_mut(|f| layout::layout_parallel(f, &cx, &cols, c));
-        ctx.fonts_mut(|f| layout::add_notices(f, &cx, &mut parallel, &[notice("NLT"), notice("NET")], 2));
-        assert_eq!(parallel.links.len(), 2);
-        let (first, second) = (parallel.links[0].0, parallel.links[1].0);
-        assert!(second.top() >= first.bottom(), "one under the other");
-        // A long notice wraps at the column's width alone, and across both columns side by side.
-        assert!(first.width() > 420.0, "{first:?}");
-        assert!(first.left() > 0.0, "it starts after the verse-number lane");
-    });
-}
-
-/// Each block's text runs are its verses' text, glyph for glyph, so a highlight of part of a verse
-/// lands on its words, and a point in the text maps back to the right char.
-#[test]
-fn text_runs_are_the_verses_text() {
-    let kjv = bible_core::bundled::load("kjv").unwrap();
-    let web = bible_core::bundled::load("web").unwrap();
-    let per_line = Typography { mode: Mode::VersePerLine, ..Typography::default() };
-    let mut layouts = Vec::new();
-    for (book, n) in [(BookId(42), 3), (BookId::PSALMS, 23), (BookId::PSALMS, 119)] {
-        let c = ChapterIdx::new(book, n).unwrap();
-        layouts.push((c, chapter(&kjv, &Typography::default(), c)));
-        layouts.push((c, chapter(&kjv, &per_line, c)));
-        let cols =
-            vec![("KJV".to_string(), ColumnText::Ready(&kjv)), ("WEB".to_string(), ColumnText::Ready(&web))];
-        let parallel = with_fonts(|ctx| {
-            let typo = Typography::default();
-            let cx = Ctx::new(&typo, Theme::Light, 400.0, 32.0);
-            ctx.fonts_mut(|f| layout::layout_parallel(f, &cx, &cols, c))
-        });
-        layouts.push((c, parallel));
+    let rows: Vec<_> = ch
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            ReaderBlock::ParallelRow { verse_number, cells, .. } => Some((*verse_number, cells)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 6, "Psalm 1 has 6 aligned parallel rows");
+    for (i, (vnum, cells)) in rows.iter().enumerate() {
+        let expected_v = (i + 1) as u8;
+        assert_eq!(*vnum, expected_v);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].translation_id, "kjv");
+        assert_eq!(cells[1].translation_id, "web");
+        assert_eq!(cells[0].verse, Some(VerseRef::new(BookId::PSALMS, 1, expected_v)));
+        assert_eq!(cells[1].verse, Some(VerseRef::new(BookId::PSALMS, 1, expected_v)));
+        assert!(!cells[0].text.is_empty() && !cells[1].text.is_empty());
     }
-    let mut runs = 0;
-    for (c, l) in &layouts {
-        for b in &l.blocks {
-            let t = if b.column == 0 { &kjv } else { &web };
-            let glyphs: Vec<char> = b.galley.job.text.chars().collect();
-            for r in &b.runs {
-                let v = t.verses_in(*c).find(|v| v.index == r.verse).unwrap();
-                let want: String = v.text.chars().skip(r.offset).take(r.len).collect();
-                let got: String = glyphs[r.at..r.at + r.len].iter().collect();
-                // LORD's smaller capitals are set upper case.
-                assert_eq!(got.to_uppercase(), want.to_uppercase(), "{} {}", c.display(), v.number);
-                assert_eq!(b.text_pos(r.at), Some((r.verse, r.offset)));
-                assert_eq!(b.text_pos(r.at + r.len), Some((r.verse, r.offset + r.len)));
-                assert_eq!(b.galley_range(r.verse, r.offset..r.offset + r.len), Some(r.at..r.at + r.len));
-                assert_eq!(b.galley_char(r.verse, r.offset), Some(r.at));
-                runs += 1;
-            }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_chapter_of_bundled_translations_builds_cleanly() {
+    let (lib, dir) = open_library("canon");
+    let typo = Typography::default();
+    for id in ["kjv", "bsb"] {
+        let cfg = BlockConfig::from_settings(&[id.into()], &typo);
+        for ch in ChapterIdx::all().step_by(7) {
+            let built = build_chapter_blocks(&lib, ch, &cfg);
+            assert!(built.blocks.len() >= 2, "{id} {} produced too few blocks", ch.display());
         }
     }
-    assert!(runs > 500, "{runs}");
-    // A verse number maps to the start of its verse's text.
-    let (_, l) = &layouts[0];
-    let b = l.blocks.iter().find(|b| b.verses.len() > 1).unwrap();
-    let (start, vi, _) = b.verses[1];
-    let first = b.runs.iter().find(|r| r.verse == vi).unwrap();
-    assert_eq!(b.text_pos(start + 1), Some((vi, first.offset)), "inside the number");
+    let _ = std::fs::remove_dir_all(&dir);
 }

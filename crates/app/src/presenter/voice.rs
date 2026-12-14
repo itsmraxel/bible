@@ -7,13 +7,11 @@ use bible_core::books::BookId;
 use bible_core::library::{Entry, EntryKind, Library};
 use bible_core::model::Translation;
 use bible_core::speech_match::{self, ReadingTracker, SpokenIntent, TrackerEvent};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::Action;
 use crate::app::Settings;
 use crate::semantic::{self, SemanticController};
-use crate::stt::SttController;
 
 use super::Presenter;
 use super::stage::{ResolvedVerse, StageContent, format_vref, truncate_utf8};
@@ -314,59 +312,6 @@ impl Presenter {
         }
     }
 
-    /// Toggles local Speech-to-Text listening on or off.
-    pub fn toggle_listening(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        if stt.is_active() {
-            stt.stop();
-            self.live_status = None;
-        } else {
-            let wake_ctx = ctx.clone();
-            stt.start(
-                library.data_dir(),
-                settings.stt_model,
-                settings.stt_source_mode,
-                settings.stt_device.as_deref(),
-                move || wake_ctx.request_repaint(),
-            );
-        }
-    }
-
-    /// Toggles crash-safe multi-part Sermon WAV recording & live transcript/verse logging.
-    pub fn toggle_recording(
-        &mut self,
-        ctx: &egui::Context,
-        library: &Library,
-        settings: &Settings,
-        stt: &mut SttController,
-    ) {
-        if stt.is_recording() {
-            let wake_ctx = ctx.clone();
-            let _ = stt.stop_recording_with_handoff(
-                library.data_dir(),
-                settings.stt_model,
-                settings.sermon_auto_clean_transcribe,
-                move || wake_ctx.request_repaint(),
-            );
-            self.last_logged_verse = None;
-        } else {
-            let wake_ctx = ctx.clone();
-            self.last_logged_verse = None;
-            stt.start_recording(
-                library.data_dir(),
-                settings.stt_model,
-                settings.stt_source_mode,
-                settings.stt_device.as_deref(),
-                move || wake_ctx.request_repaint(),
-            );
-        }
-    }
-
     /// Evaluates real-time VAD speech/silence state for anticipatory end-of-verse page turns in
     /// single-verse mode (when the faded next-verse wheel is hidden).
     pub fn poll_vad_breath(
@@ -411,29 +356,10 @@ impl Presenter {
         now: f64,
         actions: &mut Vec<Action>,
     ) {
-        self.process_transcript_with_semantic(library, settings, None, None, text, is_final, now, actions);
+        self.process_transcript_with_wakeup(library, settings, None, None, text, is_final, now, actions);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn process_transcript_with_semantic(
-        &mut self,
-        library: &Library,
-        settings: &mut Settings,
-        semantic: Option<&mut SemanticController>,
-        wake_ctx: Option<&egui::Context>,
-        text: &str,
-        is_final: bool,
-        now: f64,
-        actions: &mut Vec<Action>,
-    ) {
-        let wake = wake_ctx.map(|c| {
-            let c = c.clone();
-            Arc::new(move || c.request_repaint()) as Arc<dyn Fn() + Send + Sync>
-        });
-        self.process_transcript_with_wakeup(library, settings, semantic, wake, text, is_final, now, actions);
-    }
-
-    /// UI-framework-independent transcript ingestion used by both GPUI and legacy egui.
+    /// UI-framework-independent transcript ingestion.
     #[allow(clippy::too_many_arguments)]
     pub fn process_transcript_with_wakeup(
         &mut self,
@@ -1086,6 +1012,7 @@ impl Presenter {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn local_index_translation(library: &Library, active_id: &str) -> Option<Arc<Translation>> {
     if let Some(entry) = library.get(active_id)
         && !matches!(entry.kind, EntryKind::Online(_))

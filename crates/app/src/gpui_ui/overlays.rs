@@ -87,6 +87,16 @@ impl ToastQueue {
             last.expires_at = expires_at;
             return;
         }
+        // Repeatedly toggling a bookmark on the same verse collapses into one toast with the
+        // latest state ("Bookmarked John 3:8" <-> "Removed bookmark John 3:8").
+        if let Some(target_ref) = bookmark_toast_ref(&msg)
+            && let Some(existing) =
+                self.items.iter_mut().rev().find(|t| bookmark_toast_ref(&t.message) == Some(target_ref))
+        {
+            existing.message = msg;
+            existing.expires_at = expires_at;
+            return;
+        }
         self.items.push(ToastItem { id, message: msg, expires_at });
         if self.items.len() > 3 {
             let excess = self.items.len() - 3;
@@ -112,6 +122,12 @@ impl ToastQueue {
     pub fn items(&self) -> &[ToastItem] {
         &self.items
     }
+}
+
+fn bookmark_toast_ref(msg: &str) -> Option<&str> {
+    msg.strip_prefix("Bookmarked ")
+        .or_else(|| msg.strip_prefix("Removed bookmark "))
+        .filter(|s| !s.is_empty())
 }
 
 pub fn render_toast_stack(
