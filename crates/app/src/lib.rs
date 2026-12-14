@@ -10,6 +10,7 @@ pub mod book_picker;
 pub mod cli;
 pub mod compare_popover;
 pub mod deep_link;
+pub mod gpui_ui;
 pub mod icons;
 pub mod keymap;
 #[cfg(target_os = "macos")]
