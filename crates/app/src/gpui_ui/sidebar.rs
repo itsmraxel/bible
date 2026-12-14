@@ -33,6 +33,8 @@ pub struct SearchHit {
     pub snippet: SharedString,
 }
 
+type SidebarCallback = Rc<dyn Fn(SidebarEvent, &mut App)>;
+
 /// Actions emitted by interactive controls in the GPUI Sidebar.
 #[derive(Debug, Clone)]
 pub enum SidebarEvent {
@@ -263,7 +265,7 @@ impl SidebarState {
         settings: &Settings,
         palette: &'static Palette,
         is_dark: bool,
-        cb: Rc<dyn Fn(SidebarEvent, &mut App)>,
+        cb: SidebarCallback,
     ) -> impl IntoElement {
         let pinned = settings.pinned();
         let grouping = settings.book_grouping;
@@ -390,7 +392,7 @@ impl SidebarState {
         active_book: BookId,
         palette: &'static Palette,
         is_dark: bool,
-        cb: Rc<dyn Fn(SidebarEvent, &mut App)>,
+        cb: SidebarCallback,
     ) -> impl IntoElement {
         let info = book.info();
         let is_active = book == active_book;
@@ -497,7 +499,7 @@ impl SidebarState {
         settings: &Settings,
         palette: &'static Palette,
         is_dark: bool,
-        cb: Rc<dyn Fn(SidebarEvent, &mut App)>,
+        cb: SidebarCallback,
     ) -> impl IntoElement {
         let cur_book = active_chapter.book();
         let scopes = [
@@ -651,7 +653,7 @@ impl SidebarState {
         sermon_count: usize,
         palette: &'static Palette,
         is_dark: bool,
-        cb: Rc<dyn Fn(SidebarEvent, &mut App)>,
+        cb: SidebarCallback,
     ) -> impl IntoElement {
         let (hl_count, note_count, bm_count) = study.counts();
         let trans_count = library.entries().len();

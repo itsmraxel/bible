@@ -23,6 +23,11 @@ use crate::reader::layout::Mode;
 use crate::theme::Theme;
 
 use super::actions::{self, MenuState, SHELL_KEY_CONTEXT};
+use super::palette::{PaletteAction, PaletteState};
+use super::popovers::{
+    ActivePopover, PopoverEvent, persist_note_edit, render_book_picker, render_compare_popover,
+    render_note_popover, render_translation_picker, render_verse_action_bar,
+};
 use super::primitives::{Button, ButtonKind, ButtonSize, Capsule, Divider};
 use super::reader::format_popover::{FormatChange, apply_format_change, render_text_format_popover};
 use super::reader::scrollbar::BibleScrollbarState;
@@ -95,7 +100,10 @@ pub struct BibleAppShell {
     active_verse: u8,
     active_page: Page,
     sidebar_open: bool,
-    format_popover_open: bool,
+    active_popover: ActivePopover,
+    palette: PaletteState,
+    book_picker_input: Entity<TextInput>,
+    note_popover_input: Entity<TextInput>,
     sidebar: SidebarState,
     reader: ReaderState,
     scrollbar: BibleScrollbarState,
@@ -114,8 +122,24 @@ impl BibleAppShell {
     pub fn new(init: Option<Init>, online_gen: Arc<AtomicU64>, cx: &mut Context<Self>) -> Self {
         let initial_theme = init.as_ref().map_or(Theme::Light, |i| i.settings.theme);
         let search_input = cx.new(|cx| TextInput::new("Search or jump…", initial_theme, cx));
+        let book_picker_input = cx.new(|cx| TextInput::new("Filter books…", initial_theme, cx));
+        let note_popover_input = cx.new(|cx| TextInput::new("Write a study note…", initial_theme, cx).multiline(true));
+        let palette = PaletteState::new(initial_theme, cx);
         let sidebar = SidebarState::new(initial_theme, cx);
-        let mut subscriptions = vec![cx.subscribe(&search_input, Self::on_search_event)];
+        let mut subscriptions = vec![
+            cx.subscribe(&search_input, Self::on_search_event),
+            cx.subscribe(&book_picker_input, |this, _, ev, cx| match ev {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Escape => {
+                    if matches!(this.active_popover, ActivePopover::BookPicker { .. }) {
+                        this.active_popover = ActivePopover::None;
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Submit(_) => {}
+            }),
+            palette.subscribe(cx, Self::on_palette_input),
+        ];
         subscriptions.extend(sidebar.subscribe(
             cx,
             |this, ev, cx| {
@@ -135,7 +159,10 @@ impl BibleAppShell {
             active_verse: 1,
             active_page: Page::Reader,
             sidebar_open: false,
-            format_popover_open: false,
+            active_popover: ActivePopover::None,
+            palette,
+            book_picker_input,
+            note_popover_input,
             sidebar,
             reader: ReaderState::new(),
             scrollbar: BibleScrollbarState::new(),
@@ -171,6 +198,9 @@ impl BibleAppShell {
         self.sidebar.tab = init.settings.sidebar_tab;
         self.sidebar.expanded_book = Some(chapter_idx.book());
         self.sidebar.set_theme(theme, cx);
+        self.palette.set_theme(theme, cx);
+        self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.backend = Some(Backend {
             study: init.study,
             library: init.library,
@@ -382,8 +412,214 @@ impl BibleAppShell {
         }
         self.search_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.sidebar.set_theme(theme, cx);
+        self.palette.set_theme(theme, cx);
+        self.book_picker_input.update(cx, |i, cx| i.set_theme(theme, cx));
+        self.note_popover_input.update(cx, |i, cx| i.set_theme(theme, cx));
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn on_open_palette(&mut self, _: &actions::OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_popover = ActivePopover::None;
+        self.palette.open(window, cx);
+        cx.notify();
+    }
+
+    fn on_palette_input(&mut self, event: &TextInputEvent, cx: &mut Context<Self>) {
+        match event {
+            TextInputEvent::Changed(_) => {
+                self.palette.selected = 0;
+                cx.notify();
+            }
+            TextInputEvent::Submit(q) => {
+                let action = self.backend.as_ref().and_then(|b| {
+                    let items = PaletteState::items(q, &b.library, &self.history, &b.settings);
+                    items.get(self.palette.selected).or_else(|| items.first()).map(|i| i.action.clone())
+                });
+                if let Some(action) = action {
+                    self.handle_palette_action(action, cx);
+                } else {
+                    self.palette.close();
+                    cx.notify();
+                }
+            }
+            TextInputEvent::Escape => {
+                self.palette.close();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn handle_palette_action(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
+        match action {
+            PaletteAction::MoveUp => {
+                self.palette.selected = self.palette.selected.saturating_sub(1);
+                cx.notify();
+                return;
+            }
+            PaletteAction::MoveDown => {
+                let count = self.backend.as_ref().map_or(0, |b| {
+                    let q = self.palette.query_input.read(cx).value();
+                    PaletteState::items(q, &b.library, &self.history, &b.settings).len()
+                });
+                if count > 0 {
+                    self.palette.selected = (self.palette.selected + 1).min(count - 1);
+                }
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        self.palette.close();
+        match action {
+            PaletteAction::Jump(ch, v) => {
+                self.jump_to(ch, v, true, cx);
+                self.reader.trigger_flash(bible_core::VerseRef::new(ch.book(), ch.chapter(), v));
+            }
+            PaletteAction::SetTheme(t) => self.set_theme(t, cx),
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.save_settings();
+                self.sync_menus(cx);
+            }
+            PaletteAction::ToggleParallel => {
+                if let Some(b) = &mut self.backend {
+                    b.settings.parallel_on = !b.settings.parallel_on;
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+                self.sync_menus(cx);
+            }
+            PaletteAction::ToggleTextFormat => {
+                self.active_popover = ActivePopover::TextFormat;
+            }
+            PaletteAction::ToggleMode => {
+                self.apply_format_change(
+                    FormatChange::Mode(match self.settings().map_or(Mode::Paragraph, |s| s.typo.mode) {
+                        Mode::Paragraph => Mode::VersePerLine,
+                        Mode::VersePerLine => Mode::Paragraph,
+                    }),
+                    cx,
+                );
+            }
+            PaletteAction::ToggleRedLetters => {
+                self.apply_format_change(FormatChange::ToggleRedLetters, cx);
+            }
+            PaletteAction::TogglePresenter => {
+                self.status_message = Some("Presentation Mode lands in M4".into());
+            }
+            PaletteAction::OpenPage(page) => {
+                self.on_open_page(page, cx);
+            }
+            PaletteAction::CheckForUpdates => {
+                crate::updater::check_for_updates(true);
+            }
+            PaletteAction::MoveUp | PaletteAction::MoveDown | PaletteAction::Close => {}
+        }
+        cx.notify();
+    }
+
+    pub fn handle_popover_event(&mut self, event: PopoverEvent, cx: &mut Context<Self>) {
+        match event {
+            PopoverEvent::Close => {
+                self.active_popover = ActivePopover::None;
+                cx.notify();
+            }
+            PopoverEvent::SelectBook(book) => {
+                self.active_popover = ActivePopover::BookPicker { selected_book: book };
+                cx.notify();
+            }
+            PopoverEvent::JumpChapter(ch, v) => {
+                self.active_popover = ActivePopover::None;
+                self.jump_to(ch, v, true, cx);
+            }
+            PopoverEvent::SetTranslation(id) => {
+                if let Some(b) = &mut self.backend
+                    && b.library.contains(&id)
+                {
+                    b.settings.translation = id;
+                    b.settings.save(&mut b.study);
+                }
+                self.active_popover = ActivePopover::None;
+                self.sync_reader();
+                self.sync_menus(cx);
+                cx.notify();
+            }
+            PopoverEvent::ToggleParallelTranslation(id) => {
+                if let Some(b) = &mut self.backend {
+                    if b.settings.parallel.contains(&id) {
+                        b.settings.parallel.retain(|p| p != &id);
+                        if b.settings.parallel.is_empty() {
+                            b.settings.parallel_on = false;
+                        }
+                    } else {
+                        b.settings.parallel.push(id);
+                        b.settings.parallel_on = true;
+                    }
+                    b.settings.save(&mut b.study);
+                }
+                self.sync_reader();
+                self.sync_menus(cx);
+                cx.notify();
+            }
+            PopoverEvent::Highlight(color) => self.apply_highlight(color, cx),
+            PopoverEvent::ToggleBookmark => {
+                if let Some(b) = &mut self.backend {
+                    let _ = self.reader.toggle_bookmark(&mut b.study);
+                }
+                cx.notify();
+            }
+            PopoverEvent::OpenNote(verse) => {
+                let existing = self
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.study.note(verse))
+                    .map(|n| n.body.clone())
+                    .unwrap_or_default();
+                self.note_popover_input.update(cx, |i, cx| i.set_value(existing.clone(), cx));
+                self.active_popover = ActivePopover::Note { verse, saved_base: existing, error: None };
+                cx.notify();
+            }
+            PopoverEvent::SaveNote(verse, body) => {
+                let saved_base = match &self.active_popover {
+                    ActivePopover::Note { saved_base, .. } => saved_base.clone(),
+                    _ => String::new(),
+                };
+                if let Some(b) = &mut self.backend {
+                    match persist_note_edit(&mut b.study, verse, &body, &saved_base) {
+                        Ok(()) => {
+                            self.active_popover = ActivePopover::None;
+                            self.status_message = Some(format!("Saved note on {verse}"));
+                        }
+                        Err(err) => {
+                            self.active_popover = ActivePopover::Note {
+                                verse,
+                                saved_base,
+                                error: Some(err),
+                            };
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            PopoverEvent::DeleteNote(verse) => {
+                if let Some(b) = &mut self.backend {
+                    let _ = b.study.set_note(verse, "");
+                }
+                self.active_popover = ActivePopover::None;
+                cx.notify();
+            }
+            PopoverEvent::OpenCompare(verse) => {
+                self.active_popover = ActivePopover::Compare(verse);
+                cx.notify();
+            }
+            PopoverEvent::CopyWithRef => self.on_copy_selected(true, cx),
+            PopoverEvent::CopyTextOnly => self.on_copy_selected(false, cx),
+            PopoverEvent::PresentVerse(v) => {
+                self.status_message = Some(format!("Present {v} (Live Presenter lands in M4)"));
+                cx.notify();
+            }
+        }
     }
 
     fn on_sidebar_search_input(&mut self, event: &TextInputEvent, cx: &mut Context<Self>) {
@@ -655,8 +891,13 @@ impl BibleAppShell {
     }
 
     fn on_clear_selection(&mut self, _: &actions::ClearSelection, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.format_popover_open {
-            self.format_popover_open = false;
+        if self.palette.open {
+            self.palette.close();
+            cx.notify();
+            return;
+        }
+        if self.active_popover != ActivePopover::None {
+            self.active_popover = ActivePopover::None;
             cx.notify();
             return;
         }
@@ -667,13 +908,17 @@ impl BibleAppShell {
     }
 
     fn on_toggle_text_format(&mut self, _: &actions::ToggleTextFormat, _w: &mut Window, cx: &mut Context<Self>) {
-        self.format_popover_open = !self.format_popover_open;
+        self.active_popover = if self.active_popover == ActivePopover::TextFormat {
+            ActivePopover::None
+        } else {
+            ActivePopover::TextFormat
+        };
         cx.notify();
     }
 
     pub fn apply_format_change(&mut self, change: FormatChange, cx: &mut Context<Self>) {
         if matches!(change, FormatChange::Close) {
-            self.format_popover_open = false;
+            self.active_popover = ActivePopover::None;
             cx.notify();
             return;
         }
@@ -688,6 +933,10 @@ impl BibleAppShell {
         }
         if let Some(t) = new_theme {
             self.search_input.update(cx, |input, cx| input.set_theme(t, cx));
+            self.sidebar.set_theme(t, cx);
+            self.palette.set_theme(t, cx);
+            self.book_picker_input.update(cx, |i, cx| i.set_theme(t, cx));
+            self.note_popover_input.update(cx, |i, cx| i.set_theme(t, cx));
         }
         self.sync_reader();
         self.sync_menus(cx);
@@ -912,12 +1161,24 @@ impl BibleAppShell {
                     )
                     .child(
                         Capsule::new("tb-chapter", p, is_dark)
+                            .active(matches!(self.active_popover, ActivePopover::BookPicker { .. }))
                             .child(self.active_chapter_label())
                             .on_click({
                                 let entity = entity.clone();
                                 move |_, window, cx| {
                                     entity.update(cx, |this, cx| {
-                                        this.on_next_chapter(&actions::NextChapter, window, cx);
+                                        if matches!(this.active_popover, ActivePopover::BookPicker { .. }) {
+                                            this.active_popover = ActivePopover::None;
+                                        } else {
+                                            this.book_picker_input.update(cx, |i, cx| {
+                                                i.set_value("", cx);
+                                                i.focus(window, cx);
+                                            });
+                                            this.active_popover = ActivePopover::BookPicker {
+                                                selected_book: this.active_chapter.book(),
+                                            };
+                                        }
+                                        cx.notify();
                                     });
                                 }
                             }),
@@ -925,7 +1186,7 @@ impl BibleAppShell {
             )
             // Flexible drag/spacer middle.
             .child(div().flex_1().min_w(px(space::S2)))
-            // Trailing cluster: Translation pill, Parallel toggle, Search field, Theme cycle, Present.
+            // Trailing cluster: Translation pill, Parallel toggle, Search field, Format, Theme.
             .child(
                 div()
                     .flex()
@@ -935,7 +1196,21 @@ impl BibleAppShell {
                     .min_w_0()
                     .child(
                         Capsule::new("tb-translation", p, is_dark)
-                            .child(self.active_translation_abbrev()),
+                            .active(self.active_popover == ActivePopover::TranslationPicker)
+                            .child(self.active_translation_abbrev())
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.active_popover = if this.active_popover == ActivePopover::TranslationPicker {
+                                            ActivePopover::None
+                                        } else {
+                                            ActivePopover::TranslationPicker
+                                        };
+                                        cx.notify();
+                                    });
+                                }
+                            }),
                     )
                     .child(
                         Button::new("tb-parallel", "Parallel", theme)
@@ -963,7 +1238,7 @@ impl BibleAppShell {
                         Button::new("tb-format", "Aa", theme)
                             .palette(p, is_dark)
                             .kind(ButtonKind::Secondary)
-                            .selected(self.format_popover_open)
+                            .selected(self.active_popover == ActivePopover::TextFormat)
                             .on_click({
                                 let entity = entity.clone();
                                 move |_, window, cx| {
@@ -1052,13 +1327,103 @@ impl BibleAppShell {
                             },
                         ))
                     })
-                    .when(self.format_popover_open, |this| {
+                    // Floating Verse Selection Action Bar whenever verse(s) or words are selected.
+                    .when_some(
+                        self.reader.selection.verse_range().zip(self.backend.as_ref()),
+                        |this, ((lo, hi), b)| {
+                            let label = if lo == hi {
+                                format!("{lo}")
+                            } else if lo.chapter_idx() == hi.chapter_idx() {
+                                format!("{} {}:{}–{}", lo.book.info().name, lo.chapter, lo.verse, hi.verse)
+                            } else {
+                                format!("{lo}–{hi}")
+                            };
+                            let bookmarked = b.study.is_bookmarked(lo);
+                            let has_note = b.study.note(lo).is_some();
+                            let entity = cx.entity().clone();
+                            this.child(render_verse_action_bar(
+                                lo,
+                                label,
+                                bookmarked,
+                                has_note,
+                                b.settings.theme,
+                                p,
+                                move |ev, cx| {
+                                    entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx));
+                                },
+                            ))
+                        },
+                    )
+                    // Active toolbar or verse popover.
+                    .when(self.active_popover != ActivePopover::None, |this| {
                         let entity = cx.entity().clone();
-                        let typo = self.settings().map(|s| s.typo.clone()).unwrap_or_default();
                         let theme = self.theme();
-                        this.child(render_text_format_popover(theme, &typo, p, move |change, cx| {
-                            entity.update(cx, |shell, cx| shell.apply_format_change(change, cx));
-                        }))
+                        match &self.active_popover {
+                            ActivePopover::TextFormat => {
+                                let typo = self.settings().map(|s| s.typo.clone()).unwrap_or_default();
+                                this.child(render_text_format_popover(theme, &typo, p, move |change, cx| {
+                                    entity.update(cx, |shell, cx| shell.apply_format_change(change, cx));
+                                }))
+                            }
+                            ActivePopover::BookPicker { selected_book } => this.child(render_book_picker(
+                                *selected_book,
+                                self.active_chapter,
+                                &self.book_picker_input,
+                                cx,
+                                theme,
+                                p,
+                                move |ev, cx| entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx)),
+                            )),
+                            ActivePopover::TranslationPicker => {
+                                this.when_some(self.backend.as_ref(), |this, b| {
+                                    this.child(render_translation_picker(
+                                        &b.library,
+                                        &b.settings,
+                                        p,
+                                        move |ev, cx| {
+                                            entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx))
+                                        },
+                                    ))
+                                })
+                            }
+                            ActivePopover::Compare(verse) => {
+                                let verse = *verse;
+                                this.when_some(self.backend.as_ref(), |this, b| {
+                                    this.child(render_compare_popover(
+                                        verse,
+                                        &b.library,
+                                        &b.settings,
+                                        p,
+                                        move |ev, cx| {
+                                            entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx))
+                                        },
+                                    ))
+                                })
+                            }
+                            ActivePopover::Note { verse, error, .. } => this.child(render_note_popover(
+                                *verse,
+                                &self.note_popover_input,
+                                error.as_deref(),
+                                theme,
+                                p,
+                                move |ev, cx| entity.update(cx, |shell, cx| shell.handle_popover_event(ev, cx)),
+                            )),
+                            ActivePopover::None => this,
+                        }
+                    })
+                    // Modal ⌘K Command & Passage Jump Palette.
+                    .when(self.palette.open, |this| {
+                        let entity = cx.entity().clone();
+                        this.when_some(self.backend.as_ref(), |this, b| {
+                            this.child(self.palette.render(
+                                cx,
+                                &b.library,
+                                &self.history,
+                                &b.settings,
+                                p,
+                                move |act, cx| entity.update(cx, |shell, cx| shell.handle_palette_action(act, cx)),
+                            ))
+                        })
                     }),
             )
     }
@@ -1078,6 +1443,7 @@ impl Render for BibleAppShell {
             .key_context(SHELL_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_open_palette))
             .on_action(cx.listener(Self::on_cycle_theme))
             .on_action(cx.listener(Self::on_set_theme_light))
             .on_action(cx.listener(Self::on_set_theme_sepia))
@@ -1359,7 +1725,7 @@ mod tests {
             this.apply_format_change(FormatChange::SetTheme(Theme::Dark), cx);
         });
         vcx.run_until_parked();
-        assert!(shell.read_with(&vcx, |s, _| s.format_popover_open));
+        assert!(shell.read_with(&vcx, |s, _| s.active_popover == ActivePopover::TextFormat));
         assert_eq!(shell.read_with(&vcx, |s, _| s.theme()), Theme::Dark);
         assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().typo.size), 24.0);
 
@@ -1373,6 +1739,74 @@ mod tests {
             shell.read_with(&vcx, |s, _| s.settings().unwrap().book_grouping),
             crate::sidebar::BookGrouping::Section
         );
+    }
+
+    #[gpui::test]
+    async fn palette_pickers_and_note_popover_flow(cx: &mut TestAppContext) {
+        let init = test_init();
+        let online_gen = crate::app::online_counter();
+
+        let window = cx
+            .update(|cx| {
+                theme::register_fonts(cx).unwrap();
+                text_input::register_keybindings(cx);
+                actions::register_keybindings(cx);
+                actions::set_app_menus(cx, MenuState::default());
+                cx.open_window(Default::default(), |window, cx| {
+                    let shell = cx.new(|cx| BibleAppShell::new(Some(init), online_gen, cx));
+                    let focus = shell.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                    shell
+                })
+            })
+            .await
+            .unwrap();
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let shell = window.root(&mut vcx).unwrap();
+
+        // Open ⌘K palette, move selection down/up, then submit a scripture reference.
+        shell.update_in(&mut vcx, |this, window, cx| {
+            this.on_open_palette(&actions::OpenPalette, window, cx);
+            this.handle_palette_action(PaletteAction::MoveDown, cx);
+        });
+        assert!(shell.read_with(&vcx, |s, _| s.palette.open));
+        assert_eq!(shell.read_with(&vcx, |s, _| s.palette.selected), 1);
+
+        let pal_input = shell.read_with(&vcx, |s, _| s.palette.query_input.clone());
+        pal_input.update_in(&mut vcx, |input, window, cx| {
+            input.replace_text_in_range(None, "Rom 8:28", window, cx);
+            cx.emit(TextInputEvent::Submit("Rom 8:28".into()));
+        });
+        assert!(!shell.read_with(&vcx, |s, _| s.palette.open));
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter().book().info().name), "Romans");
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter().chapter()), 8);
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_verse), 28);
+
+        // BookPicker chapter jump and TranslationPicker switch.
+        let gen_1 = ChapterIdx::new(BookId::GENESIS, 1).unwrap();
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_popover_event(PopoverEvent::SelectBook(BookId::GENESIS), cx);
+            this.handle_popover_event(PopoverEvent::JumpChapter(gen_1, 1), cx);
+            this.handle_popover_event(PopoverEvent::SetTranslation("web".into()), cx);
+        });
+        assert_eq!(shell.read_with(&vcx, |s, _| s.active_chapter()), gen_1);
+        assert_eq!(shell.read_with(&vcx, |s, _| s.settings().unwrap().translation.clone()), "web");
+
+        // Note popover save and delete persistence.
+        let vref = bible_core::VerseRef::new(BookId::GENESIS, 1, 1);
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_popover_event(PopoverEvent::OpenNote(vref), cx);
+            this.handle_popover_event(PopoverEvent::SaveNote(vref, "Creation opening note".into()), cx);
+        });
+        assert_eq!(
+            shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.note(vref).map(|n| n.body.clone())),
+            Some("Creation opening note".to_string())
+        );
+        shell.update(&mut vcx, |this, cx| {
+            this.handle_popover_event(PopoverEvent::DeleteNote(vref), cx);
+        });
+        assert!(shell.read_with(&vcx, |s, _| s.backend.as_ref().unwrap().study.note(vref).is_none()));
     }
 
     #[test]
