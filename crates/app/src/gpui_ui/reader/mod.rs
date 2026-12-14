@@ -169,6 +169,9 @@ impl ReaderState {
         anchor_chapter: ChapterIdx,
         anchor_verse: u8,
     ) {
+        if self.initialized && self.index.config().columns != columns {
+            library.retain_columns(columns);
+        }
         let desired = BlockConfig::from_settings(columns, typo);
         if !self.initialized || *self.index.config() != desired {
             self.index = BibleIndex::build(library, desired);

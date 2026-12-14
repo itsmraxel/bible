@@ -6,11 +6,11 @@
 //! * **Online** — fetched chapter by chapter from the ESV API or API.Bible with the user's key,
 //!   or from the NLT API or the NET Bible API (no key needed).
 //!
-//! Local translations decode lazily (once, ≈10 ms) and can be warmed on a background thread.
+//! Local translations decode lazily (≈10 ms) and can be warmed on a background thread.
 //! [`Library::chapter`] never blocks on the network.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 
@@ -45,7 +45,7 @@ pub enum EntryKind {
 pub struct Entry {
     pub meta: TranslationMeta,
     pub kind: EntryKind,
-    local: OnceLock<std::result::Result<Arc<Translation>, String>>,
+    local: Mutex<Option<std::result::Result<Arc<Translation>, String>>>,
 }
 
 impl Entry {
@@ -60,9 +60,10 @@ impl Entry {
         }
     }
 
-    /// Decodes (once) and returns a local translation.
+    /// Decodes and caches a local translation.
     pub fn load(&self) -> Result<Arc<Translation>> {
-        let r = self.local.get_or_init(|| {
+        let mut local = self.local.lock().unwrap();
+        let r = local.get_or_insert_with(|| {
             let bytes: std::borrow::Cow<'_, [u8]> = match &self.kind {
                 EntryKind::Bundled(b) => std::borrow::Cow::Borrowed(*b),
                 EntryKind::Imported(p) => match std::fs::read(p) {
@@ -83,7 +84,7 @@ impl Entry {
     }
 
     pub fn loaded(&self) -> Option<Arc<Translation>> {
-        self.local.get().and_then(|r| r.as_ref().ok().cloned())
+        self.local.lock().unwrap().as_ref().and_then(|r| r.as_ref().ok().cloned())
     }
 
     pub fn copyright(&self) -> String {
@@ -138,7 +139,7 @@ impl Library {
                 lib.entries.push(Arc::new(Entry {
                     meta,
                     kind: EntryKind::Bundled(bytes),
-                    local: OnceLock::new(),
+                    local: Mutex::new(None),
                 }));
             }
         }
@@ -156,7 +157,7 @@ impl Library {
                     lib.entries.push(Arc::new(Entry {
                         meta,
                         kind: EntryKind::Imported(p),
-                        local: OnceLock::new(),
+                        local: Mutex::new(None),
                     }));
                 }
             }
@@ -189,6 +190,20 @@ impl Library {
 
     pub fn load(&self, id: &str) -> Result<Arc<Translation>> {
         self.get(id).with_context(|| format!("no translation {id:?}"))?.load()
+    }
+
+    /// Release inactive models (including their lazy search indexes) on a reader column change.
+    /// Outstanding Arc holders can finish safely. Online disk entries retain their normal expiry.
+    pub fn retain_columns(&self, columns: &[String]) {
+        for entry in &self.entries {
+            if !columns.contains(&entry.meta.id) {
+                if let Some(online) = entry.online() {
+                    online.release_chapters();
+                } else {
+                    entry.local.lock().unwrap().take();
+                }
+            }
+        }
     }
 
     /// Decodes local translations on a background thread so switching is instant later.
@@ -321,7 +336,7 @@ impl Library {
         });
         let ot = OnlineTranslation::new(cfg, source, self.cache.clone(), key, self.notify.clone());
         let meta = ot.meta.clone();
-        self.entries.push(Arc::new(Entry { meta, kind: EntryKind::Online(ot), local: OnceLock::new() }));
+        self.entries.push(Arc::new(Entry { meta, kind: EntryKind::Online(ot), local: Mutex::new(None) }));
     }
 
     /// Adds an online translation with a custom source (tests, alternative endpoints).
@@ -337,7 +352,7 @@ impl Library {
         let id = cfg.id.clone();
         let ot = OnlineTranslation::new(cfg, source, self.cache.clone(), key, self.notify.clone());
         let meta = ot.meta.clone();
-        self.entries.push(Arc::new(Entry { meta, kind: EntryKind::Online(ot), local: OnceLock::new() }));
+        self.entries.push(Arc::new(Entry { meta, kind: EntryKind::Online(ot), local: Mutex::new(None) }));
         id
     }
 
@@ -400,6 +415,27 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn switching_columns_releases_models_and_indexes_but_preserves_parallel_readers() {
+        let dir = tmp();
+        let lib = Library::open(&dir, Arc::new(|| {}));
+        let kjv = lib.load("kjv").unwrap();
+        let web = lib.load("web").unwrap();
+        for id in crate::bundled::IDS {
+            lib.load(id).unwrap().search_index();
+        }
+        lib.retain_columns(&["kjv".into(), "web".into()]);
+        assert_eq!(lib.entries().iter().filter(|e| e.loaded().is_some()).count(), 2);
+        assert!(Arc::ptr_eq(&web, &lib.load("web").unwrap()));
+        let weak = Arc::downgrade(&kjv);
+        lib.retain_columns(&["web".into()]);
+        assert!(kjv.search_index().corpus_len() > 0);
+        drop(kjv);
+        assert!(weak.upgrade().is_none());
+        assert!(lib.load("kjv").unwrap().search.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

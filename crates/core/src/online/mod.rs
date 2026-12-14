@@ -205,6 +205,12 @@ impl OnlineTranslation {
         self.source.needs_key()
     }
 
+    pub(crate) fn release_chapters(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.mem.clear();
+        s.inflight.clear();
+    }
+
     /// Non-blocking: returns the chapter if cached, otherwise queues a fetch.
     pub fn chapter(&self, c: ChapterIdx) -> ChapterState {
         let mut s = self.shared.lock().unwrap();
@@ -297,6 +303,9 @@ impl Worker {
         let policy = self.source.policy();
         let mut last: Option<Instant> = None;
         while let Ok(c) = rx.recv() {
+            if !self.shared.lock().unwrap().inflight.contains(&c) {
+                continue;
+            }
             // Disk cache first (no request needed).
             if let Some((mut chapter, fums)) =
                 self.cache.as_ref().and_then(|d| d.get(&self.id, c, policy).ok().flatten())
@@ -337,7 +346,9 @@ impl Worker {
                 }
                 Err(e) => {
                     let mut s = self.shared.lock().unwrap();
-                    s.inflight.remove(&c);
+                    if !s.inflight.remove(&c) {
+                        continue;
+                    }
                     s.failed.insert(c, (format!("{e:#}"), Instant::now()));
                 }
             }
@@ -347,7 +358,9 @@ impl Worker {
 
     fn store(&self, c: ChapterIdx, t: Arc<Translation>, fums: Option<String>, policy: CachePolicy) {
         let mut s = self.shared.lock().unwrap();
-        s.inflight.remove(&c);
+        if !s.inflight.remove(&c) {
+            return;
+        }
         s.failed.remove(&c);
         s.mem.retain(|(ch, _, _)| *ch != c);
         s.mem.push_back((c, t, fums));
